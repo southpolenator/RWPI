@@ -10,7 +10,9 @@ anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+    "Wdk_System_SystemInformation",
     "Wdk_System_SystemServices",
+    "Win32_Foundation",
     "Win32_System_SystemInformation",
     "Win32_System_Performance",
     "Win32_System_Threading",

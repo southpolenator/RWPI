@@ -13,19 +13,22 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
   rwpi-core/            platform-independent data model
+    src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/metric.rs         MetricKind – identifiers of tracked metrics
     src/sample.rs         Sample – one timestamped metric value
     src/store.rs          Store – bounded ring-buffer time series per metric
   rwpi-collectors/      Windows data sources
     src/lib.rs            Collector trait
     src/system.rs         static system info (Windows version via RtlGetVersion)
-    src/cpu.rs, memory.rs, disk.rs, network.rs, gpu.rs, process.rs, etw.rs  (stubs)
+    src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
+    src/cpu.rs, disk.rs, network.rs, gpu.rs, process.rs, etw.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
+    src/sampler.rs        background sampler threads feeding views over channels
     src/app.rs            GPUI bootstrap, main window, RootView
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, processes, disk, network)
+    src/views/            top-level screens (overview, memory; processes, disk, network are stubs)
     src/components/       reusable widgets (chart, sidebar)
 ```
 
@@ -55,6 +58,11 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - A background sampler drives the collectors on an interval and sends samples to the
   UI side, which appends them to the `Store` and notifies views to re-render.
 - Views read from the `Store`; they never call collectors directly.
+- Collectors with structured output (e.g. `MemoryCollector`) return a snapshot type
+  from `rwpi-core` instead of `Sample`s. Their sampler thread sends snapshots over a
+  `std::sync::mpsc` channel; the view polls it from a GPUI task and keeps the latest.
+  Collectors holding OS handles are created on the sampler thread, so they need not
+  be `Send`.
 - One-off static information (e.g. OS version) may be queried directly from
   `rwpi_collectors::system`.
 
@@ -99,6 +107,21 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
   `log` records are forwarded into the same output.
 - Use `tracing::{info, warn, error, debug}` for diagnostics, never `println!`.
 
+### Memory data sources
+
+No elevation is needed for the system memory view.
+
+| Data | Source |
+|------|--------|
+| Free, modified, standby (3 priority groups), pools, driver/code/cache resident | PDH `\Memory\*` counters via `PdhAddEnglishCounterW` (locale-independent names) |
+| Total RAM, commit | `GetPerformanceInfo`; installed RAM via `GetPhysicallyInstalledSystemMemory` |
+| Per-process private / full working set, private commit; compression store | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process |
+
+`MemorySnapshot::breakdown` fills categories in a fixed order, clamped so they sum
+to total RAM; "Shared & other" is the remainder (shared images, mapped files, page
+tables, driver-locked memory). Splitting it further needs per-page working-set data
+(`QueryWorkingSetEx`), planned for the per-application view.
+
 ### Build profile overrides
 
 - `[profile.dev.package.gpui_windows] debug-assertions = false` disables GPUI's DirectX
@@ -117,6 +140,7 @@ The first build compiles GPUI and takes several minutes.
 
 ## Status
 
-Early scaffold. Implemented: workspace structure, main window showing the Windows
-version, console/logging behaviour. Collectors, sampler, store wiring, charts and
-navigation are not implemented yet.
+Implemented: workspace structure, console/logging behaviour, sidebar navigation,
+Overview (Windows version) and Memory › System view with live data. Not yet:
+other collectors, `Store` wiring and history charts, per-application and
+per-process memory views.

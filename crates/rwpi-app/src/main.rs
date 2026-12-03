@@ -5,6 +5,7 @@
 mod app;
 mod components;
 mod console;
+mod sampler;
 mod theme;
 mod views;
 
