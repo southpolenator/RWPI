@@ -31,6 +31,7 @@ const DETAIL_MODULES: usize = 10;
 
 const COL_PROCESSES: f32 = 40.;
 const COL_BYTES: f32 = 72.;
+const COL_COMMIT: f32 = 92.;
 const COL_BAR: f32 = 120.;
 
 /// What the usage bars show.
@@ -210,7 +211,7 @@ impl ApplicationsView {
                     cell(COL_BYTES, format_bytes(app.total(mode)))
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(bytes_cell(app.private_commit))
+                .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
                 .child(div().w(px(COL_BAR)).ml_4().child(stacked_bar(
                     &segments(&app.usage, mode, self.breakdown),
                     max_total,
@@ -237,7 +238,7 @@ impl ApplicationsView {
                 },
             ))
             .child(cell(COL_BYTES, "Total"))
-            .child(cell(COL_BYTES, "Commit"))
+            .child(cell(COL_COMMIT, "Private commit"))
             .child(div().w(px(COL_BAR)).ml_4());
 
         panel()
@@ -454,6 +455,28 @@ fn detail_panel(
             .child(breakdown_detail(
                 &segments(&app.usage, mode, Breakdown::Content),
                 total,
+            ))
+            .child(heading("Private commit"))
+            .child(breakdown_detail(
+                &[
+                    Segment {
+                        label: "In RAM (private working set)",
+                        color: theme::SERIES[0],
+                        bytes: app.usage.private_total(),
+                    },
+                    Segment {
+                        label: "Not in working set",
+                        color: theme::TRACK,
+                        bytes: app.commit_not_resident(),
+                    },
+                ],
+                // Not `private_commit`: the working set can briefly exceed it.
+                app.usage.private_total() + app.commit_not_resident(),
+            ))
+            .child(muted(
+                "Memory promised to the app. The part not in its working set was never \
+                 touched, was trimmed to standby, compressed, or written to the page file; \
+                 Windows does not report the split. See Memory › System for page file use.",
             ))
             .child(heading("Processes"))
             .child(small_header("Process", ["Private", "Shared", "Total"]))

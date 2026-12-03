@@ -373,7 +373,21 @@ fn child_row(label: impl Into<SharedString>, bytes: u64) -> Div {
 fn commit_panel(snap: &MemorySnapshot) -> Div {
     let c = &snap.counters;
     let fraction = c.commit_total as f32 / c.commit_limit.max(1) as f32;
-    let paging_file = c.commit_limit.saturating_sub(c.total);
+    let page_file = match c.page_file {
+        Some(pf) => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(kv(
+                "Page file in use",
+                format!("{} of {}", format_bytes(pf.in_use), format_bytes(pf.size)),
+            ))
+            .child(kv("Page file peak", format_bytes(pf.peak))),
+        None => kv(
+            "Page file (approx.)",
+            format_bytes(c.commit_limit.saturating_sub(c.total)),
+        ),
+    };
     panel()
         .child(heading("Commit"))
         .child(muted("Memory promised to programs (RAM + page file)"))
@@ -388,8 +402,12 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
         )
         .child(kv("Committed", format_bytes(c.commit_total)))
         .child(kv("Limit", format_bytes(c.commit_limit)))
-        .child(kv("Page file (approx.)", format_bytes(paging_file)))
         .child(kv("Peak", format_bytes(c.commit_peak)))
+        .child(page_file)
+        .child(muted(
+            "Committed memory only uses RAM or page file once a program touches it, so \
+             commit is usually far above what is actually in use.",
+        ))
 }
 
 fn notes_panel() -> Div {

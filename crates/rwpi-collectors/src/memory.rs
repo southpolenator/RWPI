@@ -12,11 +12,16 @@ pub use stub::MemoryCollector;
 
 #[cfg(windows)]
 mod imp {
-    use std::mem::size_of;
+    use std::{mem::size_of, ptr};
 
     use anyhow::{bail, Context};
-    use rwpi_core::memory::{MemoryCounters, MemorySnapshot};
+    use rwpi_core::memory::{MemoryCounters, MemorySnapshot, PageFileUsage};
+    use tracing::debug;
     use windows::core::{w, PCWSTR};
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
+    };
+    use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
         PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
@@ -95,6 +100,9 @@ mod imp {
                     commit_total: perf.CommitTotal as u64 * page,
                     commit_limit: perf.CommitLimit as u64 * page,
                     commit_peak: perf.CommitPeak as u64 * page,
+                    page_file: page_file_usage(page)
+                        .inspect_err(|e| debug!("page file usage unavailable: {e:#}"))
+                        .ok(),
                     page_reads_per_sec: read_double(self.pdh.page_reads),
                 },
                 processes,
@@ -190,6 +198,67 @@ mod imp {
         Ok(info)
     }
 
+    /// `SystemPageFileInformation`; not named in the public SDK headers.
+    const SYSTEM_PAGE_FILE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(18);
+
+    /// Leading part of `SYSTEM_PAGEFILE_INFORMATION` (sizes in pages); the page file
+    /// name follows and is not needed. Well-known layout, stable since Windows XP.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PageFileInfo {
+        next_entry_offset: u32,
+        total_size: u32,
+        total_in_use: u32,
+        peak_usage: u32,
+    }
+
+    /// Sums all page files. GetPerformanceInfo only reports the commit limit, which
+    /// includes the page file but not how much of it holds data.
+    fn page_file_usage(page: u64) -> anyhow::Result<PageFileUsage> {
+        // u64 for alignment; one entry is ~40 bytes plus the file name.
+        let mut buf = vec![0u64; 256];
+        let returned = loop {
+            let len = u32::try_from(buf.len() * size_of::<u64>()).context("buffer too large")?;
+            let mut returned = 0u32;
+            // SAFETY: `buf` is writable for `len` bytes and `returned` is a valid out-pointer.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PAGE_FILE_INFORMATION,
+                    buf.as_mut_ptr().cast(),
+                    len,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH && buf.len() < 64 * 1024 {
+                buf.resize(buf.len() * 4, 0);
+                continue;
+            }
+            status
+                .ok()
+                .context("NtQuerySystemInformation(SystemPageFileInformation)")?;
+            break returned as usize;
+        };
+
+        let base = buf.as_ptr().cast::<u8>();
+        let end = returned.min(buf.len() * size_of::<u64>());
+        let mut usage = PageFileUsage::default();
+        let mut offset = 0usize;
+        // Nothing is returned when the system has no page file.
+        while offset + size_of::<PageFileInfo>() <= end {
+            // SAFETY: the record lies within the filled part of the buffer (checked
+            // above); read_unaligned has no alignment requirement.
+            let info = unsafe { ptr::read_unaligned(base.add(offset).cast::<PageFileInfo>()) };
+            usage.size += info.total_size as u64 * page;
+            usage.in_use += info.total_in_use as u64 * page;
+            usage.peak += info.peak_usage as u64 * page;
+            if info.next_entry_offset == 0 {
+                break;
+            }
+            offset += info.next_entry_offset as usize;
+        }
+        Ok(usage)
+    }
+
     fn installed_memory() -> Option<u64> {
         let mut kib = 0u64;
         // SAFETY: `kib` is a valid out-pointer.
@@ -209,6 +278,10 @@ mod imp {
             assert!(c.total > 0);
             assert!(c.free + c.standby() + c.modified <= c.total);
             assert!(c.commit_total > 0 && c.commit_total <= c.commit_limit);
+            let page_file = c.page_file.expect("page file usage readable");
+            assert!(page_file.in_use <= page_file.size);
+            // The commit limit is RAM plus page files (minus some reserved memory).
+            assert!(page_file.size <= c.commit_limit);
             assert!(snap.processes.iter().any(|p| p.pid == std::process::id()));
             let me = snap
                 .processes

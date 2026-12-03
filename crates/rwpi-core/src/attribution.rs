@@ -217,6 +217,14 @@ impl AppAttribution {
     pub fn freed_if_closed(&self) -> u64 {
         self.usage.private_total() + self.usage.shared_within_app.fair
     }
+
+    /// Private commit that is not in the working set: never touched, trimmed to the
+    /// standby/modified lists, compressed, or written to the page file. Windows does
+    /// not report which.
+    pub fn commit_not_resident(&self) -> u64 {
+        self.private_commit
+            .saturating_sub(self.usage.private_total())
+    }
 }
 
 /// A mapped file (DLL, EXE, data file) across all processes.
@@ -477,6 +485,20 @@ mod tests {
 
     fn app<'a>(a: &'a Attribution, name: &str) -> &'a AppAttribution {
         a.apps.iter().find(|x| x.name == name).expect("app present")
+    }
+
+    #[test]
+    fn commit_not_resident_is_commit_minus_private_working_set() {
+        let mut a = proc(1, "a.exe", 10, vec![code(0, 0)]);
+        a.private_commit = 25 * PAGE;
+        let mut b = proc(2, "a.exe", 5, vec![]);
+        b.private_commit = 5 * PAGE;
+        // Counters are read at different moments, so the working set can exceed commit.
+        let mut c = proc(3, "c.exe", 8, vec![]);
+        c.private_commit = 6 * PAGE;
+        let result = attribute(&scan(vec![a, b, c]));
+        assert_eq!(app(&result, "a.exe").commit_not_resident(), 15 * PAGE);
+        assert_eq!(app(&result, "c.exe").commit_not_resident(), 0);
     }
 
     #[test]

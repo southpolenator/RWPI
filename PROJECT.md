@@ -138,6 +138,12 @@ No elevation is needed for the system memory view.
 | Free, modified, standby (3 priority groups), pools, driver/code/cache resident | PDH `\Memory\*` counters via `PdhAddEnglishCounterW` (locale-independent names) |
 | Total RAM, commit | `GetPerformanceInfo`; installed RAM via `GetPhysicallyInstalledSystemMemory` |
 | Per-process private / full working set, private commit; compression store | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process |
+| Page file size, in use, peak | `NtQuerySystemInformation(SystemPageFileInformation)` (class 18, hand-declared layout) |
+
+Private commit is memory promised to a process, not page-file use. Windows exposes no
+per-process page-file figure; the Applications view shows "not in working set"
+(private commit − private working set), which mixes never-touched, trimmed,
+compressed and paged-out pages.
 
 `MemorySnapshot::breakdown` fills categories in a fixed order, clamped so they sum
 to total RAM; "Shared & other" is the remainder (shared images, mapped files, page

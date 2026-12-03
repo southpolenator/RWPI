@@ -27,6 +27,8 @@ pub struct MemoryCounters {
     pub commit_total: u64,
     pub commit_limit: u64,
     pub commit_peak: u64,
+    /// Page files; `None` when they could not be queried.
+    pub page_file: Option<PageFileUsage>,
     /// Hard-fault read operations per second; `None` until two samples exist.
     pub page_reads_per_sec: Option<f64>,
 }
@@ -43,6 +45,17 @@ impl MemoryCounters {
             + self.system_code_resident
             + self.system_cache_resident
     }
+}
+
+/// All page files together, in bytes. Zero when the system has no page file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageFileUsage {
+    /// Current size on disk.
+    pub size: u64,
+    /// Space holding paged-out data.
+    pub in_use: u64,
+    /// Highest `in_use` since boot.
+    pub peak: u64,
 }
 
 /// Memory use of one process, in bytes.
