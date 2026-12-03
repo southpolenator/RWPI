@@ -12,6 +12,7 @@ pub fn attach_parent_console() {
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
     };
 
+    // SAFETY: GetStdHandle has no preconditions; it only reads process state.
     let has_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
         .map(|h| !h.is_invalid() && !h.0.is_null())
         .unwrap_or(false);
@@ -23,6 +24,8 @@ pub fn attach_parent_console() {
     // On success Windows sets the process's null std handles to the console,
     // and Rust's std looks the handles up on every write, so println!/eprintln!
     // and the tracing subscriber start working immediately.
+    // SAFETY: AttachConsole has no memory-safety preconditions; failure is reported
+    // via the return value, which we intentionally ignore.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 

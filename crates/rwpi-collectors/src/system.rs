@@ -44,6 +44,8 @@ pub fn windows_version() -> anyhow::Result<WindowsVersion> {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info` is a valid, writable OSVERSIONINFOW with `dwOSVersionInfoSize`
+    // set as the API requires, and it outlives the call.
     unsafe { RtlGetVersion(&mut info).ok()? };
     Ok(WindowsVersion {
         major: info.dwMajorVersion,
@@ -55,4 +57,41 @@ pub fn windows_version() -> anyhow::Result<WindowsVersion> {
 #[cfg(not(windows))]
 pub fn windows_version() -> anyhow::Result<WindowsVersion> {
     anyhow::bail!("not running on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(major: u32, minor: u32, build: u32) -> WindowsVersion {
+        WindowsVersion {
+            major,
+            minor,
+            build,
+        }
+    }
+
+    #[test]
+    fn product_names() {
+        assert_eq!(v(10, 0, 19045).product(), "Windows 10");
+        assert_eq!(v(10, 0, 22000).product(), "Windows 11");
+        assert_eq!(v(10, 0, 26200).product(), "Windows 11");
+        assert_eq!(v(6, 1, 7601).product(), "Windows 7");
+        assert_eq!(v(5, 1, 2600).product(), "Windows");
+    }
+
+    #[test]
+    fn display_format() {
+        assert_eq!(
+            v(10, 0, 26200).to_string(),
+            "Windows 11 (version 10.0, build 26200)"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queries_running_os() {
+        let version = windows_version().expect("RtlGetVersion should succeed");
+        assert!(version.major >= 10, "unexpected version: {version}");
+    }
 }

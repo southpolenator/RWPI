@@ -10,14 +10,18 @@ use crate::{theme, views::overview::OverviewView};
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(800.0), px(500.0)), cx);
-        cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             |_window, cx| cx.new(RootView::new),
-        )
-        .expect("failed to open window");
+        );
+        if let Err(e) = opened {
+            tracing::error!("failed to open main window: {e:#}");
+            cx.quit();
+            return;
+        }
         cx.activate(true);
     });
 }
