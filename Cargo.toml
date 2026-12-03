@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/rwpi-core", "crates/rwpi-collectors", "crates/rwpi-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+rwpi-core = { path = "crates/rwpi-core" }
+rwpi-collectors = { path = "crates/rwpi-collectors" }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# GPUI is not published in a stable form on crates.io; pinned to a Zed commit.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "1a3f9de444956e28a311aba3ed87ccc0086626eb" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1a3f9de444956e28a311aba3ed87ccc0086626eb" }
+windows = "0.61"
+
+# In debug builds gpui_windows tries to enable the DirectX debug layer, which needs
+# the optional Windows "Graphics Tools" feature; without it, it logs a spurious ERROR.
+# Install it (Settings > Optional features > Graphics Tools) and remove this override
+# if you ever need DirectX debugging.
+[profile.dev.package.gpui_windows]
+debug-assertions = false

@@ -1,0 +1,21 @@
+[package]
+name = "rwpi-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rwpi"
+path = "src/main.rs"
+
+[dependencies]
+rwpi-core.workspace = true
+rwpi-collectors.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Console"] }

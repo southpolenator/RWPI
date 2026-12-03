@@ -1,0 +1,17 @@
+//! Windows data sources. Each collector produces `Sample`s on demand.
+
+pub mod cpu;
+pub mod disk;
+pub mod etw;
+pub mod gpu;
+pub mod memory;
+pub mod network;
+pub mod process;
+pub mod system;
+
+use rwpi_core::sample::Sample;
+
+pub trait Collector: Send {
+    fn name(&self) -> &'static str;
+    fn collect(&mut self, out: &mut Vec<Sample>) -> anyhow::Result<()>;
+}
