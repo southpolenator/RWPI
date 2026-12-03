@@ -1,52 +1,46 @@
 //! System memory view: where physical RAM goes.
 
-use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use gpui::{
     div, prelude::*, px, relative, rgb, Context, Div, FontWeight, SharedString, Task, Window,
 };
+use rwpi_collectors::memory::MemoryCollector;
 use rwpi_core::memory::{format_bytes, MemoryBreakdown, MemorySnapshot};
 
-use crate::{sampler, theme};
+use crate::{
+    components::{
+        scrollbar::{scroll_y, ScrollState},
+        widgets::{heading, kv, muted, panel, swatch, tile},
+    },
+    sampler, theme,
+};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-/// How often the UI checks for new samples; well below the sample interval so
-/// updates appear promptly.
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Applications listed under "Programs (private)" before the rest are summarized.
 const TOP_APPS: usize = 8;
 
 pub struct MemoryView {
     latest: Option<MemorySnapshot>,
+    scroll: ScrollState,
     _poll: Task<()>,
 }
 
 impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let rx = sampler::spawn_memory_sampler(SAMPLE_INTERVAL);
-        let poll = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_INTERVAL).await;
-            let mut newest = None;
-            loop {
-                match rx.try_recv() {
-                    Ok(snapshot) => newest = Some(snapshot),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return,
-                }
-            }
-            if let Some(snapshot) = newest {
-                let updated = this.update(cx, |view, cx| {
-                    view.latest = Some(snapshot);
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
+        let (rx, _control) = sampler::spawn(
+            "memory-sampler",
+            SAMPLE_INTERVAL,
+            true,
+            MemoryCollector::new,
+            MemoryCollector::snapshot,
+        );
+        let poll = sampler::forward_latest(cx, rx, |view: &mut Self, snapshot| {
+            view.latest = Some(snapshot);
         });
         Self {
             latest: None,
+            scroll: ScrollState::default(),
             _poll: poll,
         }
     }
@@ -109,21 +103,12 @@ impl Render for MemoryView {
                 .child("Collecting memory data…")
                 .into_any_element(),
         };
-        div()
-            .id("memory-view")
-            .size_full()
-            .overflow_y_scroll()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Memory"),
-            )
-            .child(content)
+        scroll_y(
+            "memory-view",
+            &self.scroll,
+            div().p_5().flex().flex_col().gap_4().child(content),
+        )
+        .size_full()
     }
 }
 
@@ -420,73 +405,6 @@ fn notes_panel() -> Div {
         .child(muted(
             "Standby cache: file data kept in RAM; handed to programs instantly when needed.",
         ))
-}
-
-fn tile(label: &'static str, value: String, detail: String) -> Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .p_3()
-        .rounded_lg()
-        .bg(rgb(theme::PANEL))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .child(muted(label))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(detail),
-        )
-}
-
-fn panel() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
-        .bg(rgb(theme::PANEL))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-}
-
-fn heading(text: &'static str) -> Div {
-    div()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
-}
-
-fn muted(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
-        .child(text.into())
-}
-
-fn kv(key: &'static str, value: String) -> Div {
-    div()
-        .flex()
-        .justify_between()
-        .text_sm()
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(key))
-        .child(value)
-}
-
-fn swatch(color: u32) -> Div {
-    div()
-        .size(px(10.))
-        .flex_none()
-        .rounded(px(3.))
-        .bg(rgb(color))
 }
 
 fn pct(part: u64, total: u64) -> f64 {

@@ -1,13 +1,22 @@
 //! Colors, spacing and typography constants.
 
 pub const BACKGROUND: u32 = 0x1e1e2e;
-pub const SIDEBAR: u32 = 0x181825;
+/// Toolbar and inset controls (segmented toggles, notices).
+pub const CHROME: u32 = 0x181825;
 pub const PANEL: u32 = 0x252536;
 pub const BORDER: u32 = 0x313244;
+/// Background of the selected row.
+pub const SELECTED: u32 = 0x2e3050;
 /// Unfilled part of bars and meters.
 pub const TRACK: u32 = 0x45475a;
 pub const TEXT: u32 = 0xcdd6f4;
 pub const TEXT_MUTED: u32 = 0x9399b2;
+/// Marks the active tab.
+pub const ACCENT: u32 = 0x338ced;
+/// Status: something is in a good state (e.g. running elevated).
+pub const GOOD: u32 = 0x40c463;
+/// Status: something needs attention (e.g. not running elevated).
+pub const BAD: u32 = 0xe5484d;
 
 /// Categorical series colours, assigned in this order. Validated for colour-vision
 /// deficiency separation and contrast against `BACKGROUND` and `PANEL`.

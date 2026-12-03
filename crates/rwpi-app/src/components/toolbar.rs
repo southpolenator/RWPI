@@ -1,0 +1,136 @@
+//! The window toolbar (area tabs, elevation status), the strip with the current
+//! area's views below it, and the hover pop-up showing another area's views.
+
+use gpui::{div, prelude::*, px, rgb, svg, Div, ElementId, Pixels, Stateful};
+
+use crate::{assets::SHIELD_ICON, components::tooltip, theme};
+
+const TOOLBAR_HEIGHT: f32 = 40.;
+/// Accent underline of the shown area's tab (its bottom border). Elements placed
+/// `top_full()` inside a tab start this much above the tab's bottom edge.
+pub const TAB_UNDERLINE: Pixels = px(2.);
+
+/// The toolbar strip; children are laid out in a row, `spacer()` pushes the rest
+/// to the right edge. Area tabs fill its full height.
+pub fn toolbar() -> Div {
+    div()
+        .w_full()
+        .h(px(TOOLBAR_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .bg(rgb(theme::CHROME))
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+        .text_sm()
+}
+
+pub fn spacer() -> Div {
+    div().flex_1()
+}
+
+/// An area tab (icon + label). `selected`: its area is shown; `open`: its menu
+/// is showing. The caller adds `on_click`/`on_hover` and the menu as a child.
+pub fn area_tab(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: &'static str,
+    selected: bool,
+    open: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .border_b(TAB_UNDERLINE)
+        .cursor_pointer()
+        .map(|d| {
+            if selected {
+                d.border_color(rgb(theme::ACCENT))
+                    .bg(rgb(theme::BACKGROUND))
+                    .text_color(rgb(theme::TEXT))
+            } else {
+                d.border_color(gpui::transparent_black())
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .hover(|s| s.bg(rgb(theme::PANEL)))
+            }
+        })
+        .when(open, |d| d.bg(rgb(theme::PANEL)))
+        .child(svg().path(icon).size(px(15.)).text_color(rgb(if selected {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        })))
+        .child(label)
+}
+
+/// Height of a [`views_group`], borders included. It starts on the toolbar's bottom
+/// border line and ends on the strip's bottom border line, so its own top and bottom
+/// borders coincide with those lines.
+const VIEWS_HEIGHT: f32 = 34.;
+
+/// Space under the toolbar for the shown area's views. The views themselves are a
+/// [`views_group`] centred under the area's tab, positioned over this strip.
+pub fn view_strip() -> Div {
+    div()
+        .w_full()
+        // The group overlaps the toolbar's 1 px border, so the strip is 1 px less.
+        .h(px(VIEWS_HEIGHT - 1.))
+        .flex_none()
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+}
+
+/// An area's views as a row of buttons, framed. In the strip only the side borders
+/// show (top and bottom fall on the toolbar's and strip's lines); as the pop-up for
+/// a hovered tab (`popup`) it also gets a background, rounded bottom and shadow, in
+/// the very same place, so the pop-up previews the strip.
+pub fn views_group(id: impl Into<ElementId>, popup: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(VIEWS_HEIGHT))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .when(popup, |d| {
+            d.rounded_b_lg().bg(rgb(theme::BACKGROUND)).shadow_lg()
+        })
+}
+
+/// Shield icon with an "Administrator" label: green when running elevated, red
+/// otherwise. The caller attaches `on_click` when not elevated (restart elevated).
+pub fn admin_indicator(id: impl Into<ElementId>, elevated: bool, waiting: bool) -> Stateful<Div> {
+    let (color, tip) = match (elevated, waiting) {
+        (true, _) => (theme::GOOD, "Running as administrator"),
+        (false, false) => (theme::BAD, "Restart as administrator"),
+        (false, true) => (
+            theme::BAD,
+            "Waiting for permission to restart as administrator…",
+        ),
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .text_color(rgb(theme::TEXT_MUTED))
+        .when(!elevated && !waiting, |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgb(theme::PANEL)))
+        })
+        .tooltip(tooltip::text(tip))
+        .child(svg().path(SHIELD_ICON).size(px(14.)).text_color(rgb(color)))
+        .child("Administrator")
+}

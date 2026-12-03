@@ -12,15 +12,11 @@ pub use stub::MemoryCollector;
 
 #[cfg(windows)]
 mod imp {
-    use std::{mem::size_of, ptr};
+    use std::mem::size_of;
 
     use anyhow::{bail, Context};
-    use rwpi_core::memory::{MemoryCounters, MemorySnapshot, ProcessMemory};
+    use rwpi_core::memory::{MemoryCounters, MemorySnapshot};
     use windows::core::{w, PCWSTR};
-    use windows::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SystemProcessInformation,
-    };
-    use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
         PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
@@ -29,8 +25,7 @@ mod imp {
     use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
 
-    /// The process whose working set is the memory compression store.
-    const COMPRESSION_PROCESS: &str = "Memory Compression";
+    use crate::process::{ProcessLister, COMPRESSION_PROCESS};
 
     /// Byte-valued PDH counters, in the order they are destructured in `snapshot`.
     const BYTE_COUNTERS: [PCWSTR; 10] = [
@@ -49,8 +44,7 @@ mod imp {
 
     pub struct MemoryCollector {
         pdh: PdhQuery,
-        /// Reused buffer for the process list (u64 for alignment).
-        process_buf: Vec<u64>,
+        processes: ProcessLister,
     }
 
     impl MemoryCollector {
@@ -60,7 +54,7 @@ mod imp {
             pdh.collect()?;
             Ok(Self {
                 pdh,
-                process_buf: Vec::new(),
+                processes: ProcessLister::default(),
             })
         }
 
@@ -75,7 +69,13 @@ mod imp {
 
             let perf = performance_info()?;
             let page = perf.PageSize as u64;
-            let (processes, compression_store) = read_processes(&mut self.process_buf)?;
+            let mut processes = self.processes.list()?;
+            // The compression store is reported as a process but is system memory.
+            let compression_store = processes
+                .iter()
+                .position(|p| p.name == COMPRESSION_PROCESS)
+                .map(|i| processes.swap_remove(i).working_set)
+                .unwrap_or(0);
 
             Ok(MemorySnapshot {
                 counters: MemoryCounters {
@@ -195,136 +195,6 @@ mod imp {
         // SAFETY: `kib` is a valid out-pointer.
         unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) }.ok()?;
         Some(kib * 1024)
-    }
-
-    /// `UNICODE_STRING` as embedded in `SYSTEM_PROCESS_INFORMATION`.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct UnicodeString {
-        length: u16,
-        _maximum_length: u16,
-        buffer: *const u16,
-    }
-
-    /// Leading part of `SYSTEM_PROCESS_INFORMATION`. The public SDK hides most of these
-    /// fields as `Reserved*`; this is the well-known layout (stable since Windows 7).
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SystemProcessInfo {
-        next_entry_offset: u32,
-        _number_of_threads: u32,
-        working_set_private_size: i64,
-        _hard_fault_count: u32,
-        _number_of_threads_high_watermark: u32,
-        _cycle_time: u64,
-        _create_time: i64,
-        _user_time: i64,
-        _kernel_time: i64,
-        image_name: UnicodeString,
-        _base_priority: i32,
-        unique_process_id: usize,
-        _inherited_from_unique_process_id: usize,
-        _handle_count: u32,
-        _session_id: u32,
-        _unique_process_key: usize,
-        _peak_virtual_size: usize,
-        _virtual_size: usize,
-        _page_fault_count: u32,
-        _peak_working_set_size: usize,
-        working_set_size: usize,
-        _quota_peak_paged_pool_usage: usize,
-        _quota_paged_pool_usage: usize,
-        _quota_peak_non_paged_pool_usage: usize,
-        _quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    const _: () = {
-        assert!(std::mem::offset_of!(SystemProcessInfo, image_name) == 56);
-        assert!(std::mem::offset_of!(SystemProcessInfo, unique_process_id) == 80);
-        assert!(std::mem::offset_of!(SystemProcessInfo, working_set_size) == 144);
-        assert!(std::mem::offset_of!(SystemProcessInfo, pagefile_usage) == 184);
-    };
-
-    /// Returns all processes (except Idle and the compression store) and the size of
-    /// the compression store.
-    fn read_processes(buf: &mut Vec<u64>) -> anyhow::Result<(Vec<ProcessMemory>, u64)> {
-        const MAX_ATTEMPTS: usize = 8;
-        let mut attempt = 0;
-        loop {
-            let len = u32::try_from(buf.len() * size_of::<u64>()).context("buffer too large")?;
-            let mut needed = 0u32;
-            // SAFETY: `buf` is writable for `len` bytes and `needed` is a valid out-pointer.
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessInformation,
-                    buf.as_mut_ptr().cast(),
-                    len,
-                    &mut needed,
-                )
-            };
-            attempt += 1;
-            if status == STATUS_INFO_LENGTH_MISMATCH && attempt < MAX_ATTEMPTS {
-                // Headroom for processes started between the two calls.
-                let words = (needed as usize).div_ceil(size_of::<u64>()) + 8 * 1024;
-                buf.resize(words, 0);
-                continue;
-            }
-            status
-                .ok()
-                .context("NtQuerySystemInformation(SystemProcessInformation)")?;
-            break;
-        }
-
-        let base = buf.as_ptr().cast::<u8>();
-        let end = buf.len() * size_of::<u64>();
-        let mut processes = Vec::new();
-        let mut compression_store = 0;
-        let mut offset = 0usize;
-        loop {
-            if offset + size_of::<SystemProcessInfo>() > end {
-                bail!("process list truncated at offset {offset}");
-            }
-            // SAFETY: the record lies within the buffer (checked above), which the call
-            // filled with a chain of SYSTEM_PROCESS_INFORMATION records; read_unaligned
-            // has no alignment requirement.
-            let info = unsafe { ptr::read_unaligned(base.add(offset).cast::<SystemProcessInfo>()) };
-            let pid = info.unique_process_id as u32;
-            if pid != 0 {
-                let name = image_name(&info.image_name, base, end);
-                let private = info.working_set_private_size.max(0) as u64;
-                if name == COMPRESSION_PROCESS {
-                    compression_store = info.working_set_size as u64;
-                } else {
-                    processes.push(ProcessMemory {
-                        pid,
-                        name,
-                        private_working_set: private,
-                        working_set: info.working_set_size as u64,
-                        private_commit: info.pagefile_usage as u64,
-                    });
-                }
-            }
-            if info.next_entry_offset == 0 {
-                break;
-            }
-            offset += info.next_entry_offset as usize;
-        }
-        Ok((processes, compression_store))
-    }
-
-    /// Reads an image name that must point into the process-list buffer.
-    fn image_name(name: &UnicodeString, base: *const u8, end: usize) -> String {
-        let start = (name.buffer as usize).wrapping_sub(base as usize);
-        let len = name.length as usize;
-        if name.buffer.is_null() || !start.is_multiple_of(2) || start.saturating_add(len) > end {
-            return String::from("<unknown>");
-        }
-        // SAFETY: the string lies entirely within the buffer (checked above) and is
-        // 2-byte aligned; the kernel wrote `len` bytes of UTF-16 there.
-        let units = unsafe { std::slice::from_raw_parts(name.buffer, len / 2) };
-        String::from_utf16_lossy(units)
     }
 
     #[cfg(test)]

@@ -132,7 +132,7 @@ impl MemorySnapshot {
     pub fn applications(&self) -> Vec<AppMemory> {
         let mut apps: Vec<AppMemory> = Vec::new();
         for p in &self.processes {
-            let key = p.name.to_lowercase();
+            let key = app_key(&p.name);
             let app = match apps.iter_mut().find(|a| a.key == key) {
                 Some(app) => app,
                 None => {
@@ -155,6 +155,11 @@ impl MemorySnapshot {
         });
         apps
     }
+}
+
+/// Key that groups processes into applications: the image name, case-insensitively.
+pub(crate) fn app_key(name: &str) -> String {
+    name.to_lowercase()
 }
 
 /// Processes sharing one image name.

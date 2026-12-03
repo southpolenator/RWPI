@@ -13,6 +13,7 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
   rwpi-core/            platform-independent data model
+    src/attribution.rs    fair attribution of shared pages to processes / applications
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/metric.rs         MetricKind – identifiers of tracked metrics
     src/sample.rs         Sample – one timestamped metric value
@@ -20,16 +21,21 @@ crates/
   rwpi-collectors/      Windows data sources
     src/lib.rs            Collector trait
     src/system.rs         static system info (Windows version via RtlGetVersion)
+    src/elevation.rs      elevation check and elevated restart (UAC)
     src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
-    src/cpu.rs, disk.rs, network.rs, gpu.rs, process.rs, etw.rs  (stubs)
+    src/process.rs        system process list (NtQuerySystemInformation)
+    src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
+    src/cpu.rs, disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/sampler.rs        background sampler threads feeding views over channels
-    src/app.rs            GPUI bootstrap, main window, RootView
+    src/sampler.rs        generic sampler thread (pausable) + forwarding to views
+    src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
+    src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, memory; processes, disk, network are stubs)
-    src/components/       reusable widgets (chart, sidebar)
+    src/views/            top-level screens (overview, memory, applications; processes, disk, network are stubs)
+    assets/icons/         SVG icons embedded by src/assets.rs
+    src/components/       reusable widgets (toolbar, tooltip, scrollbar, widgets: panel/tile/heading/segmented helpers; chart stub)
 ```
 
 ## Architecture
@@ -68,11 +74,27 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 
 ### UI structure
 
-- `RootView` (in `app.rs`) owns the window chrome and the active screen.
+- `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
+  "Windows Performance Insights".
+- Navigation is two-level.
+  The toolbar has one tab per area (Overview, Memory; later CPU, Disk, …). An area
+  with drill-down views shows them in a strip under the toolbar, centred under the
+  area's tab (snapped inside the window near its edges). Hovering the tab of another
+  area pops up that area's views in exactly the place its strip would be, so the
+  pop-up previews the page and any view is one click away; it closes 150 ms after
+  the mouse leaves tab and pop-up. Clicking the tab itself
+  opens the area's last shown view. Pages do not repeat the area/view name as
+  a title. Toolbar right: a shield + "Administrator" indicator, green when elevated,
+  red (click to restart elevated) when not.
+- Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
+  `AssetSource`). Tooltips use `components::tooltip::text`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
 - Reusable, stateless-ish widgets go in `components/`.
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
+- GPUI has no scrollbar widget; wrap scrolling content in
+  `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
+  view) to get a draggable overlay scrollbar.
 
 ## Key technical decisions
 
@@ -120,7 +142,30 @@ No elevation is needed for the system memory view.
 `MemorySnapshot::breakdown` fills categories in a fixed order, clamped so they sum
 to total RAM; "Shared & other" is the remainder (shared images, mapped files, page
 tables, driver-locked memory). Splitting it further needs per-page working-set data
-(`QueryWorkingSetEx`), planned for the per-application view.
+(see below).
+
+### Per-application attribution
+
+`WorkingSetCollector` lists every process working set with `QueryWorkingSet`
+(resident pages, "shareable" bit, kernel share count). Shareable pages in
+`MEM_IMAGE`/`MEM_MAPPED` regions are keyed by mapped file (`GetMappedFileNameW` on the
+allocation base) and page offset in the mapping, so sharers are counted exactly;
+shareable pages without a file fall back to the share count (saturates at 7).
+`rwpi_core::attribution::attribute` then charges each sharer 1/N of a page and
+computes per-app "freed if closed" (private + pages no other app uses).
+
+- Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Unelevated, only the user's
+  own processes open; elevated, `SeDebugPrivilege` is enabled. Unreadable processes
+  contribute only their private working set and are flagged "limited".
+- When unelevated, the toolbar offers "Restart as administrator":
+  `elevation::relaunch_elevated` runs `ShellExecuteExW` with the `runas` verb (same
+  arguments and working directory) on its own COM-initialized thread. The current
+  instance quits only when an elevated process was actually created (a process
+  handle was returned); a declined prompt or any error leaves it running. The elevated copy is not attached to the original
+  terminal, so its log output is not visible there.
+- A scan takes ~1 s of CPU (release) for ~400 processes, so it runs every 5 s and
+  only while the Applications view is visible (`SamplerControl::set_active`).
+- Applications are processes grouped by image name.
 
 ### Build profile overrides
 
@@ -140,7 +185,7 @@ The first build compiles GPUI and takes several minutes.
 
 ## Status
 
-Implemented: workspace structure, console/logging behaviour, sidebar navigation,
-Overview (Windows version) and Memory › System view with live data. Not yet:
-other collectors, `Store` wiring and history charts, per-application and
-per-process memory views.
+Implemented: workspace structure, console/logging behaviour, toolbar navigation,
+Overview (Windows version), Memory › System and Memory › Applications views with live
+data. Not yet: other collectors, `Store` wiring and history charts, Shared modules
+and per-process memory views.

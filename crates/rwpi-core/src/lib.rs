@@ -1,3 +1,4 @@
+pub mod attribution;
 pub mod memory;
 pub mod metric;
 pub mod sample;

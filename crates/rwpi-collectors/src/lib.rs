@@ -2,12 +2,14 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod elevation;
 pub mod etw;
 pub mod gpu;
 pub mod memory;
 pub mod network;
 pub mod process;
 pub mod system;
+pub mod working_set;
 
 use rwpi_core::sample::Sample;
 
