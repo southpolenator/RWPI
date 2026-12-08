@@ -8,15 +8,9 @@
 
 #[cfg(windows)]
 pub fn attach_parent_console() {
-    use windows::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-    };
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
-    // SAFETY: GetStdHandle has no preconditions; it only reads process state.
-    let has_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
-        .map(|h| !h.is_invalid() && !h.0.is_null())
-        .unwrap_or(false);
-    if has_stderr {
+    if has_output() {
         return;
     }
 
@@ -31,3 +25,20 @@ pub fn attach_parent_console() {
 
 #[cfg(not(windows))]
 pub fn attach_parent_console() {}
+
+/// Whether stderr leads somewhere (a console, pipe or file), i.e. log output is
+/// seen by whoever started the process.
+#[cfg(windows)]
+pub fn has_output() -> bool {
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+
+    // SAFETY: GetStdHandle has no preconditions; it only reads process state.
+    unsafe { GetStdHandle(STD_ERROR_HANDLE) }
+        .map(|h| !h.is_invalid() && !h.0.is_null())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn has_output() -> bool {
+    true
+}

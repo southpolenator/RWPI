@@ -2,10 +2,17 @@
 //!
 //! Elevation decides how much the working-set scan can read: unelevated, only the
 //! user's own processes can be opened.
+//!
+//! To whoever started RWPI (a terminal, an IDE task, a script), an elevated restart
+//! should look like the same process carrying on. The old instance therefore stays,
+//! without a window, while the elevated copy runs: it relays the copy's output to
+//! its own stderr through an [`OutputPipe`], and exits with the copy's exit code
+//! ([`ElevatedProcess::wait_for_exit`]). The copy in turn exits when the old
+//! instance ends, e.g. on Ctrl+C ([`Restarter::exit_with_it`]).
 
 use std::time::Duration;
 
-pub use imp::ElevatedProcess;
+pub use imp::{trim_memory, ElevatedProcess, OutputPipe, OutputRelay, Restarter};
 
 /// Result of asking Windows to start an elevated copy.
 #[derive(Debug)]
@@ -49,8 +56,18 @@ pub fn bring_own_window_to_front() {
     imp::bring_own_window_to_front()
 }
 
+/// Connects this process, started by an elevated restart, to the output pipe of
+/// the instance that restarted it: stdout and stderr go to the pipe from now on.
+/// Call it before anything is written to them.
+pub fn connect_output(pipe_name: &str) -> anyhow::Result<Restarter> {
+    imp::connect_output(pipe_name)
+}
+
 /// How often [`ElevatedProcess::wait_until_shown`] looks for the window.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Buffer of the output pipe; a writer blocks only while this much is unread.
+const PIPE_BUFFER: u32 = 64 * 1024;
 
 /// Joins arguments into a command line that `CommandLineToArgvW` splits back into
 /// the same arguments.
@@ -91,22 +108,39 @@ fn quote_arg(arg: &str) -> String {
 
 #[cfg(windows)]
 mod imp {
+    use std::fs::File;
+    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
     use windows::core::{w, BOOL, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+        CloseHandle, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE,
+        HWND, LPARAM, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
+        OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
+    use windows::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessId, OpenProcessToken, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
+        WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -116,7 +150,242 @@ mod imp {
         IsWindowVisible, SetForegroundWindow, GW_OWNER,
     };
 
-    use super::{quote_args, Relaunch, Startup, POLL_INTERVAL};
+    use super::{quote_args, Relaunch, Startup, PIPE_BUFFER, POLL_INTERVAL};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Waits for `process` to exit and returns its exit code.
+    fn wait_for_process(process: HANDLE) -> u32 {
+        // SAFETY: `process` is a valid process handle with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(process, INFINITE) };
+        let mut code = 0;
+        // SAFETY: as above, with query access; `code` is a valid out-pointer.
+        if let Err(e) = unsafe { GetExitCodeProcess(process, &mut code) } {
+            tracing::debug!("GetExitCodeProcess: {e}");
+            return 1;
+        }
+        code
+    }
+
+    /// Server end of a pipe an elevated copy writes its stdout and stderr to.
+    #[derive(Debug)]
+    pub struct OutputPipe {
+        name: String,
+        handle: OwnedHandle,
+    }
+
+    impl OutputPipe {
+        /// Creates a pipe with a fresh name. Only one client can connect.
+        pub fn create() -> anyhow::Result<Self> {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let name = format!(r"\\.\pipe\rwpi-output-{}-{nonce:x}", std::process::id());
+            let wide_name = wide(&name);
+            // SAFETY: `wide_name` is NUL-terminated and outlives the call. The
+            // default security descriptor grants the current user access, which
+            // includes its elevated token.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide_name.as_ptr()),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    0,
+                    PIPE_BUFFER,
+                    0,
+                    None,
+                )
+            };
+            if handle.is_invalid() {
+                return Err(windows::core::Error::from_win32()).context("CreateNamedPipeW failed");
+            }
+            // SAFETY: a new, valid handle that nothing else owns.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            Ok(Self { name, handle })
+        }
+
+        /// The name to pass to [`super::connect_output`] in the copy.
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// Starts a thread that waits for the copy to connect, then copies
+        /// everything it writes to `out` (normally this process's stderr) until it
+        /// closes the pipe.
+        pub fn relay_to(
+            self,
+            mut out: impl Write + Send + 'static,
+        ) -> std::io::Result<OutputRelay> {
+            let name = self.name.clone();
+            let thread = std::thread::Builder::new()
+                .name("output-relay".into())
+                .spawn(move || self.relay(&mut out))?;
+            Ok(OutputRelay { name, thread })
+        }
+
+        fn relay(self, out: &mut impl Write) {
+            let raw = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(
+                &self.handle,
+            ));
+            // SAFETY: `raw` is the pipe handle owned by `self`, alive for the call.
+            match unsafe { ConnectNamedPipe(raw, None) } {
+                Ok(()) => {}
+                // The copy connected before this call, or even wrote and exited
+                // already; what it wrote is still in the pipe.
+                Err(e)
+                    if e.code() == ERROR_PIPE_CONNECTED.to_hresult()
+                        || e.code() == ERROR_NO_DATA.to_hresult() => {}
+                Err(e) => {
+                    tracing::warn!("output pipe: no connection: {e}");
+                    return;
+                }
+            }
+            let mut pipe = File::from(self.handle);
+            // A closed pipe reads as the end of the stream.
+            if let Err(e) = std::io::copy(&mut pipe, out) {
+                tracing::debug!("output relay ended: {e}");
+            }
+        }
+    }
+
+    /// The thread started by [`OutputPipe::relay_to`].
+    #[derive(Debug)]
+    pub struct OutputRelay {
+        name: String,
+        thread: JoinHandle<()>,
+    }
+
+    impl OutputRelay {
+        /// Waits until the copy has closed the pipe, i.e. exited, and everything it
+        /// wrote has been relayed.
+        pub fn finish(self) {
+            let _ = self.thread.join();
+        }
+
+        /// Ends the relay of a copy that exited, even if it never connected (the
+        /// thread would wait for it forever).
+        pub fn abandon(self) {
+            let name = wide(&self.name);
+            // Connecting ourselves releases the waiting thread, which then sees the
+            // pipe close. Fails harmlessly if the copy connected already.
+            // SAFETY: `name` is NUL-terminated and outlives the call.
+            let client = unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                )
+            };
+            if let Ok(client) = client {
+                // SAFETY: opened above and not used afterwards.
+                let _ = unsafe { CloseHandle(client) };
+            }
+            let _ = self.thread.join();
+        }
+    }
+
+    pub fn connect_output(pipe_name: &str) -> anyhow::Result<Restarter> {
+        let name = wide(pipe_name);
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let pipe = unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .context("cannot open the output pipe")?;
+        let mut server = 0;
+        // SAFETY: `pipe` is a valid pipe handle; `server` is a valid out-pointer.
+        unsafe { GetNamedPipeServerProcessId(pipe, &mut server) }
+            .context("cannot identify the restarting instance")?;
+        // Opened now, while that instance waits for us, so the PID cannot have been
+        // reused by another process.
+        // SAFETY: plain open of a process by ID.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                server,
+            )
+        }
+        .context("cannot open the restarting instance")?;
+        // The pipe stays this process's stdout and stderr until it exits, so its
+        // handle is never closed. Rust's std looks the handles up on every write.
+        // SAFETY: `pipe` is a valid handle that stays open.
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, pipe).context("SetStdHandle(stderr)")?;
+            SetStdHandle(STD_OUTPUT_HANDLE, pipe).context("SetStdHandle(stdout)")?;
+        }
+        Ok(Restarter { process })
+    }
+
+    /// The instance that restarted this process elevated.
+    #[derive(Debug)]
+    pub struct Restarter {
+        process: HANDLE,
+    }
+
+    // SAFETY: the process handle is owned by this value alone and process handles
+    // may be used from any thread.
+    unsafe impl Send for Restarter {}
+
+    impl Restarter {
+        /// Starts a thread that ends this process, with the same exit code, when the
+        /// restarting instance ends (closed console, Ctrl+C, killed, …), as if both
+        /// were one process.
+        pub fn exit_with_it(self) -> std::io::Result<()> {
+            std::thread::Builder::new()
+                .name("restarter-watch".into())
+                .spawn(move || {
+                    // Moves the whole `Restarter` (which is `Send`), not just its handle.
+                    let restarter = self;
+                    let code = wait_for_process(restarter.process);
+                    // Not logged: stdout and stderr went to that instance and are
+                    // gone with it.
+                    std::process::exit(code as i32);
+                })
+                .map(drop)
+        }
+    }
+
+    impl Drop for Restarter {
+        fn drop(&mut self) {
+            // SAFETY: opened in `connect_output` and closed only here.
+            let _ = unsafe { CloseHandle(self.process) };
+        }
+    }
+
+    /// Gives back freed heap memory and removes this process's pages from RAM. For
+    /// an instance that only waits from now on: whatever it touches again is paged
+    /// back in.
+    pub fn trim_memory() {
+        // SAFETY: GetProcessHeap has no preconditions; compacting the process heap
+        // is safe at any time.
+        match unsafe { GetProcessHeap() } {
+            Ok(heap) => {
+                // SAFETY: `heap` is this process's default heap.
+                unsafe { HeapCompact(heap, HEAP_FLAGS(0)) };
+            }
+            Err(e) => tracing::debug!("GetProcessHeap: {e}"),
+        }
+        // SAFETY: pseudo-handle of this process.
+        if let Err(e) = unsafe { EmptyWorkingSet(GetCurrentProcess()) } {
+            tracing::debug!("EmptyWorkingSet: {e}");
+        }
+    }
 
     /// An elevated copy started by [`relaunch_elevated`].
     #[derive(Debug)]
@@ -146,6 +415,11 @@ mod imp {
                     return Startup::TimedOut;
                 }
             }
+        }
+
+        /// Blocks until the process exits and returns its exit code.
+        pub fn wait_for_exit(&self) -> u32 {
+            wait_for_process(self.handle)
         }
     }
 
@@ -311,7 +585,55 @@ mod imp {
         pub fn wait_until_shown(&self, _timeout: Duration) -> Startup {
             Startup::Exited
         }
+
+        pub fn wait_for_exit(&self) -> u32 {
+            0
+        }
     }
+
+    #[derive(Debug)]
+    pub struct OutputPipe;
+
+    impl OutputPipe {
+        pub fn create() -> anyhow::Result<Self> {
+            anyhow::bail!("output pipes are only supported on Windows")
+        }
+
+        pub fn name(&self) -> &str {
+            ""
+        }
+
+        pub fn relay_to(
+            self,
+            _out: impl std::io::Write + Send + 'static,
+        ) -> std::io::Result<OutputRelay> {
+            Ok(OutputRelay)
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct OutputRelay;
+
+    impl OutputRelay {
+        pub fn finish(self) {}
+
+        pub fn abandon(self) {}
+    }
+
+    #[derive(Debug)]
+    pub struct Restarter;
+
+    impl Restarter {
+        pub fn exit_with_it(self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn connect_output(_pipe_name: &str) -> anyhow::Result<Restarter> {
+        anyhow::bail!("output pipes are only supported on Windows")
+    }
+
+    pub fn trim_memory() {}
 
     pub fn is_elevated() -> bool {
         false
@@ -339,5 +661,66 @@ mod tests {
         assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quote_arg(r"C:\My Dir\"), r#""C:\My Dir\\""#);
         assert_eq!(quote_arg(r"a\b"), r"a\b");
+    }
+
+    #[cfg(windows)]
+    mod output_pipe {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        use super::super::OutputPipe;
+
+        /// Collects what the relay writes.
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("sink lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn relays_until_the_writer_closes() {
+            let pipe = OutputPipe::create().expect("create pipe");
+            let name = pipe.name().to_string();
+            let sink = Sink::default();
+            let relay = pipe.relay_to(sink.clone()).expect("start relay");
+            let mut client = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&name)
+                .expect("connect");
+            client.write_all(b"first\n").expect("write");
+            client.write_all(b"second\n").expect("write");
+            drop(client);
+            relay.finish();
+            assert_eq!(*sink.0.lock().expect("sink lock"), b"first\nsecond\n");
+        }
+
+        #[test]
+        fn abandon_ends_a_relay_nobody_connected_to() {
+            let pipe = OutputPipe::create().expect("create pipe");
+            let sink = Sink::default();
+            let relay = pipe.relay_to(sink.clone()).expect("start relay");
+            relay.abandon();
+            assert!(sink.0.lock().expect("sink lock").is_empty());
+        }
+
+        #[test]
+        fn a_second_writer_is_refused() {
+            let pipe = OutputPipe::create().expect("create pipe");
+            let name = pipe.name().to_string();
+            let relay = pipe.relay_to(Sink::default()).expect("start relay");
+            let first = std::fs::OpenOptions::new().write(true).open(&name);
+            let second = std::fs::OpenOptions::new().write(true).open(&name);
+            assert!(first.is_ok());
+            assert!(second.is_err());
+            drop(first);
+            relay.finish();
+        }
     }
 }

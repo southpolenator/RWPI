@@ -5,9 +5,11 @@ use gpui::{
     Bounds, Context, Div, Entity, Focusable, Stateful, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
 };
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use rwpi_collectors::elevation::{self, Relaunch, Startup};
+use rwpi_collectors::elevation::{
+    self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
+};
 
 use crate::{
     assets::{Assets, MEMORY_ICON, OVERVIEW_ICON, SETTINGS_ICON},
@@ -37,8 +39,32 @@ const MENU_CLOSE_DELAY: std::time::Duration = std::time::Duration::from_millis(1
 /// exits anyway.
 const RESTART_SHOW_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn run() {
-    let restore = Restore::parse(std::env::args().skip(1));
+/// An elevated copy this instance handed over to. To whoever started RWPI, the
+/// copy carries on as this process: this instance stays, without a window, relays
+/// the copy's output and exits with its exit code.
+pub struct Handoff {
+    process: ElevatedProcess,
+    relay: OutputRelay,
+}
+
+impl Handoff {
+    /// Waits, holding as little memory as possible, until the copy has exited, and
+    /// returns its exit code.
+    pub fn finish(self) -> i32 {
+        elevation::trim_memory();
+        self.relay.finish();
+        // Exit codes such as 0xC000013A (Ctrl+C) are passed on bit for bit.
+        self.process.wait_for_exit() as i32
+    }
+}
+
+type HandoffSlot = Rc<RefCell<Option<Handoff>>>;
+
+/// Runs the application until it quits. Returns the elevated copy it handed over
+/// to, if any, which the caller waits for once GPUI has shut down.
+pub fn run(restore: Restore) -> Option<Handoff> {
+    let handoff = HandoffSlot::default();
+    let slot = handoff.clone();
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
@@ -67,7 +93,7 @@ pub fn run() {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| RootView::new(screen, window, cx)),
+                |window, cx| cx.new(|cx| RootView::new(screen, slot, window, cx)),
             );
             if let Err(e) = opened {
                 tracing::error!("failed to open main window: {e:#}");
@@ -79,6 +105,7 @@ pub fn run() {
             // itself; the previous instance allowed it to take the foreground.
             elevation::bring_own_window_to_front();
         });
+    handoff.take()
 }
 
 /// A top-level area, shown as a toolbar tab.
@@ -183,10 +210,17 @@ struct RootView {
     relaunching: bool,
     /// The Settings dialog, while open.
     settings: Option<Entity<SettingsDialog>>,
+    /// Receives the elevated copy this instance hands over to; read by `run`.
+    handoff: HandoffSlot,
 }
 
 impl RootView {
-    fn new(screen: Option<Screen>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        screen: Option<Screen>,
+        handoff: HandoffSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
             &applications,
@@ -206,6 +240,7 @@ impl RootView {
             elevated: elevation::is_elevated(),
             relaunching: false,
             settings: None,
+            handoff,
         };
         if let Some(screen) = screen {
             this.show(screen, cx);
@@ -253,10 +288,14 @@ impl RootView {
         }
     }
 
-    /// Asks for elevation (UAC). This instance quits only once the elevated copy's
-    /// window shows, which then takes over the foreground, window placement and
-    /// screen; if the prompt is declined or the copy exits early, this instance
+    /// Asks for elevation (UAC). This instance hands over only once the elevated
+    /// copy's window shows, which then takes over the foreground, window placement
+    /// and screen; if the prompt is declined or the copy exits early, this instance
     /// keeps running unelevated. The prompt blocks, so it runs off the UI thread.
+    ///
+    /// If this instance's output is seen (started from a terminal or an IDE), it
+    /// closes its window and stays to relay the copy's output ([`Handoff`]);
+    /// otherwise it quits.
     fn restart_elevated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.relaunching {
             return;
@@ -276,25 +315,71 @@ impl RootView {
                 height: bounds.size.height.into(),
             }),
             screen: Some(self.screen.id().to_string()),
+            output_pipe: None,
         };
-        let args = restore.args(std::env::args().skip(1));
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
+                    let pipe = if crate::console::has_output() {
+                        OutputPipe::create()
+                            .inspect_err(|e| tracing::warn!("cannot relay output: {e:#}"))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let restore = Restore {
+                        output_pipe: pipe.as_ref().map(|p| p.name().to_string()),
+                        ..restore
+                    };
+                    let args = restore.args(std::env::args().skip(1));
                     let process = match elevation::relaunch_elevated(args)? {
                         Relaunch::Started(process) => process,
                         Relaunch::Cancelled => return Ok(None),
                     };
-                    anyhow::Ok(Some(process.wait_until_shown(RESTART_SHOW_TIMEOUT)))
+                    // Relay from the start, so the copy never blocks on a full pipe.
+                    let relay = match pipe
+                        .map(|pipe| pipe.relay_to(std::io::stderr()))
+                        .transpose()
+                    {
+                        Ok(relay) => relay,
+                        Err(e) => {
+                            tracing::warn!("cannot relay output: {e}");
+                            None
+                        }
+                    };
+                    let startup = process.wait_until_shown(RESTART_SHOW_TIMEOUT);
+                    if startup == Startup::Exited {
+                        if let Some(relay) = relay {
+                            relay.abandon();
+                        }
+                        return Ok(Some((startup, None)));
+                    }
+                    anyhow::Ok(Some((
+                        startup,
+                        relay.map(|relay| Handoff { process, relay }),
+                    )))
                 })
                 .await;
             match result {
-                Ok(Some(Startup::Shown | Startup::TimedOut)) => {
-                    tracing::info!("restarted elevated; exiting");
+                Ok(Some((Startup::Shown | Startup::TimedOut, handoff))) => {
+                    if let Some(handoff) = handoff {
+                        tracing::info!("restarted elevated; relaying its output until it exits");
+                        let _ = this.update(cx, |this, cx| {
+                            // Stop the working-set scan; the views go with the window.
+                            this.applications.read(cx).set_active(false);
+                            this.handoff.borrow_mut().replace(handoff);
+                        });
+                        cx.update(|cx| {
+                            let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                    } else {
+                        tracing::info!("restarted elevated; exiting");
+                    }
                     cx.update(|cx| cx.quit());
                     return;
                 }
-                Ok(Some(Startup::Exited)) => {
+                Ok(Some((Startup::Exited, _))) => {
                     tracing::warn!("the elevated copy exited before showing its window")
                 }
                 Ok(None) => tracing::info!("elevation declined; continuing"),

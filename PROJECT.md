@@ -135,7 +135,8 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
   shows no console.
 - On startup `console::attach_parent_console()` keeps inherited stdio if it is valid
   (`cargo run`, IDE tasks, redirection), otherwise attaches to the parent terminal's
-  console via `AttachConsole(ATTACH_PARENT_PROCESS)`.
+  console via `AttachConsole(ATTACH_PARENT_PROCESS)`, except in an elevated
+  restart (see "Per-application attribution").
 - Logging uses `tracing` with `tracing-subscriber` writing to **stderr**. GPUI's own
   `log` records are forwarded into the same output.
 - Use `tracing::{info, warn, error, debug}` for diagnostics, never `println!`.
@@ -212,15 +213,30 @@ mapping it):
   copy is started by the UAC service, so Windows does not let it take the
   foreground: the old instance, still in the foreground, calls
   `AllowSetForegroundWindow` for it, waits until its window shows
-  (`ElevatedProcess::wait_until_shown`) and only then quits; the new instance calls
-  `elevation::bring_own_window_to_front` at startup (GPUI's `App::activate` is a
-  no-op on Windows). Quitting earlier lets Windows hand the foreground to another
-  application and the new window opens behind it. A declined prompt, an error or a
-  copy that exits before showing a window leaves the old instance running.
+  (`ElevatedProcess::wait_until_shown`) and only then hands over; the new instance
+  calls `elevation::bring_own_window_to_front` at startup (GPUI's `App::activate` is
+  a no-op on Windows). Handing over earlier lets Windows give the foreground to
+  another application and the new window opens behind it. A declined prompt, an
+  error or a copy that exits before showing a window leaves the old instance running.
 - The restart gets the window placement and current screen as
-  `--restore-window=` / `--restore-screen=` arguments (`restore.rs`). The elevated
-  copy is not attached to the original terminal, so its log output is not visible
-  there.
+  `--restore-window=` / `--restore-screen=` arguments (`restore.rs`).
+- To whoever started RWPI, the elevated copy should look like the same process
+  carrying on. If the old instance's stderr leads somewhere (terminal, IDE task,
+  redirection; `console::has_output`), it creates an `elevation::OutputPipe` and
+  passes its name as `--output-pipe=`. The copy makes the pipe its stdout and stderr
+  (`elevation::connect_output`) instead of attaching to a console, and exits with
+  the old instance's exit code when that ends (Ctrl+C, closed terminal, stopped
+  task, killed: `Restarter::exit_with_it`). The old instance relays the pipe to its
+  stderr from the start, and on handover closes its window, quits GPUI and, in
+  `main` (`app::Handoff`), trims its memory (`elevation::trim_memory`: heap
+  compaction and an emptied working set; measured ~0.3 MB resident, ~22 MB commit
+  that GPUI does not release), waits for the copy and exits with its exit code.
+  Started without output (Explorer), the old instance just quits.
+- A restarted copy must never attach to the old instance's console: when the old
+  instance exits, its terminal (e.g. a Zed task) closes the console, which ends
+  every attached process. Logging is set up with `log_internal_errors(false)`,
+  because tracing-subscriber reports a failed write with `eprintln!`, which panics
+  on a broken stderr (the pipe, once the old instance has ended).
 - A scan takes ~1–3 s (release) for ~450 processes, depending on how much memory is
   resident, so it runs every 5 s and only while the Applications view is visible
   (`SamplerControl::set_active`).

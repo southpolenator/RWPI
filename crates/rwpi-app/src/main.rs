@@ -12,10 +12,41 @@ mod settings;
 mod theme;
 mod views;
 
+use rwpi_collectors::elevation;
+
 fn main() {
-    console::attach_parent_console();
+    let restore = restore::Restore::parse(std::env::args().skip(1));
+    // A restarted copy must not attach to a console: its parent is the old
+    // instance, whose console (e.g. an IDE task's terminal) may close when that
+    // instance exits, and Windows ends every process attached to a closing
+    // console. Its output goes through the old instance instead.
+    let restarter = match &restore.output_pipe {
+        Some(pipe) => Some(elevation::connect_output(pipe)),
+        None => {
+            if !restore.is_restart() {
+                console::attach_parent_console();
+            }
+            None
+        }
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A failed write would be reported with `eprintln!`, which panics when
+        // stderr is broken, e.g. the output pipe of a restart whose old instance
+        // has just ended.
+        .log_internal_errors(false)
         .init();
-    app::run();
+    match restarter {
+        Some(Ok(restarter)) => {
+            if let Err(e) = restarter.exit_with_it() {
+                tracing::warn!("cannot watch the restarting instance: {e}");
+            }
+        }
+        Some(Err(e)) => tracing::warn!("cannot relay output to the restarting instance: {e:#}"),
+        None => {}
+    }
+
+    if let Some(handoff) = app::run(restore) {
+        std::process::exit(handoff.finish());
+    }
 }
