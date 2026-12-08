@@ -9,7 +9,7 @@ use rwpi_core::attribution::Noticeable;
 
 use crate::{
     components::widgets::{heading, muted, segment, segmented},
-    settings::Settings,
+    settings::{Choice, Settings},
     theme,
 };
 
@@ -124,6 +124,71 @@ impl SettingsDialog {
     }
 }
 
+impl SettingsDialog {
+    fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Applications: refresh"))
+            .child(muted(
+                "A scan reads every process's memory pages, which costs CPU time and \
+                 battery. Memory use changes slowly; the Refresh button scans on demand.",
+            ))
+            .child(row(
+                "Refresh every",
+                self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
+            ))
+            .child(row(
+                "On battery",
+                self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
+            ))
+            .child(row(
+                "Recheck all",
+                self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
+            ))
+            .child(muted(
+                "Scans reuse what they found for processes that have not changed. \
+                 \"Recheck all\" also reads those again; only a file renamed while a \
+                 completely idle process maps it (as updaters do with DLLs) needs it.",
+            ))
+            .child(row(
+                "Match shared memory",
+                self.choices(cx, "matching", settings.shared_matching, |s, v| {
+                    s.shared_matching = v
+                }),
+            ))
+            .child(row(
+                "Content breakdown",
+                self.choices(cx, "breakdown", settings.content_breakdown, |s, v| {
+                    s.content_breakdown = v
+                }),
+            ))
+            .child(muted(
+                "Faster options leave private, total and \"freed if closed\" figures \
+                 exact. \"Size only\" matches shared memory without a file by view size \
+                 and position, without reading it: more sharers are estimates (*), and \
+                 unrelated memory of one size can count as shared. Without the content \
+                 breakdown, private memory is not split into code, data and heap.",
+            ))
+    }
+
+    /// One segment per value of `C`, the current one selected.
+    fn choices<C: Choice>(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        current: C,
+        set: fn(&mut Settings, C),
+    ) -> Div {
+        segmented(C::ALL.iter().enumerate().map(|(i, &value)| {
+            segment((id, i), value.label(), value == current)
+                .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |s| set(s, value))))
+        }))
+    }
+}
+
 impl Render for SettingsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let defaults = Noticeable::default();
@@ -147,9 +212,12 @@ impl Render for SettingsDialog {
             .border_color(rgb(theme::BORDER))
             .shadow_lg()
             .child(div().text_lg().child("Settings"))
+            .child(self.refresh_section(cx))
             .child(self.uncertainty_section(cx))
             .child(muted(format!(
-                "Defaults: on, {}% and {} MiB. Saved in %APPDATA%\\RWPI\\settings.txt.",
+                "Defaults: refresh every 15 s, manual only on battery, never recheck, \
+                 size and contents, content breakdown on; marks on, {}% and {} MiB. Saved \
+                 in %APPDATA%\\RWPI\\settings.txt.",
                 defaults.fraction * 100.,
                 defaults.min_bytes / MIB
             )))

@@ -13,7 +13,8 @@ use crate::{
         scrollbar::{scroll_y, ScrollState},
         widgets::{heading, kv, muted, panel, swatch, tile},
     },
-    sampler, theme,
+    sampler::{self, SamplerControl, Schedule},
+    theme,
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -23,14 +24,16 @@ const TOP_APPS: usize = 8;
 pub struct MemoryView {
     latest: Option<MemorySnapshot>,
     scroll: ScrollState,
+    control: SamplerControl,
     _poll: Task<()>,
 }
 
 impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (rx, _control) = sampler::spawn(
+        // Active from the start: System is the first screen shown.
+        let (rx, control) = sampler::spawn(
             "memory-sampler",
-            SAMPLE_INTERVAL,
+            Schedule::Every(SAMPLE_INTERVAL),
             true,
             MemoryCollector::new,
             MemoryCollector::snapshot,
@@ -41,8 +44,14 @@ impl MemoryView {
         Self {
             latest: None,
             scroll: ScrollState::default(),
+            control,
             _poll: poll,
         }
+    }
+
+    /// Samples only while the view is visible.
+    pub fn set_active(&self, active: bool) {
+        self.control.set_active(active);
     }
 }
 

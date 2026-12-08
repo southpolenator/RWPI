@@ -2,27 +2,228 @@
 //! `%APPDATA%\RWPI\settings.txt`.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use gpui::Global;
+use rwpi_collectors::power::PowerSource;
+use rwpi_collectors::working_set::ScanDetail;
 use rwpi_core::attribution::Noticeable;
+
+use crate::sampler::Schedule;
 
 const MIB: f64 = (1u64 << 20) as f64;
 
 const MARKS_KEY: &str = "uncertainty_marks";
 const PERCENT_KEY: &str = "uncertainty_min_percent";
 const MIB_KEY: &str = "uncertainty_min_mib";
+const REFRESH_KEY: &str = "applications_refresh";
+const ON_BATTERY_KEY: &str = "applications_on_battery";
+const RECHECK_KEY: &str = "applications_recheck";
+const MATCHING_KEY: &str = "applications_shared_matching";
+const BREAKDOWN_KEY: &str = "applications_content_breakdown";
+
+/// A setting with a fixed set of values, saved by key and shown by label.
+pub trait Choice: Copy + PartialEq + 'static {
+    const ALL: &'static [Self];
+    fn key(self) -> &'static str;
+    fn label(self) -> &'static str;
+
+    fn parse(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.key() == key)
+    }
+}
+
+/// How often the Applications view scans by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshInterval {
+    Seconds5,
+    Seconds15,
+    Minute,
+    Manual,
+}
+
+impl Choice for RefreshInterval {
+    const ALL: &'static [Self] = &[Self::Seconds5, Self::Seconds15, Self::Minute, Self::Manual];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Seconds5 => "5s",
+            Self::Seconds15 => "15s",
+            Self::Minute => "1min",
+            Self::Manual => "manual",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Seconds5 => "5 s",
+            Self::Seconds15 => "15 s",
+            Self::Minute => "1 min",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
+impl RefreshInterval {
+    pub fn schedule(self) -> Schedule {
+        match self {
+            Self::Seconds5 => Schedule::Every(Duration::from_secs(5)),
+            Self::Seconds15 => Schedule::Every(Duration::from_secs(15)),
+            Self::Minute => Schedule::Every(Duration::from_secs(60)),
+            Self::Manual => Schedule::Manual,
+        }
+    }
+}
+
+/// Whether the Applications view still refreshes by itself on battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnBattery {
+    AsPluggedIn,
+    ManualOnly,
+}
+
+impl Choice for OnBattery {
+    const ALL: &'static [Self] = &[Self::AsPluggedIn, Self::ManualOnly];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::AsPluggedIn => "same",
+            Self::ManualOnly => "manual",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AsPluggedIn => "Same as plugged in",
+            Self::ManualOnly => "Manual only",
+        }
+    }
+}
+
+/// How often every process is classified afresh, including the unchanged ones whose
+/// classification a scan otherwise reuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recheck {
+    Never,
+    TenMinutes,
+    Minute,
+}
+
+impl Choice for Recheck {
+    const ALL: &'static [Self] = &[Self::Never, Self::TenMinutes, Self::Minute];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::TenMinutes => "10min",
+            Self::Minute => "1min",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Never => "Never",
+            Self::TenMinutes => "Every 10 min",
+            Self::Minute => "Every minute",
+        }
+    }
+}
+
+impl Recheck {
+    pub fn every(self) -> Option<Duration> {
+        match self {
+            Self::Never => None,
+            Self::TenMinutes => Some(Duration::from_secs(600)),
+            Self::Minute => Some(Duration::from_secs(60)),
+        }
+    }
+}
+
+/// How views of shared memory without a file are matched across applications;
+/// see `ScanDetail::match_contents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedMatching {
+    Contents,
+    SizeOnly,
+}
+
+impl Choice for SharedMatching {
+    const ALL: &'static [Self] = &[Self::Contents, Self::SizeOnly];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Contents => "contents",
+            Self::SizeOnly => "size",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Contents => "Size and contents",
+            Self::SizeOnly => "Size only (faster)",
+        }
+    }
+}
+
+/// Whether private pages are classified by content; see
+/// `ScanDetail::classify_private`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentBreakdown {
+    On,
+    Off,
+}
+
+impl Choice for ContentBreakdown {
+    const ALL: &'static [Self] = &[Self::On, Self::Off];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::On => "On",
+            Self::Off => "Off (faster)",
+        }
+    }
+}
+
+impl Settings {
+    /// What working-set scans collect.
+    pub fn scan_detail(&self) -> ScanDetail {
+        ScanDetail {
+            match_contents: self.shared_matching == SharedMatching::Contents,
+            classify_private: self.content_breakdown == ContentBreakdown::On,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// When values with inferred sharers are marked "*"; `None` never marks them.
     pub uncertainty_marks: Option<Noticeable>,
+    pub refresh: RefreshInterval,
+    pub on_battery: OnBattery,
+    pub recheck: Recheck,
+    pub shared_matching: SharedMatching,
+    pub content_breakdown: ContentBreakdown,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             uncertainty_marks: Some(Noticeable::default()),
+            // Memory use changes slowly; seconds-old figures are fine and every scan
+            // costs CPU time, which matters most on battery.
+            refresh: RefreshInterval::Seconds15,
+            on_battery: OnBattery::ManualOnly,
+            recheck: Recheck::Never,
+            shared_matching: SharedMatching::Contents,
+            content_breakdown: ContentBreakdown::On,
         }
     }
 }
@@ -56,8 +257,17 @@ impl Settings {
             .with_context(|| format!("cannot write {}", path.display()))
     }
 
+    /// When the Applications view scans by itself, given the power source.
+    pub fn applications_schedule(&self, power: PowerSource) -> Schedule {
+        match (power, self.on_battery) {
+            (PowerSource::Battery, OnBattery::ManualOnly) => Schedule::Manual,
+            _ => self.refresh.schedule(),
+        }
+    }
+
     /// Unknown keys and malformed values are ignored, keeping the defaults.
     fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
         let mut marks_on = true;
         let mut marks = Noticeable::default();
         for line in text.lines() {
@@ -77,12 +287,16 @@ impl Settings {
                 (MARKS_KEY, _) => marks_on = value != "off",
                 (PERCENT_KEY, Some(percent)) => marks.fraction = percent / 100.,
                 (MIB_KEY, Some(mib)) => marks.min_bytes = (mib * MIB) as u64,
+                (REFRESH_KEY, _) => parse_into(&mut settings.refresh, value),
+                (ON_BATTERY_KEY, _) => parse_into(&mut settings.on_battery, value),
+                (RECHECK_KEY, _) => parse_into(&mut settings.recheck, value),
+                (MATCHING_KEY, _) => parse_into(&mut settings.shared_matching, value),
+                (BREAKDOWN_KEY, _) => parse_into(&mut settings.content_breakdown, value),
                 _ => {}
             }
         }
-        Self {
-            uncertainty_marks: marks_on.then_some(marks),
-        }
+        settings.uncertainty_marks = marks_on.then_some(marks);
+        settings
     }
 
     fn format(&self) -> String {
@@ -92,7 +306,12 @@ impl Settings {
             "# RWPI settings\n\
              {MARKS_KEY} = {}\n\
              {PERCENT_KEY} = {}\n\
-             {MIB_KEY} = {}\n",
+             {MIB_KEY} = {}\n\
+             {REFRESH_KEY} = {}\n\
+             {ON_BATTERY_KEY} = {}\n\
+             {RECHECK_KEY} = {}\n\
+             {MATCHING_KEY} = {}\n\
+             {BREAKDOWN_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -100,7 +319,19 @@ impl Settings {
             },
             marks.fraction * 100.,
             marks.min_bytes as f64 / MIB,
+            self.refresh.key(),
+            self.on_battery.key(),
+            self.recheck.key(),
+            self.shared_matching.key(),
+            self.content_breakdown.key(),
         )
+    }
+}
+
+/// Sets `setting` from `key` if it names one of its values.
+fn parse_into<C: Choice>(setting: &mut C, key: &str) {
+    if let Some(value) = C::parse(key) {
+        *setting = value;
     }
 }
 
@@ -120,10 +351,16 @@ mod tests {
                 fraction: 0.25,
                 min_bytes: 4 << 20,
             }),
+            refresh: RefreshInterval::Manual,
+            on_battery: OnBattery::AsPluggedIn,
+            recheck: Recheck::TenMinutes,
+            shared_matching: SharedMatching::SizeOnly,
+            content_breakdown: ContentBreakdown::Off,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
             uncertainty_marks: None,
+            ..Settings::default()
         };
         assert_eq!(Settings::parse(&off.format()), off);
     }
@@ -131,7 +368,60 @@ mod tests {
     #[test]
     fn keeps_defaults_for_missing_or_malformed_values() {
         assert_eq!(Settings::parse(""), Settings::default());
-        let text = "uncertainty_min_percent = lots\nuncertainty_min_mib = -3\nnonsense\n";
+        let text = "uncertainty_min_percent = lots\nuncertainty_min_mib = -3\nnonsense\n\
+                    applications_refresh = 7s\napplications_recheck = sometimes\n\
+                    applications_shared_matching = maybe\n";
         assert_eq!(Settings::parse(text), Settings::default());
+    }
+
+    #[test]
+    fn every_choice_round_trips() {
+        fn check<C: Choice + std::fmt::Debug>() {
+            for &c in C::ALL {
+                assert_eq!(C::parse(c.key()), Some(c));
+            }
+        }
+        check::<RefreshInterval>();
+        check::<OnBattery>();
+        check::<Recheck>();
+        check::<SharedMatching>();
+        check::<ContentBreakdown>();
+    }
+
+    #[test]
+    fn battery_can_switch_to_manual_refresh() {
+        let mut s = Settings {
+            refresh: RefreshInterval::Seconds5,
+            on_battery: OnBattery::ManualOnly,
+            ..Settings::default()
+        };
+        let every_5s = Schedule::Every(Duration::from_secs(5));
+        assert_eq!(s.applications_schedule(PowerSource::Plugged), every_5s);
+        assert_eq!(
+            s.applications_schedule(PowerSource::Battery),
+            Schedule::Manual
+        );
+        s.on_battery = OnBattery::AsPluggedIn;
+        assert_eq!(s.applications_schedule(PowerSource::Battery), every_5s);
+        s.refresh = RefreshInterval::Manual;
+        assert_eq!(
+            s.applications_schedule(PowerSource::Plugged),
+            Schedule::Manual
+        );
+    }
+
+    #[test]
+    fn scan_detail_follows_the_settings() {
+        let mut s = Settings::default();
+        assert_eq!(s.scan_detail(), ScanDetail::default());
+        s.shared_matching = SharedMatching::SizeOnly;
+        s.content_breakdown = ContentBreakdown::Off;
+        assert_eq!(
+            s.scan_detail(),
+            ScanDetail {
+                match_contents: false,
+                classify_private: false
+            }
+        );
     }
 }

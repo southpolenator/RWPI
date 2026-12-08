@@ -49,7 +49,7 @@ mod imp {
         _unique_process_key: usize,
         _peak_virtual_size: usize,
         _virtual_size: usize,
-        _page_fault_count: u32,
+        page_fault_count: u32,
         _peak_working_set_size: usize,
         working_set_size: usize,
         _quota_peak_paged_pool_usage: usize,
@@ -75,6 +75,9 @@ mod imp {
         pub(crate) parent_pid: u32,
         /// Creation time in 100 ns units since 1601 (FILETIME).
         pub(crate) create_time: u64,
+        /// Page faults so far, hard and soft. A page enters the working set only
+        /// through a fault, so an unchanged count means no page was added.
+        pub(crate) page_faults: u32,
     }
 
     /// Lists processes from the system process list; no process handles are needed.
@@ -147,6 +150,7 @@ mod imp {
                         },
                         parent_pid: info.inherited_from_unique_process_id as u32,
                         create_time: info.create_time.max(0) as u64,
+                        page_faults: info.page_fault_count,
                     });
                 }
                 if info.next_entry_offset == 0 {

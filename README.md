@@ -17,8 +17,11 @@ Data flow: `collectors` -> (channel) -> `core::Store` -> `app` views.
 Requires a Rust toolchain (`rustup`) and the Visual Studio C++ build tools.
 
 ```sh
-cargo run -p rwpi-app
+cargo run --release -p rwpi-app
 ```
+
+Run and profile the release build; debug builds are much slower and only meant for
+debugging.
 
 The first build takes several minutes because GPUI is compiled from the Zed repository
 (pinned to a fixed commit in `Cargo.toml`).

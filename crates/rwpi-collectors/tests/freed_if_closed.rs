@@ -880,22 +880,65 @@ mod imp {
             image_bytes.push(image);
         }
 
-        let scan = WorkingSetCollector::new()?.scan()?;
-        let attribution = attribute(&scan);
-        println!(
-            "scanned {} processes in {:.1} s; data size {}; exact share counts: {}",
-            scan.processes.len(),
-            scan.duration.as_secs_f64(),
-            Mib(SIZE as f64),
-            scan.share_counts_exact
-        );
-
+        // The same checks on a full scan and on the next one, which reuses the
+        // classification of every process found unchanged; the helpers are idle
+        // (blocked reading stdin), so all of theirs must be reused.
+        let mut collector = WorkingSetCollector::new()?;
         let mut failures = 0;
-        for ((scenario, pids), &image) in SCENARIOS.iter().zip(&pids).zip(&image_bytes) {
+        for (pass, reusing) in [
+            ("full scan", false),
+            ("scan reusing unchanged processes", true),
+        ] {
+            let scan = collector.scan()?;
+            let attribution = attribute(&scan);
+            println!(
+                "\n== {pass}: scanned {} processes ({} reused) in {:.1} s; data size {}; \
+                 exact share counts: {}",
+                scan.processes.len(),
+                attribution.reused_processes,
+                scan.duration.as_secs_f64(),
+                Mib(SIZE as f64),
+                scan.share_counts_exact
+            );
+            let helpers = pids
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|&pid| app_of(&attribution, pid))
+                .collect::<Result<Vec<_>>>()?;
+            let processes: Vec<_> = helpers.iter().flat_map(|app| &app.processes).collect();
+            let reused = processes
+                .iter()
+                .filter(|&&&i| scan.processes[i].reused)
+                .count();
+            let expected = if reusing { processes.len() } else { 0 };
+            let ok = reused == expected;
+            if !ok {
+                failures += 1;
+            }
+            println!(
+                "  {} helper processes reused: {reused} of {}, expected {expected}",
+                if ok { "ok  " } else { "FAIL" },
+                processes.len()
+            );
+            failures += check_scan(&attribution, &pids, &image_bytes)?;
+        }
+        Ok(failures)
+    }
+
+    /// Compares what the loaded copies use beyond the idle ones with what each
+    /// scenario expects; returns the number of failed checks.
+    fn check_scan(
+        attribution: &Attribution,
+        pids: &[Vec<Vec<u32>>],
+        image_bytes: &[u64],
+    ) -> Result<usize> {
+        let mut failures = 0;
+        for ((scenario, pids), &image) in SCENARIOS.iter().zip(pids).zip(image_bytes) {
             println!("\n{} (image {})", scenario.name, Mib(image as f64));
             for e in scenario.expect {
-                let idle = app_of(&attribution, pids[0][e.launch])?;
-                let loaded = app_of(&attribution, pids[1][e.launch])?;
+                let idle = app_of(attribution, pids[0][e.launch])?;
+                let loaded = app_of(attribution, pids[1][e.launch])?;
                 ensure!(
                     !idle.processes.iter().any(|i| loaded.processes.contains(i)),
                     "idle and loaded copies were grouped together"

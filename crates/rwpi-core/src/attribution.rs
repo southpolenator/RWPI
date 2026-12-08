@@ -17,10 +17,11 @@
 //! always 7); without them the number of matching views is taken as the number of
 //! sharers, which also makes fair shares estimates.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::apps::{group_processes, AppKind, ProcessInfo, Service};
+use crate::hash::FastMap;
+use crate::roles::process_roles;
 
 /// What a resident page holds, derived from its region type and protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -88,6 +89,9 @@ pub const MAX_SHARE_COUNT: u8 = 7;
 pub struct PageScan {
     /// Resident pages that cannot be shared, by [`PageKind::index`].
     pub private_pages: [u64; PageKind::COUNT],
+    /// Resident pages that cannot be shared and were not classified by content
+    /// (the collector can skip that to save time); not in `private_pages`.
+    pub private_unclassified: u64,
     /// Resident shareable file-backed pages, one entry per distinct `FilePage`.
     pub file_pages: Vec<SharedFilePage>,
     /// Resident shareable pages without a backing file (shared memory sections).
@@ -104,6 +108,9 @@ pub struct ProcessScan {
     pub private_working_set: u64,
     /// `None` when the process could not be opened (protected, or needs elevation).
     pub pages: Option<PageScan>,
+    /// `pages` were classified in an earlier scan and found unchanged (see the
+    /// collector); share counts and contents are current either way.
+    pub reused: bool,
 }
 
 /// Working sets of all processes, page by page.
@@ -260,9 +267,25 @@ impl Noticeable {
 pub struct ProcessAttribution {
     pub pid: u32,
     pub name: String,
+    /// What the process does in its application; see [`crate::roles`].
+    pub role: Option<String>,
+    /// Titles of its top-level windows, front-most first.
+    pub window_titles: Vec<String>,
+    pub command_line: Option<String>,
     pub accessible: bool,
     pub usage: MemoryUse,
     pub private_commit: u64,
+    /// Shared pages resident in no other process. Pages without a file count only
+    /// when no other view of them was found either.
+    pub exclusive_shared: u64,
+}
+
+impl ProcessAttribution {
+    /// Resident memory released if only this process exits: its private pages and
+    /// the shared pages no other process has resident.
+    pub fn freed_if_ended(&self) -> u64 {
+        self.usage.private_total() + self.exclusive_shared
+    }
 }
 
 /// One mapped file's use by one application.
@@ -340,6 +363,9 @@ pub struct Attribution {
     pub modules: Vec<ModuleUsage>,
     pub inaccessible_processes: usize,
     pub scan_duration: Duration,
+    /// Processes whose pages were reused from an earlier scan; see
+    /// [`ProcessScan::reused`].
+    pub reused_processes: usize,
 }
 
 /// Sharers of one file-backed page across processes.
@@ -397,8 +423,8 @@ impl AnonymousKey {
 }
 
 /// Matching views of every page without a backing file.
-fn anonymous_sharers(scan: &WorkingSetScan, app_of: &[usize]) -> HashMap<AnonymousKey, Sharers> {
-    let mut sharers = HashMap::new();
+fn anonymous_sharers(scan: &WorkingSetScan, app_of: &[usize]) -> FastMap<AnonymousKey, Sharers> {
+    let mut sharers = FastMap::default();
     for (i, p) in scan.processes.iter().enumerate() {
         let Some(pages) = &p.pages else { continue };
         for ap in &pages.anonymous_pages {
@@ -440,7 +466,7 @@ pub fn pages_shared_across_apps(scan: &WorkingSetScan) -> Vec<Vec<usize>> {
         .collect()
 }
 
-fn count_sharer<K: std::hash::Hash + Eq>(sharers: &mut HashMap<K, Sharers>, key: K, app: usize) {
+fn count_sharer<K: std::hash::Hash + Eq>(sharers: &mut FastMap<K, Sharers>, key: K, app: usize) {
     sharers
         .entry(key)
         .and_modify(|s| {
@@ -538,6 +564,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     // Group processes into applications.
     let infos: Vec<ProcessInfo> = scan.processes.iter().map(|p| p.info.clone()).collect();
     let grouping = group_processes(&infos);
+    let mut roles = process_roles(&infos, &grouping);
     let app_of = grouping.group_of;
     let mut apps: Vec<AppAttribution> = grouping
         .groups
@@ -555,7 +582,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         .collect();
 
     // Count sharers of every file-backed page.
-    let mut sharers: HashMap<FilePage, Sharers> = HashMap::new();
+    let mut sharers: FastMap<FilePage, Sharers> = FastMap::default();
     for (i, p) in scan.processes.iter().enumerate() {
         let Some(pages) = &p.pages else { continue };
         for sp in &pages.file_pages {
@@ -581,12 +608,13 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     }
 
     // Charge every process its pages.
-    let mut app_module_fair: Vec<HashMap<usize, f64>> = vec![HashMap::new(); apps.len()];
+    let mut app_module_fair: Vec<FastMap<usize, f64>> = vec![FastMap::default(); apps.len()];
     let mut processes = Vec::with_capacity(scan.processes.len());
     let mut inaccessible = 0;
     for (i, p) in scan.processes.iter().enumerate() {
         let app = app_of[i];
         let mut usage = MemoryUse::default();
+        let mut exclusive_pages = 0u64;
         match &p.pages {
             None => {
                 usage.private_unclassified = p.private_working_set;
@@ -597,6 +625,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                 for (bytes, &n) in usage.private.iter_mut().zip(&pages.private_pages) {
                     *bytes = n * page;
                 }
+                usage.private_unclassified = pages.private_unclassified * page;
                 let mut by_kind: [SharedPages; PageKind::COUNT] = Default::default();
                 let mut with_others = SharedPages::default();
                 let mut within_app = SharedPages::default();
@@ -607,6 +636,9 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
 
                 for sp in &pages.file_pages {
                     let s = sharers[&sp.page];
+                    if s.count == 1 {
+                        exclusive_pages += 1;
+                    }
                     let share = 1.0 / f64::from(s.count);
                     by_kind[sp.kind.index()].add(share, 1);
                     if s.app == app {
@@ -630,6 +662,9 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                 for ap in &pages.anonymous_pages {
                     let known = scan.share_counts_exact.then_some(ap.share_count);
                     let c = classify_anonymous(known, anonymous_sharers[&anonymous_key(ap)], app);
+                    if c.sharing == Sharing::WithinApp && c.sharers == 1.0 {
+                        exclusive_pages += 1;
+                    }
                     let share = 1.0 / c.sharers;
                     by_kind[PageKind::Mapped.index()].add(share, 1);
                     match c.sharing {
@@ -660,9 +695,13 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         processes.push(ProcessAttribution {
             pid: p.info.pid,
             name: p.info.name.clone(),
+            role: roles[i].take(),
+            window_titles: p.info.window_titles.clone(),
+            command_line: p.info.command_line.clone(),
             accessible: p.pages.is_some(),
             usage,
             private_commit: p.private_commit,
+            exclusive_shared: exclusive_pages * page,
         });
     }
 
@@ -689,6 +728,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         modules,
         inaccessible_processes: inaccessible,
         scan_duration: scan.duration,
+        reused_processes: scan.processes.iter().filter(|p| p.reused).count(),
     }
 }
 
@@ -721,8 +761,10 @@ mod tests {
             },
             private_commit: 0,
             private_working_set: 0,
+            reused: false,
             pages: Some(PageScan {
                 private_pages: private,
+                private_unclassified: 0,
                 file_pages,
                 anonymous_pages: Vec::new(),
             }),
@@ -782,6 +824,44 @@ mod tests {
         let result = attribute(&scan(vec![a, b, c]));
         assert_eq!(app(&result, "a.exe").commit_not_resident(), 15 * PAGE);
         assert_eq!(app(&result, "c.exe").commit_not_resident(), 0);
+    }
+
+    #[test]
+    fn unclassified_private_pages_count_like_classified_ones() {
+        let mut p = proc(1, "a.exe", 3, vec![code(1, 0)]);
+        p.pages.as_mut().expect("accessible").private_unclassified = 7;
+        let a = attribute(&scan(vec![p]));
+        let usage = &a.processes[0].usage;
+        assert_eq!(usage.private_total(), 10 * PAGE);
+        assert_eq!(usage.private_unclassified, 7 * PAGE);
+        assert_eq!(
+            usage.kind(PageKind::PrivateData, SharedMode::Fair),
+            3 * PAGE
+        );
+        assert_eq!(app(&a, "a.exe").freed_if_closed(), 11 * PAGE);
+        assert_eq!(a.processes[0].freed_if_ended(), 11 * PAGE);
+    }
+
+    #[test]
+    fn freed_if_ended_counts_pages_no_other_process_has() {
+        let parent = with_anonymous(
+            proc(1, "a.exe", 10, vec![code(0, 0), code(1, 0), code(1, 1)]),
+            4,
+            1,
+            1,
+        );
+        // Shares a.dll page 0 with its parent: the app's own, but not one process's.
+        let child = child_of(proc(2, "a.exe", 3, vec![code(1, 0)]), 1);
+        let a = attribute(&scan(vec![
+            parent,
+            child,
+            proc(3, "b.exe", 0, vec![code(0, 0)]),
+        ]));
+        // Private, a.dll page 1 and the section page in no other working set.
+        assert_eq!(a.processes[0].freed_if_ended(), 12 * PAGE);
+        assert_eq!(a.processes[1].freed_if_ended(), 3 * PAGE);
+        // Both processes together free what the app does, except the page they share.
+        assert_eq!(app(&a, "a.exe").freed_if_closed(), 16 * PAGE);
     }
 
     #[test]

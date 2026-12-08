@@ -88,6 +88,11 @@ pub struct ProcessInfo {
     pub services: Vec<Service>,
     /// Owns a visible, titled top-level window.
     pub has_window: bool,
+    /// Titles of its windows, front-most first. Windows whose title is empty are
+    /// left out but still count for `has_window`.
+    pub window_titles: Vec<String>,
+    /// Command line, when the process could be queried.
+    pub command_line: Option<String>,
 }
 
 /// Processes that belong together.

@@ -1,36 +1,44 @@
 //! Per-application memory: private memory plus a share of shared pages, broken
 //! down by how pages are shared or by what they contain.
 
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, svg, Context, Div, ElementId, EventEmitter,
-    FontWeight, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText, Task,
-    UnderlineStyle, Window,
+    div, prelude::*, px, relative, rgb, rgba, svg, uniform_list, AnyElement, Context, Div,
+    ElementId, EventEmitter, FontWeight, HighlightStyle, InteractiveText, SharedString, Stateful,
+    StyledText, Task, UnderlineStyle, Window,
 };
 use rwpi_collectors::elevation;
-use rwpi_collectors::working_set::WorkingSetCollector;
+use rwpi_collectors::power::{self, ClockTime, PowerSource};
+use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::apps::{service_name, AppKind};
 use rwpi_core::attribution::{
-    attribute, AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, SharedMode,
+    attribute, AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, ProcessAttribution,
+    SharedMode,
 };
 use rwpi_core::memory::format_bytes;
+use rwpi_core::roles::MAIN_ROLE;
 
 use crate::{
-    assets::{KIND_APP_ICON, KIND_KERNEL_ICON, KIND_SERVICE_ICON, KIND_WINDOWS_ICON},
+    assets::{
+        CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, KIND_APP_ICON, KIND_KERNEL_ICON, KIND_SERVICE_ICON,
+        KIND_WINDOWS_ICON, REFRESH_ICON,
+    },
     components::{
-        scrollbar::{scroll_y, ScrollState},
+        scrollbar::{scroll_list, scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, segment, segmented, swatch},
     },
-    sampler::{self, SamplerControl},
+    sampler::{self, SamplerControl, Schedule},
     settings::Settings,
     theme,
 };
 
-/// A full scan takes one to two seconds of CPU time, so it runs less often than the
-/// system counters and only while the view is shown.
-const SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the power source is checked, to switch to manual refresh on battery.
+const POWER_CHECK: Duration = Duration::from_secs(30);
 const DETAIL_PROCESSES: usize = 12;
 const DETAIL_MODULES: usize = 10;
 
@@ -40,12 +48,19 @@ const COL_BYTES: f32 = 88.;
 const COL_SHARED: f32 = 104.;
 const COL_COMMIT: f32 = 116.;
 const COL_BAR: f32 = 120.;
+/// Expander in front of an application's name; process rows are indented by it.
+const EXPANDER: f32 = 16.;
+/// Kind icon tile in front of an application's name.
+const KIND_ICON: f32 = 22.;
+/// Height of every table row; a `uniform_list` needs rows of one height.
+const ROW_HEIGHT: f32 = 32.;
 
 const FREED_TOOLTIP: &str = "Freed if closed: memory released when every process of the \
                              application exits (private pages and pages no other \
                              application uses). * marks values that could be noticeably \
                              off because the sharers of some shared memory are inferred \
-                             (thresholds in Settings).";
+                             (thresholds in Settings). For a process: memory released \
+                             if only it exits.";
 
 const SHARED_WITH_OTHERS: &str = "Shared with other apps";
 const SHARED_WITHIN_APP: &str = "Shared within the app";
@@ -54,7 +69,8 @@ const SHARED_WITHIN_APP: &str = "Shared within the app";
 const UNCERTAIN_NOTE: &str = "* Could be noticeably off (thresholds in Settings): it \
                               includes shared memory (sections without a file) whose \
                               sharers Windows does not name; they are inferred by matching \
-                              views of the same size and contents in other processes.";
+                              views of the same size (and contents, see Settings) in \
+                              other processes.";
 
 /// Text of the link in the access notice that restarts the app elevated.
 const RESTART_LINK: &str = "Restart as administrator";
@@ -107,16 +123,22 @@ impl Sort {
     }
 }
 
-/// Sorts `apps` by `sort`; ties are ordered by name, so rows keep their places
-/// across rescans.
-fn sort_apps(apps: &mut [&AppAttribution], sort: Sort, mode: SharedMode) {
+/// Sorts `items`, each standing for the application `app(item)`, by `sort`; ties
+/// are ordered by name, so rows keep their places across rescans.
+fn sort_apps<'a, T>(
+    items: &mut [T],
+    app: impl Fn(&T) -> &'a AppAttribution,
+    sort: Sort,
+    mode: SharedMode,
+) {
     let name_order = |a: &AppAttribution, b: &AppAttribution| {
         let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
         lower(&a.name)
             .cmp(&lower(&b.name))
             .then_with(|| a.key.cmp(&b.key))
     };
-    apps.sort_by(|a, b| {
+    items.sort_by(|a, b| {
+        let (a, b) = (app(a), app(b));
         let order = match sort.column {
             Column::Name => name_order(a, b),
             Column::Processes => a.processes.len().cmp(&b.processes.len()),
@@ -135,40 +157,182 @@ fn sort_apps(apps: &mut [&AppAttribution], sort: Sort, mode: SharedMode) {
     });
 }
 
+/// Sorts the processes of an expanded application by `sort`, like the
+/// applications; the name column sorts by role, then by name. The process count
+/// says nothing about one process, so that column sorts by total. Ties are
+/// ordered by PID. Each item stands for the process `process(item)`.
+fn sort_processes<'a, T>(
+    items: &mut [T],
+    process: impl Fn(&T) -> &'a ProcessAttribution,
+    sort: Sort,
+    mode: SharedMode,
+) {
+    let name_order = |a: &ProcessAttribution, b: &ProcessAttribution| {
+        // The main process first, processes without a role last.
+        let role_rank = |p: &ProcessAttribution| match p.role.as_deref() {
+            Some(MAIN_ROLE) => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        role_rank(a)
+            .cmp(&role_rank(b))
+            .then_with(|| a.role.cmp(&b.role))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    };
+    items.sort_by(|a, b| {
+        let (a, b) = (process(a), process(b));
+        let order = match sort.column {
+            Column::Name => name_order(a, b),
+            Column::Freed => a.freed_if_ended().cmp(&b.freed_if_ended()),
+            Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
+            Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
+            Column::Processes | Column::Total => a.usage.total(mode).cmp(&b.usage.total(mode)),
+            Column::Commit => a.private_commit.cmp(&b.private_commit),
+        };
+        let order = if sort.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        order.then_with(|| a.pid.cmp(&b.pid))
+    });
+}
+
+/// What the scanner thread takes from the settings before each scan.
+#[derive(Debug, Clone, Copy)]
+struct ScannerSettings {
+    recheck: Option<Duration>,
+    detail: ScanDetail,
+}
+
+impl ScannerSettings {
+    fn of(settings: &Settings) -> Self {
+        Self {
+            recheck: settings.recheck.every(),
+            detail: settings.scan_detail(),
+        }
+    }
+}
+
+/// One row of the applications table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableRow {
+    /// Index into [`Attribution::apps`].
+    App(usize),
+    /// A process of an expanded application: indices into [`Attribution::apps`]
+    /// and [`Attribution::processes`].
+    Process { app: usize, process: usize },
+}
+
+/// The table in display order: the applications of kind `filter` (all when
+/// `None`) sorted by `sort`, each followed by its processes when its key is in
+/// `expanded` and it has more than one.
+fn table_rows(
+    a: &Attribution,
+    filter: Option<AppKind>,
+    sort: Sort,
+    mode: SharedMode,
+    expanded: &HashSet<String>,
+) -> Vec<TableRow> {
+    let mut apps: Vec<usize> = (0..a.apps.len())
+        .filter(|&i| filter.is_none_or(|kind| a.apps[i].kind == kind))
+        .collect();
+    sort_apps(&mut apps, |&i| &a.apps[i], sort, mode);
+    let mut rows = Vec::with_capacity(apps.len());
+    for i in apps {
+        let app = &a.apps[i];
+        rows.push(TableRow::App(i));
+        if app.processes.len() > 1 && expanded.contains(&app.key) {
+            let mut processes = app.processes.clone();
+            sort_processes(&mut processes, |&p| &a.processes[p], sort, mode);
+            rows.extend(
+                processes
+                    .into_iter()
+                    .map(|process| TableRow::Process { app: i, process }),
+            );
+        }
+    }
+    rows
+}
+
 pub struct ApplicationsView {
     latest: Option<Attribution>,
     /// Selected application, by key, so the selection survives rescans.
     selected: Option<String>,
+    /// Applications whose processes are listed under them, by key.
+    expanded: HashSet<String>,
     /// Only applications of this kind are listed; `None` lists all.
     filter: Option<AppKind>,
     mode: SharedMode,
     breakdown: Breakdown,
     sort: Sort,
+    /// Scans run only while the view is shown, on the schedule from the settings.
     control: SamplerControl,
+    /// Read by the scanner before each scan.
+    scanner_settings: Arc<Mutex<ScannerSettings>>,
+    power: PowerSource,
+    /// A refresh was asked for and its result has not arrived yet.
+    refreshing: bool,
+    /// Wall-clock time the shown data arrived.
+    updated_at: Option<ClockTime>,
     table_scroll: ScrollState,
     detail_scroll: ScrollState,
     /// Running as administrator; changes what the "could not be read" notice says.
     elevated: bool,
     _poll: Task<()>,
+    _power_watch: Task<()>,
 }
 
 impl ApplicationsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let settings = cx.global::<Settings>();
+        let power = power::power_source();
+        let scanner_settings = Arc::new(Mutex::new(ScannerSettings::of(settings)));
+        let shared_settings = scanner_settings.clone();
         let (rx, control) = sampler::spawn(
             "working-set-scanner",
-            SCAN_INTERVAL,
+            settings.applications_schedule(power),
             false,
             WorkingSetCollector::new,
-            |collector| collector.scan().map(|scan| attribute(&scan)),
+            move |collector| {
+                let s = *shared_settings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                collector.set_recheck_interval(s.recheck);
+                collector.set_detail(s.detail);
+                collector.scan().map(|scan| attribute(&scan))
+            },
         );
-        // The "*" thresholds are settings; re-render when they change.
-        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
+        // Refresh settings change the schedule; the "*" thresholds the rendering.
+        cx.observe_global::<Settings>(|view, cx| {
+            view.apply_settings(cx);
+            cx.notify();
+        })
+        .detach();
         let poll = sampler::forward_latest(cx, rx, |view: &mut Self, attribution| {
             view.latest = Some(attribution);
+            view.refreshing = false;
+            view.updated_at = Some(power::local_time());
+        });
+        // Cheap (one system call); a change of power source can change the schedule.
+        let power_watch = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(POWER_CHECK).await;
+            let power = power::power_source();
+            let updated = this.update(cx, |view, cx| {
+                if view.power != power {
+                    view.power = power;
+                    view.apply_settings(cx);
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                return;
+            }
         });
         Self {
             latest: None,
             selected: None,
+            expanded: HashSet::new(),
             filter: None,
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
@@ -178,11 +342,34 @@ impl ApplicationsView {
                 descending: true,
             },
             control,
+            scanner_settings,
+            power,
+            refreshing: false,
+            updated_at: None,
             table_scroll: ScrollState::default(),
             detail_scroll: ScrollState::default(),
             elevated: elevation::is_elevated(),
             _poll: poll,
+            _power_watch: power_watch,
         }
+    }
+
+    /// Applies the refresh settings for the current power source.
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.global::<Settings>();
+        self.control
+            .set_schedule(settings.applications_schedule(self.power));
+        *self
+            .scanner_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ScannerSettings::of(settings);
+    }
+
+    /// Scans now, whatever the schedule.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refreshing = true;
+        self.control.refresh();
+        cx.notify();
     }
 
     /// Explains unreadable processes and what would make them readable; when not
@@ -228,6 +415,60 @@ impl ApplicationsView {
                 let _ = view.update(cx, |_, cx| cx.emit(RestartElevated));
             },
         ))
+    }
+
+    /// A refresh button, when the shown data is from and when the next refresh is.
+    fn refresh_row(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>();
+        let schedule = match settings.applications_schedule(self.power) {
+            Schedule::Every(interval) if interval.as_secs() >= 60 => {
+                format!("refreshes every {} min", interval.as_secs() / 60)
+            }
+            Schedule::Every(interval) => format!("refreshes every {} s", interval.as_secs()),
+            Schedule::Manual if self.power == PowerSource::Battery => {
+                "on battery: refreshes only when asked (Settings)".into()
+            }
+            Schedule::Manual => "refreshes only when asked (Settings)".into(),
+        };
+        let updated = self
+            .updated_at
+            .map_or_else(String::new, |t| format!("Updated {t} · "));
+        let tooltip = if self.refreshing {
+            "Refreshing…"
+        } else {
+            "Refresh now"
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("refresh")
+                    .flex_none()
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .tooltip(tooltip::text(tooltip))
+                    .map(|d| {
+                        if self.refreshing {
+                            d.opacity(0.5)
+                        } else {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::CHROME)))
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+                        }
+                    })
+                    .child(
+                        svg()
+                            .path(REFRESH_ICON)
+                            .size(px(16.))
+                            .text_color(rgb(theme::TEXT)),
+                    ),
+            )
+            .child(muted(format!("{updated}{schedule}")))
     }
 
     /// Starts or pauses scanning; scanning only runs while the view is visible.
@@ -306,88 +547,155 @@ impl ApplicationsView {
             .filter(move |app| filter.is_none_or(|kind| app.kind == kind))
     }
 
-    fn app_table(&self, a: &Attribution, selected: &str, cx: &mut Context<Self>) -> Div {
+    /// One application row; `row` is its index in the table.
+    fn app_row(
+        &self,
+        row: usize,
+        app: &AppAttribution,
+        selected: &str,
+        max_total: u64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let mode = self.mode;
         let marks = cx.global::<Settings>().uncertainty_marks;
-        let mut apps: Vec<&AppAttribution> = self.visible_apps(a).collect();
-        sort_apps(&mut apps, self.sort, mode);
-        let max_total = apps
+        let unknown_shared = app.inaccessible_processes == app.processes.len();
+        let limited = app.inaccessible_processes > 0;
+        let key = app.key.clone();
+        let is_selected = app.key == selected;
+        // A single process is already the whole row; the detail panel names it.
+        let expandable = app.processes.len() > 1;
+        let expanded = expandable && self.expanded.contains(&app.key);
+        let expander = div()
+            .id(("expand", row))
+            .flex_none()
+            .size(px(EXPANDER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(expandable, |d| {
+                let key = app.key.clone();
+                d.rounded_sm()
+                    .hover(|s| s.bg(rgb(theme::BORDER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded.remove(&key) {
+                            this.expanded.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(if expanded {
+                                CHEVRON_DOWN_ICON
+                            } else {
+                                CHEVRON_RIGHT_ICON
+                            })
+                            .size(px(12.))
+                            .text_color(rgb(theme::TEXT_MUTED)),
+                    )
+            });
+        table_row(row)
+            .cursor_pointer()
+            .map(|d| {
+                if is_selected {
+                    d.bg(rgb(theme::SELECTED))
+                } else {
+                    d.hover(|s| s.bg(rgb(theme::CHROME)))
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(key.clone());
+                cx.notify();
+            }))
+            .child(
+                name_cell()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(expander)
+                    .child(kind_icon(("app-kind", row), app.kind))
+                    .child(div().min_w(px(0.)).truncate().child(app.name.clone())),
+            )
+            .child(cell(COL_PROCESSES, app.processes.len().to_string()))
+            .child(
+                cell(
+                    COL_BYTES,
+                    uncertain(
+                        at_least(app.freed_if_closed(), limited),
+                        freed_uncertain(marks, app),
+                    ),
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(bytes_cell(app.usage.private_total()))
+            .child(cell(
+                COL_SHARED,
+                if unknown_shared {
+                    "–".to_string()
+                } else {
+                    uncertain(
+                        at_least(app.usage.shared_total(mode), limited),
+                        fair_uncertain(marks, &app.usage, mode, app.usage.shared_total(mode)),
+                    )
+                },
+            ))
+            .child(cell(
+                COL_BYTES,
+                uncertain(
+                    at_least(app.total(mode), limited),
+                    fair_uncertain(marks, &app.usage, mode, app.total(mode)),
+                ),
+            ))
+            .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
+            .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
+                &segments(&app.usage, mode, self.breakdown),
+                max_total,
+                px(8.),
+            )))
+    }
+
+    fn app_table(&self, a: &Attribution, selected: &str, cx: &mut Context<Self>) -> Div {
+        let mode = self.mode;
+        let rows = table_rows(a, self.filter, self.sort, mode, &self.expanded);
+        // Bars are relative to the largest application in the table.
+        let max_total = rows
             .iter()
-            .map(|app| app.total(mode))
+            .filter_map(|row| match *row {
+                TableRow::App(i) => Some(a.apps[i].total(mode)),
+                TableRow::Process { .. } => None,
+            })
             .max()
             .unwrap_or(1)
             .max(1);
-
-        let rows = apps.into_iter().enumerate().map(|(i, app)| {
-            let unknown_shared = app.inaccessible_processes == app.processes.len();
-            let limited = app.inaccessible_processes > 0;
-            let key = app.key.clone();
-            let is_selected = app.key == selected;
-            div()
-                .id(("app-row", i))
-                .flex()
-                .items_center()
-                .py_1()
-                .text_sm()
-                .border_b_1()
-                .border_color(rgb(theme::BORDER))
-                .cursor_pointer()
-                .map(|d| {
-                    if is_selected {
-                        d.bg(rgb(theme::SELECTED))
-                    } else {
-                        d.hover(|s| s.bg(rgb(theme::CHROME)))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(key.clone());
-                    cx.notify();
-                }))
-                .child(
-                    name_cell()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(kind_icon(("app-kind", i), app.kind))
-                        .child(div().min_w(px(0.)).truncate().child(app.name.clone())),
-                )
-                .child(cell(COL_PROCESSES, app.processes.len().to_string()))
-                .child(
-                    cell(
-                        COL_BYTES,
-                        uncertain(
-                            at_least(app.freed_if_closed(), limited),
-                            freed_uncertain(marks, app),
-                        ),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(bytes_cell(app.usage.private_total()))
-                .child(cell(
-                    COL_SHARED,
-                    if unknown_shared {
-                        "–".to_string()
-                    } else {
-                        uncertain(
-                            at_least(app.usage.shared_total(mode), limited),
-                            fair_uncertain(marks, &app.usage, mode, app.usage.shared_total(mode)),
-                        )
-                    },
-                ))
-                .child(cell(
-                    COL_BYTES,
-                    uncertain(
-                        at_least(app.total(mode), limited),
-                        fair_uncertain(marks, &app.usage, mode, app.total(mode)),
-                    ),
-                ))
-                .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
-                .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
-                    &segments(&app.usage, mode, self.breakdown),
-                    max_total,
-                    px(8.),
-                )))
-        });
+        let selected = selected.to_string();
+        // Only the rows in view are built and laid out; the table is redrawn on
+        // every hover change, so building all of them costs CPU time.
+        let list = uniform_list(
+            "app-table",
+            rows.len(),
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let Some(a) = this.latest.as_ref() else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|i| {
+                        Some(match *rows.get(i)? {
+                            TableRow::App(app) => this
+                                .app_row(i, a.apps.get(app)?, &selected, max_total, cx)
+                                .into_any_element(),
+                            TableRow::Process { app, process } => process_row(
+                                i,
+                                a.processes.get(process)?,
+                                &a.apps.get(app)?.image,
+                                mode,
+                                this.breakdown,
+                                max_total,
+                            )
+                            .into_any_element(),
+                        })
+                    })
+                    .collect::<Vec<AnyElement>>()
+            }),
+        );
 
         let header_cell = |column: Column, label: &'static str| {
             let sorted = (self.sort.column == column).then_some(self.sort.descending);
@@ -445,7 +753,7 @@ impl ApplicationsView {
             .gap_0()
             .p_2()
             .child(header)
-            .child(scroll_y("app-table", &self.table_scroll, div().children(rows)).flex_1())
+            .child(scroll_list(&self.table_scroll, list).flex_1())
     }
 }
 
@@ -474,18 +782,20 @@ impl Render for ApplicationsView {
         let count = |kind: AppKind| a.apps.iter().filter(|app| app.kind == kind).count();
         let summary = muted(format!(
             "{} apps · {} services · {} Windows · {} kernel · {} processes · {} mapped files · \
-             scanned in {} ms · refreshed every {} s",
+             scanned in {} ms ({} unchanged processes reused)",
             count(AppKind::Application),
             count(AppKind::Service),
             count(AppKind::Windows),
             count(AppKind::Kernel),
             a.processes.len(),
-            a.modules.len(),
+            // The collector keeps paths across scans; count those mapped now.
+            a.modules.iter().filter(|m| m.processes > 0).count(),
             a.scan_duration.as_millis(),
-            SCAN_INTERVAL.as_secs(),
+            a.reused_processes,
         ));
 
-        root.child(summary)
+        root.child(self.refresh_row(cx))
+            .child(summary)
             .when(a.inaccessible_processes > 0, |d| {
                 d.child(self.access_notice(a, cx))
             })
@@ -513,6 +823,146 @@ struct Segment {
     bytes: u64,
     /// Labelled with "*": the amount depends on inferred sharers.
     marked: bool,
+}
+
+/// A row of the applications table, `row` its index; all rows have one height.
+fn table_row(row: usize) -> Stateful<Div> {
+    div()
+        .id(("row", row))
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .text_sm()
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+}
+
+/// A process of an expanded application, indented under the application's name;
+/// `row` is its index in the table.
+fn process_row(
+    row: usize,
+    p: &ProcessAttribution,
+    app_image: &str,
+    mode: SharedMode,
+    breakdown: Breakdown,
+    max_total: u64,
+) -> Stateful<Div> {
+    let limited = !p.accessible;
+    // A window title says the most; the image name only when it is not the
+    // application's own or there is no role to tell the processes apart.
+    let label = p.window_titles.first().cloned().or_else(|| {
+        (p.role.is_none() || !p.name.eq_ignore_ascii_case(app_image)).then(|| p.name.clone())
+    });
+    let suffix = more_windows(p);
+    table_row(row)
+        .hover(|s| s.bg(rgb(theme::CHROME)))
+        .child(
+            name_cell()
+                .id(("process-name", row))
+                .flex()
+                .items_center()
+                .gap_2()
+                .tooltip(tooltip::text(process_tooltip(p)))
+                // Under the application's kind icon.
+                .child(div().flex_none().w(px(EXPANDER)))
+                .children(p.role.as_deref().map(role_badge))
+                // Before the label, which takes what is left and truncates.
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(p.pid.to_string()),
+                )
+                .children(label.map(|label| div().flex_1().min_w(px(0.)).truncate().child(label)))
+                // The other windows are listed in the tooltip.
+                .children(suffix.map(|suffix| {
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(suffix)
+                })),
+        )
+        // No process count: the name takes that column too (the cells after it
+        // have fixed widths, so they stay aligned with the header).
+        .child(cell(COL_BYTES, at_least(p.freed_if_ended(), limited)))
+        .child(bytes_cell(p.usage.private_total()))
+        .child(cell(
+            COL_SHARED,
+            if limited {
+                "–".to_string()
+            } else {
+                format_bytes(p.usage.shared_total(mode))
+            },
+        ))
+        .child(cell(COL_BYTES, at_least(p.usage.total(mode), limited)))
+        .child(cell(COL_COMMIT, format_bytes(p.private_commit)))
+        .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
+            &segments(&p.usage, mode, breakdown),
+            max_total,
+            px(6.),
+        )))
+}
+
+/// Most characters of a command line shown in a tooltip.
+const COMMAND_LINE_CHARS: usize = 600;
+/// Most window titles listed in a tooltip.
+const TOOLTIP_WINDOWS: usize = 20;
+
+/// The windows after the first, which the label shows: "+2 windows".
+fn more_windows(p: &ProcessAttribution) -> Option<String> {
+    match p.window_titles.len() {
+        0 | 1 => None,
+        2 => Some("+1 window".into()),
+        n => Some(format!("+{} windows", n - 1)),
+    }
+}
+
+/// Image, PID, role, window titles and command line of a process.
+fn process_tooltip(p: &ProcessAttribution) -> String {
+    let mut text = format!("{} · PID {}", p.name, p.pid);
+    if let Some(role) = &p.role {
+        text.push_str(&format!(" · {role}"));
+    }
+    match p.window_titles.as_slice() {
+        [] => {}
+        [title] => text.push_str(&format!("\nWindow: {title}")),
+        titles => {
+            text.push_str("\nWindows:");
+            for title in titles.iter().take(TOOLTIP_WINDOWS) {
+                text.push_str(&format!("\n  {title}"));
+            }
+            if titles.len() > TOOLTIP_WINDOWS {
+                text.push_str(&format!("\n  … {} more", titles.len() - TOOLTIP_WINDOWS));
+            }
+        }
+    }
+    match &p.command_line {
+        Some(command_line) => {
+            let mut chars = command_line.chars();
+            let shown: String = chars.by_ref().take(COMMAND_LINE_CHARS).collect();
+            let more = if chars.next().is_some() { "…" } else { "" };
+            text.push_str(&format!("\n{shown}{more}"));
+        }
+        None => {
+            text.push_str("\nCommand line not readable (another user's or a protected process).")
+        }
+    }
+    text
+}
+
+/// What a process does in its application, e.g. "Renderer".
+fn role_badge(role: &str) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_sm()
+        .bg(rgb(theme::BORDER))
+        .text_xs()
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(role.to_string())
 }
 
 /// Labels and colours of the segments for `breakdown`, in bar order.
@@ -570,7 +1020,8 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                 kind(PageKind::Jit, "JIT code", s[4]),
                 kind(PageKind::PrivateData, "Private data (heap, stacks)", s[0]),
                 Segment {
-                    label: "Not readable (private)",
+                    // Unreadable processes, or classification off in Settings.
+                    label: "Private, not classified",
                     color: theme::TRACK,
                     bytes: usage.private_unclassified,
                     marked: false,
@@ -593,7 +1044,7 @@ fn detail_panel(
 
     let process_rows = processes.iter().take(DETAIL_PROCESSES).map(|p| {
         small_row(
-            format!("{} · {}", p.name, p.pid),
+            format!("{} · {}", p.role.as_deref().unwrap_or(&p.name), p.pid),
             [
                 format_bytes(p.usage.private_total()),
                 if p.accessible {
@@ -848,7 +1299,7 @@ fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .size(px(22.))
+        .size(px(KIND_ICON))
         .rounded_md()
         .bg(rgba(color << 8 | theme::KIND_TILE_ALPHA))
         .flex()
@@ -979,7 +1430,7 @@ mod tests {
 
     fn sorted(apps: &[AppAttribution], sort: Sort) -> Vec<&str> {
         let mut refs: Vec<&AppAttribution> = apps.iter().collect();
-        sort_apps(&mut refs, sort, SharedMode::Fair);
+        sort_apps(&mut refs, |a| *a, sort, SharedMode::Fair);
         refs.iter().map(|a| a.name.as_str()).collect()
     }
 
@@ -1017,6 +1468,101 @@ mod tests {
                 .clicked(Column::Total)
                 .descending
         );
+    }
+
+    #[test]
+    fn more_windows_counts_those_after_the_first() {
+        let with = |n: usize| ProcessAttribution {
+            window_titles: (0..n).map(|i| format!("w{i}")).collect(),
+            ..Default::default()
+        };
+        assert_eq!(more_windows(&with(0)), None);
+        assert_eq!(more_windows(&with(1)), None);
+        assert_eq!(more_windows(&with(2)).as_deref(), Some("+1 window"));
+        assert_eq!(more_windows(&with(4)).as_deref(), Some("+3 windows"));
+    }
+
+    /// Two applications, `b` with processes 0 (commit 5) and 1 (commit 9), `a`
+    /// a service with process 2.
+    fn attribution() -> Attribution {
+        let process = |pid: u32, commit: u64| ProcessAttribution {
+            pid,
+            name: "x.exe".into(),
+            private_commit: commit,
+            ..Default::default()
+        };
+        let mut a = app("a", 1, 50);
+        a.kind = AppKind::Service;
+        a.processes = vec![2];
+        let mut b = app("b", 2, 14);
+        b.processes = vec![0, 1];
+        Attribution {
+            processes: vec![process(10, 5), process(11, 9), process(12, 50)],
+            apps: vec![b, a],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn table_rows_list_sorted_apps_with_expanded_processes() {
+        let a = attribution();
+        let sort = Sort {
+            column: Column::Commit,
+            descending: true,
+        };
+        let none = HashSet::new();
+        assert_eq!(
+            table_rows(&a, None, sort, SharedMode::Fair, &none),
+            [TableRow::App(1), TableRow::App(0)]
+        );
+        // Processes follow their application, sorted by the same column.
+        let expanded: HashSet<String> = ["b".to_string()].into();
+        assert_eq!(
+            table_rows(&a, None, sort, SharedMode::Fair, &expanded),
+            [
+                TableRow::App(1),
+                TableRow::App(0),
+                TableRow::Process { app: 0, process: 1 },
+                TableRow::Process { app: 0, process: 0 },
+            ]
+        );
+        // The filter applies to applications; a single process is not expanded.
+        let all: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+        assert_eq!(
+            table_rows(&a, Some(AppKind::Service), sort, SharedMode::Fair, &all),
+            [TableRow::App(1)]
+        );
+    }
+
+    #[test]
+    fn processes_sort_by_role_with_main_first() {
+        let process = |pid: u32, role: Option<&str>, commit: u64| ProcessAttribution {
+            pid,
+            name: "a.exe".into(),
+            role: role.map(Into::into),
+            private_commit: commit,
+            ..Default::default()
+        };
+        let procs = [
+            process(5, None, 10),
+            process(4, Some("Renderer"), 30),
+            process(3, Some(MAIN_ROLE), 20),
+            process(2, Some("GPU"), 30),
+        ];
+        let by = |column, descending| {
+            let mut refs: Vec<&ProcessAttribution> = procs.iter().collect();
+            sort_processes(
+                &mut refs,
+                |p| *p,
+                Sort { column, descending },
+                SharedMode::Fair,
+            );
+            refs.iter().map(|p| p.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(by(Column::Name, false), [3, 2, 4, 5]);
+        // Equal amounts keep PID order either way.
+        assert_eq!(by(Column::Commit, true), [2, 4, 3, 5]);
+        assert_eq!(by(Column::Commit, false), [5, 3, 2, 4]);
     }
 
     #[test]

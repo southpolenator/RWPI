@@ -5,13 +5,13 @@
 //! out, so it never lags a frame behind. The thumb can be dragged; clicking the
 //! track jumps there.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, Bounds, DispatchPhase, Div, ElementId, Hitbox,
     HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle,
+    ScrollHandle, UniformList, UniformListScrollHandle, UniformListScrollState,
 };
 
 use crate::theme;
@@ -20,11 +20,38 @@ const WIDTH: Pixels = px(8.);
 const MIN_THUMB: Pixels = px(24.);
 
 /// Scroll position plus scrollbar drag state; one per scrolling element.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScrollState {
     handle: ScrollHandle,
+    /// The same scroll position, for a `uniform_list` ([`scroll_list`]).
+    list: UniformListScrollHandle,
     /// While dragging: where in the thumb it was grabbed (distance from its top).
     grab: Rc<Cell<Option<Pixels>>>,
+}
+
+impl Default for ScrollState {
+    fn default() -> Self {
+        let handle = ScrollHandle::new();
+        Self {
+            list: UniformListScrollHandle(Rc::new(RefCell::new(UniformListScrollState {
+                base_handle: handle.clone(),
+                ..Default::default()
+            }))),
+            handle,
+            grab: Rc::default(),
+        }
+    }
+}
+
+/// A `uniform_list` with a scrollbar: only the visible rows are built and laid
+/// out, which matters for long tables (every hover redraws the window). Size the
+/// returned element (e.g. `flex_1()`); the list fills it.
+pub fn scroll_list(state: &ScrollState, list: UniformList) -> Div {
+    div()
+        .relative()
+        .min_h(px(0.))
+        .child(list.size_full().track_scroll(&state.list))
+        .child(scrollbar(state))
 }
 
 /// `content` scrolled vertically, with a scrollbar. Size the returned element

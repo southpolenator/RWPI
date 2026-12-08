@@ -15,6 +15,8 @@ crates/
   rwpi-core/            platform-independent data model
     src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
+    src/hash.rs           FastMap: fast hasher for the page maps
+    src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/metric.rs         MetricKind – identifiers of tracked metrics
     src/sample.rs         Sample – one timestamped metric value
@@ -22,16 +24,17 @@ crates/
   rwpi-collectors/      Windows data sources
     src/lib.rs            Collector trait
     src/system.rs         static system info (Windows version via RtlGetVersion)
+    src/power.rs          power source (battery or plugged in) and local time
     src/elevation.rs      elevation check and elevated restart (UAC)
     src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
     src/process.rs        system process list (NtQuerySystemInformation)
-    src/identity.rs       process identity: image path, description, services, windows
+    src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs, disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/sampler.rs        generic sampler thread (pausable) + forwarding to views
+    src/sampler.rs        sampler thread (pausable; periodic or manual schedule; refresh on demand) + forwarding to views
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
@@ -105,7 +108,50 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
-  view) to get a draggable overlay scrollbar.
+  view) to get a draggable overlay scrollbar; long lists use `scroll_list` with a
+  `uniform_list` instead.
+
+### Battery and CPU use
+
+RWPI runs for a long time next to the programs it measures, often on laptops. Its
+own CPU time and wake-ups cost battery and disturb the figures it shows, so every
+view and collector follows these rules (the current mechanism is described under
+"Refresh and battery" and "Scan performance"):
+
+- **Sample only what is visible.** Every sampler is paused while its view is hidden:
+  `RootView::show` calls the view's `set_active`. A new view adds itself there.
+- **No busy waiting.** Background work goes through `sampler::spawn` with a
+  `Schedule`; it sleeps until a sample is due or its control changes. No hand-made
+  `loop { sleep(..) }` that polls for state, and no thread or timer that wakes up
+  when there is nothing to do.
+- **Expensive data is refreshed rarely and on the user's terms.** Anything costing
+  more than a few milliseconds per sample (per-process handles, page-level scans,
+  `ReadProcessMemory`, UI Automation, walking many objects) gets a configurable
+  schedule in Settings, follows the on-battery policy (manual only by default, like
+  `Settings::applications_schedule`) and has a refresh button in its view. Cheap
+  counters (PDH, `SystemProcessInformation`) may sample every second while visible.
+- **Do not redo unchanged work.** Cache results across samples, keyed by process
+  instance (PID and creation time), and reuse them only when a cheap signal proves
+  nothing changed (as the working-set scan does with page-fault counts and entry
+  hashes). Prove reuse with a test that computes the full result as well and
+  compares the two.
+- **Do not spawn processes** (CLI tools such as `code --status`) to collect data,
+  and avoid one-off costs of seconds; per-application detail that needs them
+  belongs in an on-demand explorer view, not in an overview.
+- **Build only what is visible.** Long lists use `uniform_list`
+  (`components::scrollbar::scroll_list`), so a redraw builds and lays out only
+  the rows in view; rows then need one fixed height.
+- **Render only on change.** Re-render when data or settings change, not on a timer:
+  show when data is from as a wall-clock time ("Updated 12:44:17"), not as an age
+  that needs ticking. No continuous animations.
+- **Bursts over constant load.** Parallel work is fine when it finishes sooner
+  (scanning uses half the logical processors, at most 4); constant background load
+  is not.
+- **Measure.** A new collector or sample is timed in a release build, first sample
+  and steady state, and its cost recorded in this file. Cheap checks that only gate
+  a policy (the power source) run at most every 30 s.
+- Known exception, to be removed: `forward_latest` checks each sampler's channel
+  every 200 ms while the app runs.
 
 ## Key technical decisions
 
@@ -171,7 +217,10 @@ allocation base) and page offset in the mapping, so sharers are counted exactly.
 `rwpi_core::attribution::attribute` then charges each sharer 1/N of a page and
 computes per-app "freed if closed" (private + pages no other app uses). The
 Applications table lists apps by it ("Freed" column) by default; clicking a column
-header sorts by that column (again: reverses the order).
+header sorts by that column (again: reverses the order). An app with several
+processes expands (chevron) into one row per process, sorted by the same column;
+a process's "Freed" is what ending only it releases (private + shared pages in no
+other working set, `ProcessAttribution::freed_if_ended`).
 
 Shareable pages without a file (pagefile-backed sections, i.e. shared memory) have
 no identity visible from user mode, so their sharers are inferred (no user-mode API,
@@ -199,7 +248,9 @@ mapping it):
 - `crates/rwpi-collectors/tests/freed_if_closed.rs` checks all of this end to end:
   the test binary copies itself, starts process trees that make known amounts of
   private memory, shared files, a shared PE image and shared sections resident, and
-  compares a real scan against idle copies. Run it unelevated and as administrator.
+  compares a real scan against idle copies, twice: in a full scan and in the next
+  one, which must reuse every helper process (see below). Run it unelevated and as
+  administrator.
 
 - Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Unelevated, only the user's
   own processes open; elevated, `SeDebugPrivilege` is enabled. Unreadable processes
@@ -237,9 +288,85 @@ mapping it):
   every attached process. Logging is set up with `log_internal_errors(false)`,
   because tracing-subscriber reports a failed write with `eprintln!`, which panics
   on a broken stderr (the pipe, once the old instance has ended).
-- A scan takes ~1–3 s (release) for ~450 processes, depending on how much memory is
-  resident, so it runs every 5 s and only while the Applications view is visible
-  (`SamplerControl::set_active`).
+- Scans run only while the Applications view is visible
+  (`SamplerControl::set_active`), on the schedule from Settings (see "Refresh and
+  battery").
+
+### Scan performance
+
+Measured unelevated on a desktop (~420 processes, ~165 readable, 2 M shared
+pages), release build: a full scan took ~3.4 s before these measures, a scan now
+takes ~1.8 s the first time and ~0.4–0.5 s afterwards, `attribute()` ~90 ms
+(was ~550 ms). Without them the time went to region queries (`VirtualQueryEx`,
+~125 k calls, 0.8 s), `QueryWorkingSet` (0.5 s), reading shared-memory contents
+(1 s), mapped-file names (0.2 s) and hashing in `attribute()`. None of the
+measures changes a result:
+
+- **Reuse.** Each process's entries are read every scan, but their
+  classification (regions, mapped files, view sizes) is reused when the process is
+  the same instance, its page-fault count is unchanged and its entries (address,
+  protection, shared bit; not the share count) hash the same. A page enters a
+  working set only through a fault, so no view can have been replaced. Share
+  counts come from the fresh entries; shared-memory contents are read every scan,
+  since writes do not fault. About 70–85 % of readable processes are reused.
+  The one case reuse misses is a mapped file renamed while mapped (updaters rename
+  in-use DLLs): a reused process keeps the old name. It lasts only while that
+  process stays completely idle, since any page fault reclassifies it; the
+  "Recheck all" setting (never by default, every 10 min or every minute) bounds it
+  with full scans (`WorkingSetCollector::set_recheck_interval`). The file-path
+  table persists across scans for reuse and is reset when mostly unused.
+- **Threads.** Processes are scanned, and contents read, on half the logical
+  processors (at most 4).
+- **Hashing.** `rwpi_core::hash::FastMap` (FxHash) replaces SipHash for the page
+  maps; page numbers from the kernel cannot be used for hash flooding.
+
+Tests: `working_set::tests::reused_classification_equals_a_fresh_one` classifies
+every reused process afresh as well on the live system and requires identical
+results (typically ~400 reused process scans compared per run); the end-to-end
+test repeats all its checks on a reusing scan.
+
+Two optional parts of a scan can be turned off in Settings (`ScanDetail`); neither
+changes private, total or "freed if closed" figures. Measured with scans 5 s
+apart: 536 ms per refresh with both, 263 ms without content matching, 244 ms
+without both (the breakdown saves more when fewer processes are reused, i.e. at
+longer intervals):
+
+- **Match shared memory: size and contents / size only.** Contents of shared memory
+  without a file are read only to tell views of different sections of one size
+  apart. Size only matches by view size and position: more sharers are estimates
+  (*), and unrelated sections of one size can count as shared.
+- **Content breakdown: on / off.** Classifying private pages (code, image data, JIT,
+  heap) needs a region query for every region with only private pages, about
+  half of all queries. Off, they count as "Private, not classified"
+  (`PageScan::private_unclassified`). Changing it reclassifies everything once.
+
+Browser tab reading was removed (see "Applications, services, Windows, kernel").
+
+The Applications table is a `uniform_list` (`components::scrollbar::scroll_list`):
+only the visible rows are built and laid out, which matters because every hover
+change redraws the window. Moving the mouse over the table for 5 s cost ~500 ms
+of CPU with all ~215 rows built and ~70 ms afterwards. GPUI itself wakes the main
+thread on every vsync even when idle (~19 ms of CPU per second at this revision).
+
+### Refresh and battery
+
+Memory use changes slowly and every scan costs CPU time, so the Applications view
+refreshes rarely and lets the user choose (Settings, `settings.rs`):
+
+- **Refresh every** 5 s / 15 s (default) / 1 min / manual. A refresh icon button
+  ("Refresh now" tooltip) in the view scans on demand; the view shows when its
+  data is from (wall-clock time, so no timer re-renders it).
+- **On battery**: same as plugged in, or manual only (default). The power source
+  (`rwpi_collectors::power`, `GetSystemPowerStatus`) is checked every 30 s.
+- **Recheck all**, **Match shared memory** and **Content breakdown**: see "Scan
+  performance".
+
+Samplers (`sampler.rs`) sleep on a condition variable until a sample is due or
+their control changes (pause, schedule, refresh request), so a paused or manual
+sampler does not wake up at all; the interval runs from the start of a sample.
+The first sample is taken as soon as a sampler is active, even when manual, so a
+view is never empty. The System view samples every second, only while visible.
+The UI still checks each sampler's channel every 200 ms (`forward_latest`).
 
 ### Applications, services, Windows, kernel
 
@@ -253,7 +380,11 @@ opening processes, so it works unelevated:
 | Image path | `NtQuerySystemInformation(SystemProcessIdInformation)` (class 88), NT path mapped to a drive with `QueryDosDeviceW` |
 | Display name | `FileDescription` from the image's version resource, cached per path |
 | Hosted services | `EnumServicesStatusExW(SC_ENUM_PROCESS_INFO)`, including per-user services |
-| Has a window | `EnumWindows`: visible, unowned, titled top-level windows |
+| Windows and their titles | `EnumWindows`: visible, unowned, titled top-level windows, in z-order |
+| Command line (roles only) | `NtQueryInformationProcess(ProcessCommandLineInformation)` with `PROCESS_QUERY_LIMITED_INFORMATION`; cached per PID + creation time |
+
+The command line is the one item that needs a process handle; unelevated it is
+read only for the user's own processes, which is where the roles matter.
 
 Each process first gets a kind of its own: **Kernel** (System, and Registry /
 Secure System / Memory Compression under it), **Service** (hosts a running
@@ -269,6 +400,23 @@ service), **Windows** (image in the Windows directory) or **App**. Then:
 - Top-level processes of the same kind and image are one group (several instances
   of one program). Services are named by display name (per-user `_<id>` suffix
   dropped), apps and Windows components by file description.
+
+`rwpi_core::roles` tags what each process of an app does, from its command line:
+Chromium-based programs (Chrome, Edge, WebView2, Electron apps) pass `--type=`
+(renderer, gpu-process, utility with `--utility-sub-type=…mojom.…Service`, …),
+Firefox ends helper command lines with the type (`tab`, `gpu`, `rdd`, `utility`, …).
+A process without a role that shares its image with a tagged helper in its group is
+the "Main process". A process row shows its front-most window title (and "+N
+windows"), its tooltip all window titles and the full command line.
+
+Not done, on purpose: neither browser names the page or site a content process
+shows, and no API maps a tab or window to its processes (Edge publishes tab names
+to Task Manager through an undocumented interface), so "freed if closed" per tab
+or window cannot be computed from outside. Browser tab titles were read through
+UI Automation for a while and removed: they cost ~100 ms per refresh (0.8 s on
+the first) and, without the mapping, add nothing the user cannot see. VS Code's
+`code --status` does map windows to processes but takes ~3 s and starts a
+process, so it would only fit an on-demand per-application view.
 
 ### Program icon
 
@@ -289,12 +437,17 @@ service), **Windows** (image in the Windows directory) or **App**. Then:
 ## Building and running
 
 ```sh
-cargo run -p rwpi-app      # build and run the app
-cargo build --workspace    # build everything
-cargo test --workspace     # tests
+cargo run --release -p rwpi-app   # build and run the app
+cargo build --workspace           # build everything (quality gate)
+cargo test --workspace            # tests
 ```
 
-The first build compiles GPUI and takes several minutes.
+The first build compiles GPUI and takes several minutes (per profile).
+
+Run, evaluate and profile the **release** build: it is what users run, and debug
+builds are unoptimized and much slower (page scans, `attribute()`, GPUI layout), so
+their timings mislead. Debug builds are for debugging only. Timings in this file
+are from release builds; measure new collectors and views the same way.
 
 ## Status
 

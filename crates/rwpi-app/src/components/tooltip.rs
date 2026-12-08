@@ -1,15 +1,20 @@
 //! Plain text tooltips. GPUI only provides the hook (`.tooltip(builder)`); the
 //! tooltip itself is a view.
 
-use gpui::{div, prelude::*, rgb, AnyView, App, Context, SharedString, Window};
+use gpui::{div, prelude::*, px, rgb, AnyView, App, Context, SharedString, Window};
 
 use crate::theme;
+
+/// Long text (command lines, explanations) wraps at this width instead of running
+/// off the window.
+const MAX_WIDTH: f32 = 560.;
 
 struct TextTooltip(SharedString);
 
 impl Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .max_w(px(MAX_WIDTH))
             .px_2()
             .py_1()
             .rounded_md()

@@ -1,10 +1,13 @@
-//! Process identity: image path, file description, hosted services and whether a
-//! process owns a window. `rwpi_core::apps` uses it to group processes into
-//! applications, services, Windows components and kernel.
+//! Process identity: image path, file description, hosted services, window titles
+//! and command line. `rwpi_core::apps` uses it to group processes into
+//! applications, services, Windows components and kernel, `rwpi_core::roles` to
+//! tell what each process of an application does.
 //!
-//! None of this needs a process handle, so it works for every process without
-//! elevation: image paths come from `NtQuerySystemInformation`
-//! (`SystemProcessIdInformation`), services from the service control manager.
+//! All but the command line work without a process handle, so for every process
+//! without elevation: image paths come from `NtQuerySystemInformation`
+//! (`SystemProcessIdInformation`), services from the service control manager. The
+//! command line needs `PROCESS_QUERY_LIMITED_INFORMATION`, which unelevated callers
+//! get for their own processes.
 
 #[cfg(windows)]
 pub(crate) use imp::IdentityResolver;
@@ -22,7 +25,13 @@ mod imp {
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
     };
-    use windows::Win32::Foundation::{ERROR_MORE_DATA, HWND, LPARAM, STATUS_INFO_LENGTH_MISMATCH};
+    use windows::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, HANDLE, HWND, LPARAM, STATUS_BUFFER_OVERFLOW,
+        STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    };
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, QueryDosDeviceW,
         VerQueryValueW,
@@ -33,9 +42,10 @@ mod imp {
         SERVICE_ACTIVE, SERVICE_USER_OWN_PROCESS, SERVICE_USER_SHARE_PROCESS, SERVICE_WIN32,
     };
     use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
-        GW_OWNER,
+        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, GW_OWNER,
     };
 
     use crate::process::ProcessEntry;
@@ -72,6 +82,12 @@ mod imp {
         windows_dir: String,
         /// File description by image path, of the images seen in the last scan.
         descriptions: HashMap<String, Option<String>>,
+        /// Command line by (PID, creation time), of the processes in the last scan;
+        /// a process's command line does not change once it has started.
+        command_lines: HashMap<(u32, u64), Option<String>>,
+        /// For `ProcessCommandLineInformation`; u64 for the alignment of the
+        /// `UNICODE_STRING` at its start.
+        command_line_buf: Vec<u64>,
         path_buf: Vec<u16>,
         /// For `EnumServicesStatusExW`; u64 for the alignment of the records.
         services_buf: Vec<u64>,
@@ -84,6 +100,8 @@ mod imp {
                 devices: Vec::new(),
                 windows_dir: windows_dir(),
                 descriptions: HashMap::new(),
+                command_lines: HashMap::new(),
+                command_line_buf: vec![0; 1024],
                 path_buf: vec![0; 1024],
                 services_buf: vec![0; 8 * 1024],
                 services_failing: false,
@@ -107,12 +125,23 @@ mod imp {
                     HashMap::new()
                 }
             };
-            let windowed = windowed_pids();
+            let mut windows = top_level_windows();
 
             let mut seen = HashSet::new();
+            let mut live = HashSet::new();
             let mut infos = Vec::with_capacity(processes.len());
             for p in processes {
                 let pid = p.memory.pid;
+                let instance = (pid, p.create_time);
+                live.insert(instance);
+                let command_line = match self.command_lines.get(&instance) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let read = command_line(pid, &mut self.command_line_buf);
+                        self.command_lines.insert(instance, read.clone());
+                        read
+                    }
+                };
                 let path = self.image_path(pid);
                 let description = path.as_ref().and_then(|path| {
                     seen.insert(path.clone());
@@ -124,6 +153,9 @@ mod imp {
                 let windows_component = path
                     .as_ref()
                     .is_some_and(|path| path.to_lowercase().starts_with(&self.windows_dir));
+                let mut window_titles = windows.remove(&pid).unwrap_or_default();
+                let has_window = !window_titles.is_empty();
+                window_titles.retain(|title| !title.is_empty());
                 infos.push(ProcessInfo {
                     pid,
                     name: p.memory.name.clone(),
@@ -133,10 +165,14 @@ mod imp {
                     description,
                     windows_component,
                     services: services.remove(&pid).unwrap_or_default(),
-                    has_window: windowed.contains(&pid),
+                    has_window,
+                    window_titles,
+                    command_line,
                 });
             }
             self.descriptions.retain(|path, _| seen.contains(path));
+            self.command_lines
+                .retain(|instance, _| live.contains(instance));
             infos
         }
 
@@ -443,37 +479,108 @@ mod imp {
         }
     }
 
-    /// PIDs owning a visible, titled, unowned top-level window: the windows a user
-    /// would call the program's windows.
-    fn windowed_pids() -> HashSet<u32> {
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by OpenProcess and is closed only here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The command line the process was started with; `None` when the process
+    /// cannot be opened (other users' processes without elevation, protected
+    /// processes) or has none (System, Registry).
+    fn command_line(pid: u32, buf: &mut Vec<u64>) -> Option<String> {
+        // SAFETY: OpenProcess has no memory-safety preconditions.
+        let handle = OwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+        );
+        const MAX_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_ATTEMPTS {
+            let bytes = u32::try_from(buf.len() * size_of::<u64>()).ok()?;
+            let mut needed = 0u32;
+            // SAFETY: `buf` is writable for `bytes` bytes and aligned for the
+            // UNICODE_STRING the call writes at its start, followed by the text.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    handle.0,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr().cast(),
+                    bytes,
+                    &mut needed,
+                )
+            };
+            if [
+                STATUS_INFO_LENGTH_MISMATCH,
+                STATUS_BUFFER_TOO_SMALL,
+                STATUS_BUFFER_OVERFLOW,
+            ]
+            .contains(&status)
+            {
+                if needed <= bytes {
+                    return None;
+                }
+                buf.resize((needed as usize).div_ceil(size_of::<u64>()), 0);
+                continue;
+            }
+            if status.is_err() {
+                return None;
+            }
+            let start = buf.as_ptr() as usize;
+            let end = start + bytes as usize;
+            // SAFETY: on success the buffer starts with an initialised UNICODE_STRING.
+            let s = unsafe { &*buf.as_ptr().cast::<UnicodeString>() };
+            let len = usize::from(s.length);
+            let text = s.buffer as usize;
+            // The text follows the header inside `buf`; anything else is unexpected.
+            if len == 0 || text < start || text + len > end || !text.is_multiple_of(2) {
+                return None;
+            }
+            // SAFETY: `text..text + len` lies within `buf` (checked above), which the
+            // call initialised, and is aligned for u16.
+            let units = unsafe { std::slice::from_raw_parts(s.buffer, len / 2) };
+            return Some(String::from_utf16_lossy(units));
+        }
+        None
+    }
+
+    /// Owners of a visible, titled, unowned top-level window (the windows a user
+    /// would call the program's windows) with their titles, in z-order
+    /// (front-most first, as `EnumWindows` lists them).
+    fn top_level_windows() -> HashMap<u32, Vec<String>> {
         unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            // SAFETY: `lparam` is the address of the set passed to EnumWindows below,
+            // SAFETY: `lparam` is the address of the map passed to EnumWindows below,
             // which outlives the enumeration and is not otherwise accessed during it.
-            let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+            let windows = unsafe { &mut *(lparam.0 as *mut HashMap<u32, Vec<String>>) };
             // SAFETY: `hwnd` is a window handle provided by EnumWindows; these calls
             // tolerate windows destroyed in the meantime.
             unsafe {
-                if IsWindowVisible(hwnd).as_bool()
-                    && GetWindow(hwnd, GW_OWNER).is_err()
-                    && GetWindowTextLengthW(hwnd) > 0
+                let len = GetWindowTextLengthW(hwnd);
+                if len > 0 && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd, GW_OWNER).is_err()
                 {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    pids.insert(pid);
+                    let mut text = vec![0u16; len as usize + 1];
+                    let copied = GetWindowTextW(hwnd, &mut text).max(0) as usize;
+                    let title = String::from_utf16_lossy(&text[..copied.min(text.len())]);
+                    let title = title.trim();
+                    // A title can vanish between the two calls; the window still counts.
+                    windows.entry(pid).or_default().push(title.to_string());
                 }
             }
             true.into()
         }
 
-        let mut pids = HashSet::new();
-        // SAFETY: the callback only uses `lparam` as the set's address, valid for the
+        let mut windows = HashMap::new();
+        // SAFETY: the callback only uses `lparam` as the map's address, valid for the
         // duration of the call.
         if let Err(e) =
-            unsafe { EnumWindows(Some(visit), LPARAM(ptr::from_mut(&mut pids) as isize)) }
+            unsafe { EnumWindows(Some(visit), LPARAM(ptr::from_mut(&mut windows) as isize)) }
         {
             tracing::debug!("EnumWindows failed: {e}");
         }
-        pids
+        windows
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -506,6 +613,18 @@ mod imp {
         }
 
         #[test]
+        fn command_line_grows_its_buffer() {
+            let mut buf = vec![0u64; 1];
+            let read = command_line(std::process::id(), &mut buf).expect("own command line");
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            for arg in args.iter().filter(|a| !a.contains([' ', '"'])) {
+                assert!(read.contains(arg.as_str()), "{arg} not in {read}");
+            }
+            assert!(buf.len() > 1);
+            assert_eq!(command_line(0, &mut buf), None);
+        }
+
+        #[test]
         fn identifies_own_process() {
             let mut lister = crate::process::ProcessLister::default();
             let entries = lister.entries().expect("process list");
@@ -517,6 +636,10 @@ mod imp {
             let path = me.path.as_deref().expect("own image path");
             assert!(std::path::Path::new(path).is_file(), "{path}");
             assert!(!me.windows_component);
+            let exe = std::env::current_exe().expect("own exe");
+            let exe_name = exe.file_stem().expect("file name").to_string_lossy();
+            let command_line = me.command_line.as_deref().expect("own command line");
+            assert!(command_line.contains(&*exe_name), "{command_line}");
 
             let svchost = infos
                 .iter()

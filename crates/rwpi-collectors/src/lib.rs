@@ -8,6 +8,7 @@ pub mod gpu;
 mod identity;
 pub mod memory;
 pub mod network;
+pub mod power;
 pub mod process;
 pub mod system;
 pub mod working_set;

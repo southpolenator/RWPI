@@ -13,8 +13,21 @@ pub const KIND_APP_ICON: &str = "icons/kind-app.svg";
 pub const KIND_SERVICE_ICON: &str = "icons/kind-service.svg";
 pub const KIND_WINDOWS_ICON: &str = "icons/kind-windows.svg";
 pub const KIND_KERNEL_ICON: &str = "icons/kind-kernel.svg";
+/// Expander of a collapsed / expanded table row.
+pub const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+pub const REFRESH_ICON: &str = "icons/refresh.svg";
 
 const ASSETS: &[(&str, &[u8])] = &[
+    (REFRESH_ICON, include_bytes!("../assets/icons/refresh.svg")),
+    (
+        CHEVRON_RIGHT_ICON,
+        include_bytes!("../assets/icons/chevron-right.svg"),
+    ),
+    (
+        CHEVRON_DOWN_ICON,
+        include_bytes!("../assets/icons/chevron-down.svg"),
+    ),
     (
         KIND_APP_ICON,
         include_bytes!("../assets/icons/kind-app.svg"),

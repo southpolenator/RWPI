@@ -254,10 +254,14 @@ impl RootView {
             self.last_memory_screen = screen;
         }
         self.close_menu();
-        // The working-set scan is expensive; run it only while its view is visible.
+        // Sample only what is visible: the working-set scan is expensive, and any
+        // periodic wake-up costs battery.
         self.applications
             .read(cx)
             .set_active(screen == Screen::MemoryApplications);
+        self.memory
+            .read(cx)
+            .set_active(screen == Screen::MemorySystem);
         cx.notify();
     }
 
@@ -366,8 +370,9 @@ impl RootView {
                     if let Some(handoff) = handoff {
                         tracing::info!("restarted elevated; relaying its output until it exits");
                         let _ = this.update(cx, |this, cx| {
-                            // Stop the working-set scan; the views go with the window.
+                            // Stop sampling; the views go with the window.
                             this.applications.read(cx).set_active(false);
+                            this.memory.read(cx).set_active(false);
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {
