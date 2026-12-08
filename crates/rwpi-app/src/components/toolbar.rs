@@ -106,6 +106,31 @@ pub fn views_group(id: impl Into<ElementId>, popup: bool) -> Stateful<Div> {
         })
 }
 
+/// An icon-only toolbar button, named by its tooltip. The caller adds `on_click`.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    tip: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded_md()
+        .cursor_pointer()
+        .when(active, |d| d.bg(rgb(theme::PANEL)))
+        .hover(|s| s.bg(rgb(theme::PANEL)))
+        .tooltip(tooltip::text(tip))
+        .child(svg().path(icon).size(px(15.)).text_color(rgb(if active {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        })))
+}
+
 /// Shield icon with an "Administrator" label: green when running elevated, red
 /// otherwise. The caller attaches `on_click` when not elevated (restart elevated).
 pub fn admin_indicator(id: impl Into<ElementId>, elevated: bool, waiting: bool) -> Stateful<Div> {

@@ -6,7 +6,9 @@ mod app;
 mod assets;
 mod components;
 mod console;
+mod restore;
 mod sampler;
+mod settings;
 mod theme;
 mod views;
 

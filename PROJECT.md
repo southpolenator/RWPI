@@ -32,10 +32,12 @@ crates/
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
     src/sampler.rs        generic sampler thread (pausable) + forwarding to views
+    src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
+    src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, memory, applications; processes, disk, network are stubs)
+    src/views/            top-level screens (overview, memory, applications; processes, disk, network are stubs); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, widgets: panel/tile/heading/segmented helpers; chart stub)
 ```
@@ -87,7 +89,12 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
   the mouse leaves tab and pop-up. Clicking the tab itself
   opens the area's last shown view. Pages do not repeat the area/view name as
   a title. Toolbar right: a shield + "Administrator" indicator, green when elevated,
-  red (click to restart elevated) when not.
+  red (click to restart elevated) when not, and a gear button opening Settings.
+- Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
+  `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
+  depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)
+  is a modal overlay owned by `RootView` while open; Escape, a click outside or
+  "Close" dismisses it. GPUI has no text input, so options are segmented choices.
 - Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
   `AssetSource`). Tooltips use `components::tooltip::text`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
@@ -157,23 +164,63 @@ tables, driver-locked memory). Splitting it further needs per-page working-set d
 `WorkingSetCollector` lists every process working set with `QueryWorkingSet`
 (resident pages, "shareable" bit, kernel share count). Shareable pages in
 `MEM_IMAGE`/`MEM_MAPPED` regions are keyed by mapped file (`GetMappedFileNameW` on the
-allocation base) and page offset in the mapping, so sharers are counted exactly;
-shareable pages without a file fall back to the share count (saturates at 7).
+allocation base) and page offset in the mapping, so sharers are counted exactly.
 `rwpi_core::attribution::attribute` then charges each sharer 1/N of a page and
-computes per-app "freed if closed" (private + pages no other app uses).
+computes per-app "freed if closed" (private + pages no other app uses). The
+Applications table lists apps by it ("Freed" column).
+
+Shareable pages without a file (pagefile-backed sections, i.e. shared memory) have
+no identity visible from user mode, so their sharers are inferred (no user-mode API,
+including the admin-only Superfetch PFN query, maps a shared page to the processes
+mapping it):
+
+- Views are matched by view size, page offset, page contents and (elevated) the
+  kernel share count, which saturates at 7. Unelevated, Windows reports a share count
+  of 7 for every such page, so the number of matching views stands in for it and
+  fair shares become estimates.
+- A page in one working set (exact count 1) is certainly the app's own. Otherwise, if
+  enough matching views exist and all are in one app, it is shared within it; if they
+  span apps and their number equals the count, it is shared with other apps; else
+  "sharers unknown" (not counted as freed).
+- Almost every process maps some such memory (sections shared with system
+  components), so a value is marked "*" in the view only when the fair share of
+  memory with inferred or unknown sharers (`MemoryUse::sharing_uncertainty`), or with
+  an estimated number of sharers (`fair_share_uncertainty`), is a noticeable part of
+  it (`Noticeable`: by default at least 10% and at least 1 MiB; configurable, or
+  off, in Settings). Measured unelevated on a desktop with 65 apps, the defaults
+  mark 3 of them.
+- Contents are read with `ReadProcessMemory` in runs of consecutive pages (one call
+  per page costs ~50 µs) and hashed only for pages whose views span apps
+  (`pages_shared_across_apps`), in a second pass after the scan.
+- `crates/rwpi-collectors/tests/freed_if_closed.rs` checks all of this end to end:
+  the test binary copies itself, starts process trees that make known amounts of
+  private memory, shared files, a shared PE image and shared sections resident, and
+  compares a real scan against idle copies. Run it unelevated and as administrator.
 
 - Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Unelevated, only the user's
   own processes open; elevated, `SeDebugPrivilege` is enabled. Unreadable processes
   contribute only their private working set; the view marks the affected shared and
   total figures as lower bounds ("≥", or "–" when nothing is known).
-- When unelevated, the toolbar offers "Restart as administrator":
+- When unelevated, the toolbar offers "Restart as administrator", as does a link in
+  the Applications view's "could not be read" notice (an event handled by `RootView`):
   `elevation::relaunch_elevated` runs `ShellExecuteExW` with the `runas` verb (same
-  arguments and working directory) on its own COM-initialized thread. The current
-  instance quits only when an elevated process was actually created (a process
-  handle was returned); a declined prompt or any error leaves it running. The elevated copy is not attached to the original
-  terminal, so its log output is not visible there.
-- A scan takes ~1 s of CPU (release) for ~400 processes, so it runs every 5 s and
-  only while the Applications view is visible (`SamplerControl::set_active`).
+  working directory) on its own COM-initialized thread, with the main window as the
+  owner of the UAC prompt (otherwise it may only flash in the taskbar). The elevated
+  copy is started by the UAC service, so Windows does not let it take the
+  foreground: the old instance, still in the foreground, calls
+  `AllowSetForegroundWindow` for it, waits until its window shows
+  (`ElevatedProcess::wait_until_shown`) and only then quits; the new instance calls
+  `elevation::bring_own_window_to_front` at startup (GPUI's `App::activate` is a
+  no-op on Windows). Quitting earlier lets Windows hand the foreground to another
+  application and the new window opens behind it. A declined prompt, an error or a
+  copy that exits before showing a window leaves the old instance running.
+- The restart gets the window placement and current screen as
+  `--restore-window=` / `--restore-screen=` arguments (`restore.rs`). The elevated
+  copy is not attached to the original terminal, so its log output is not visible
+  there.
+- A scan takes ~1–3 s (release) for ~450 processes, depending on how much memory is
+  resident, so it runs every 5 s and only while the Applications view is visible
+  (`SamplerControl::set_active`).
 
 ### Applications, services, Windows, kernel
 

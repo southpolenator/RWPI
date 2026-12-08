@@ -4,14 +4,15 @@
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, svg, Context, Div, ElementId, FontWeight,
-    SharedString, Stateful, Task, Window,
+    div, prelude::*, px, relative, rgb, rgba, svg, Context, Div, ElementId, EventEmitter,
+    FontWeight, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText, Task,
+    UnderlineStyle, Window,
 };
 use rwpi_collectors::elevation;
 use rwpi_collectors::working_set::WorkingSetCollector;
 use rwpi_core::apps::{service_name, AppKind};
 use rwpi_core::attribution::{
-    attribute, AppAttribution, Attribution, MemoryUse, PageKind, SharedMode,
+    attribute, AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, SharedMode,
 };
 use rwpi_core::memory::format_bytes;
 
@@ -23,6 +24,7 @@ use crate::{
         widgets::{heading, muted, panel, segment, segmented, swatch},
     },
     sampler::{self, SamplerControl},
+    settings::Settings,
     theme,
 };
 
@@ -35,6 +37,29 @@ const DETAIL_MODULES: usize = 10;
 const COL_PROCESSES: f32 = 40.;
 const COL_BYTES: f32 = 72.;
 const COL_COMMIT: f32 = 92.;
+
+const FREED_TOOLTIP: &str = "Freed if closed: memory released when every process of the \
+                             application exits (private pages and pages no other \
+                             application uses). * marks values that could be noticeably \
+                             off because the sharers of some shared memory are inferred \
+                             (thresholds in Settings).";
+
+const SHARED_WITH_OTHERS: &str = "Shared with other apps";
+const SHARED_WITHIN_APP: &str = "Shared within the app";
+
+/// Explains the "*" mark on uncertain values.
+const UNCERTAIN_NOTE: &str = "* Could be noticeably off (thresholds in Settings): it \
+                              includes shared memory (sections without a file) whose \
+                              sharers Windows does not name; they are inferred by matching \
+                              views of the same size and contents in other processes.";
+
+/// Text of the link in the access notice that restarts the app elevated.
+const RESTART_LINK: &str = "Restart as administrator";
+
+/// Emitted when the user asks to restart elevated; `RootView` owns the restart.
+pub struct RestartElevated;
+
+impl EventEmitter<RestartElevated> for ApplicationsView {}
 
 /// What the usage bars show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +95,8 @@ impl ApplicationsView {
             WorkingSetCollector::new,
             |collector| collector.scan().map(|scan| attribute(&scan)),
         );
+        // The "*" thresholds are settings; re-render when they change.
+        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         let poll = sampler::forward_latest(cx, rx, |view: &mut Self, attribution| {
             view.latest = Some(attribution);
         });
@@ -87,8 +114,9 @@ impl ApplicationsView {
         }
     }
 
-    /// Explains unreadable processes and what would make them readable.
-    fn access_notice(&self, a: &Attribution) -> Div {
+    /// Explains unreadable processes and what would make them readable; when not
+    /// elevated, offers the elevated restart as a link.
+    fn access_notice(&self, a: &Attribution, cx: &mut Context<Self>) -> Div {
         let unreadable = format!(
             "{} of {} processes could not be read",
             a.inaccessible_processes,
@@ -96,14 +124,39 @@ impl ApplicationsView {
         );
         let effect = "only their private memory is known, so shared and total figures \
                       marked \"≥\" are lower bounds (\"–\": unknown).";
-        notice(if self.elevated {
-            format!("{unreadable} (protected processes); {effect}")
-        } else {
-            format!(
-                "{unreadable} (other users' processes, services, protected processes); \
-                 {effect} \"Restart as administrator\" in the toolbar reads most of them."
-            )
-        })
+        if self.elevated {
+            return notice(format!("{unreadable} (protected processes); {effect}"));
+        }
+        let text = format!(
+            "{unreadable} (other users' processes, services, protected processes); \
+             {effect} Windows also hides from non-administrators how many processes \
+             share memory without a file, so those sharers and fair shares are \
+             estimated (*). "
+        );
+        let link_start = text.len();
+        let text =
+            format!("{text}{RESTART_LINK} to read most processes and get exact share counts.");
+        let link = link_start..link_start + RESTART_LINK.len();
+        let accent = rgb(theme::ACCENT).into();
+        let styled = StyledText::new(text).with_highlights([(
+            link.clone(),
+            HighlightStyle {
+                color: Some(accent),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(accent),
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+        )]);
+        let view = cx.entity().downgrade();
+        notice(InteractiveText::new("restart-elevated", styled).on_click(
+            vec![link],
+            move |_, _, cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(RestartElevated));
+            },
+        ))
     }
 
     /// Starts or pauses scanning; scanning only runs while the view is visible.
@@ -184,9 +237,16 @@ impl ApplicationsView {
 
     fn app_table(&self, a: &Attribution, selected: &str, cx: &mut Context<Self>) -> Div {
         let mode = self.mode;
+        let marks = cx.global::<Settings>().uncertainty_marks;
         let mut apps: Vec<&AppAttribution> = self.visible_apps(a).collect();
-        apps.sort_by_key(|app| std::cmp::Reverse(app.total(mode)));
-        let max_total = apps.first().map_or(1, |app| app.total(mode).max(1));
+        // What closing an application would give back is what the user acts on.
+        apps.sort_by_key(|app| std::cmp::Reverse(app.freed_if_closed()));
+        let max_total = apps
+            .iter()
+            .map(|app| app.total(mode))
+            .max()
+            .unwrap_or(1)
+            .max(1);
 
         let rows = apps.into_iter().enumerate().map(|(i, app)| {
             let unknown_shared = app.inaccessible_processes == app.processes.len();
@@ -232,19 +292,35 @@ impl ApplicationsView {
                         )),
                 )
                 .child(cell(COL_PROCESSES, app.processes.len().to_string()))
+                .child(
+                    cell(
+                        COL_BYTES,
+                        uncertain(
+                            at_least(app.freed_if_closed(), limited),
+                            freed_uncertain(marks, app),
+                        ),
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child(bytes_cell(app.usage.private_total()))
                 .child(cell(
                     COL_BYTES,
                     if unknown_shared {
                         "–".to_string()
                     } else {
-                        at_least(app.usage.shared_total(mode), limited)
+                        uncertain(
+                            at_least(app.usage.shared_total(mode), limited),
+                            fair_uncertain(marks, &app.usage, mode, app.usage.shared_total(mode)),
+                        )
                     },
                 ))
-                .child(
-                    cell(COL_BYTES, at_least(app.total(mode), limited))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
+                .child(cell(
+                    COL_BYTES,
+                    uncertain(
+                        at_least(app.total(mode), limited),
+                        fair_uncertain(marks, &app.usage, mode, app.total(mode)),
+                    ),
+                ))
                 .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
         });
 
@@ -258,6 +334,16 @@ impl ApplicationsView {
             .border_color(rgb(theme::BORDER))
             .child(div().flex_1().child("Name"))
             .child(cell(COL_PROCESSES, "Proc."))
+            .child(
+                div()
+                    .id("freed-header")
+                    .w(px(COL_BYTES))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .tooltip(tooltip::text(FREED_TOOLTIP))
+                    .child("Freed"),
+            )
             .child(cell(COL_BYTES, "Private"))
             .child(cell(
                 COL_BYTES,
@@ -300,6 +386,7 @@ impl Render for ApplicationsView {
             .and_then(|key| self.visible_apps(a).find(|app| &app.key == key))
             .or_else(|| self.visible_apps(a).next());
         let selected_key = selected.map(|app| app.key.clone()).unwrap_or_default();
+        let marks = cx.global::<Settings>().uncertainty_marks;
 
         let count = |kind: AppKind| a.apps.iter().filter(|app| app.kind == kind).count();
         let summary = muted(format!(
@@ -317,7 +404,7 @@ impl Render for ApplicationsView {
 
         root.child(summary)
             .when(a.inaccessible_processes > 0, |d| {
-                d.child(self.access_notice(a))
+                d.child(self.access_notice(a, cx))
             })
             .child(legend(&segment_styles(self.breakdown)))
             .child(
@@ -328,7 +415,8 @@ impl Render for ApplicationsView {
                     .gap_4()
                     .child(self.app_table(a, &selected_key, cx))
                     .children(
-                        selected.map(|app| detail_panel(a, app, self.mode, &self.detail_scroll)),
+                        selected
+                            .map(|app| detail_panel(a, app, self.mode, marks, &self.detail_scroll)),
                     ),
             )
     }
@@ -340,6 +428,8 @@ struct Segment {
     label: &'static str,
     color: u32,
     bytes: u64,
+    /// Labelled with "*": the amount depends on inferred sharers.
+    marked: bool,
 }
 
 /// Labels and colours of the segments for `breakdown`, in bar order.
@@ -356,24 +446,28 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
     match breakdown {
         Breakdown::Sharing => vec![
             Segment {
-                label: "Shared with other apps",
+                label: SHARED_WITH_OTHERS,
                 color: s[2],
                 bytes: usage.shared_with_other_apps.get(mode),
+                marked: false,
             },
             Segment {
                 label: "Shared, sharers unknown",
                 color: theme::TRACK,
                 bytes: usage.shared_unknown.get(mode),
+                marked: false,
             },
             Segment {
-                label: "Shared within the app",
+                label: SHARED_WITHIN_APP,
                 color: s[1],
                 bytes: usage.shared_within_app.get(mode),
+                marked: false,
             },
             Segment {
                 label: "Private",
                 color: s[0],
                 bytes: usage.private_total(),
+                marked: false,
             },
         ],
         Breakdown::Content => {
@@ -381,6 +475,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                 label,
                 color,
                 bytes: usage.kind(kind, mode),
+                marked: false,
             };
             // Private data keeps the "Private" colour of the sharing breakdown; the
             // other colours differ from it. Order validated for colour-blind
@@ -395,6 +490,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                     label: "Not readable (private)",
                     color: theme::TRACK,
                     bytes: usage.private_unclassified,
+                    marked: false,
                 },
             ]
         }
@@ -405,6 +501,7 @@ fn detail_panel(
     a: &Attribution,
     app: &AppAttribution,
     mode: SharedMode,
+    marks: Option<Noticeable>,
     scroll: &ScrollState,
 ) -> impl IntoElement {
     let mut processes: Vec<_> = app.processes.iter().map(|&i| &a.processes[i]).collect();
@@ -439,6 +536,18 @@ fn detail_panel(
     });
 
     let total = app.total(mode);
+    let limited = app.inaccessible_processes > 0;
+    let mut sharing_segments = segments(&app.usage, mode, Breakdown::Sharing);
+    // Inferred sharers end up in one of these two; the usage does not say which.
+    let inferred = app.usage.sharers_inferred.get(mode);
+    for s in &mut sharing_segments {
+        if [SHARED_WITH_OTHERS, SHARED_WITHIN_APP].contains(&s.label) {
+            s.marked = marks.is_some_and(|m| m.uncertain(inferred.min(s.bytes), s.bytes));
+        }
+    }
+    let uncertain_values = freed_uncertain(marks, app)
+        || fair_uncertain(marks, &app.usage, mode, total)
+        || sharing_segments.iter().any(|s| s.marked);
     scroll_y(
         "app-detail",
         scroll,
@@ -494,20 +603,27 @@ fn detail_panel(
                 div()
                     .flex()
                     .gap_8()
-                    .child(big_number("Freed if closed", app.freed_if_closed()))
+                    .child(big_number(
+                        "Freed if closed",
+                        uncertain(
+                            at_least(app.freed_if_closed(), limited),
+                            freed_uncertain(marks, app),
+                        ),
+                    ))
                     .child(big_number(
                         match mode {
                             SharedMode::Fair => "Total (fair)",
                             SharedMode::Full => "Total (full)",
                         },
-                        total,
+                        uncertain(
+                            at_least(total, limited),
+                            fair_uncertain(marks, &app.usage, mode, total),
+                        ),
                     )),
             )
             .child(heading("By sharing"))
-            .child(breakdown_detail(
-                &segments(&app.usage, mode, Breakdown::Sharing),
-                total,
-            ))
+            .child(breakdown_detail(&sharing_segments, total))
+            .when(uncertain_values, |d| d.child(muted(UNCERTAIN_NOTE)))
             .child(heading("By content"))
             .child(breakdown_detail(
                 &segments(&app.usage, mode, Breakdown::Content),
@@ -520,11 +636,13 @@ fn detail_panel(
                         label: "In RAM (private working set)",
                         color: theme::SERIES[0],
                         bytes: app.usage.private_total(),
+                        marked: false,
                     },
                     Segment {
                         label: "Not in working set",
                         color: theme::TRACK,
                         bytes: app.commit_not_resident(),
+                        marked: false,
                     },
                 ],
                 // Not `private_commit`: the working set can briefly exceed it.
@@ -574,7 +692,7 @@ fn breakdown_detail(parts: &[Segment], total: u64) -> Div {
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(part.label),
                 )
-                .child(format_bytes(part.bytes))
+                .child(uncertain(format_bytes(part.bytes), part.marked))
         }))
 }
 
@@ -604,6 +722,34 @@ fn at_least(bytes: u64, incomplete: bool) -> String {
     } else {
         format_bytes(bytes)
     }
+}
+
+/// Marks `text` with "*" when it depends on inferred sharers or estimated shares.
+fn uncertain(text: String, uncertain: bool) -> String {
+    if uncertain {
+        format!("{text} *")
+    } else {
+        text
+    }
+}
+
+/// "Freed if closed" is marked when the memory with inferred or unknown sharers is
+/// large enough to change it noticeably.
+fn freed_uncertain(marks: Option<Noticeable>, app: &AppAttribution) -> bool {
+    marks.is_some_and(|m| m.uncertain(app.usage.sharing_uncertainty(), app.freed_if_closed()))
+}
+
+/// Fair shared and total figures (`value`) are marked when the pages whose number
+/// of sharers is estimated could change them noticeably; full figures do not
+/// depend on it.
+fn fair_uncertain(
+    marks: Option<Noticeable>,
+    usage: &MemoryUse,
+    mode: SharedMode,
+    value: u64,
+) -> bool {
+    mode == SharedMode::Fair
+        && marks.is_some_and(|m| m.uncertain(usage.fair_share_uncertainty(), value))
 }
 
 /// Icon of an application kind, naming the kind in a tooltip.
@@ -652,16 +798,16 @@ fn labeled_toggle(label: &'static str, options: impl IntoIterator<Item = Statefu
         .child(segmented(options))
 }
 
-fn big_number(label: &'static str, bytes: u64) -> Div {
+fn big_number(label: &'static str, value: String) -> Div {
     div().child(muted(label)).child(
         div()
             .text_2xl()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(format_bytes(bytes)),
+            .child(value),
     )
 }
 
-fn notice(text: String) -> Div {
+fn notice(text: impl IntoElement) -> Div {
     div()
         .px_3()
         .py_2()

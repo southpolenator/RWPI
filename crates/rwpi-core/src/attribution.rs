@@ -4,9 +4,18 @@
 //! A shared page is charged fairly: a page resident in N processes charges 1/N of a
 //! page to each. File-backed shared pages are identified by (file, page within the
 //! mapping), which is the same in every process that maps the file, so N and the
-//! sharing applications are known exactly. Shared pages without a backing file
-//! cannot be matched across processes; for those the kernel's per-page share count
-//! (saturating at 7) is used and the sharers stay unknown.
+//! sharing applications are known exactly.
+//!
+//! Shared pages without a backing file (pagefile-backed sections, used for shared
+//! memory between processes) have no identity visible from user mode. Their sharers
+//! are inferred by matching views: views of the same section have the same size,
+//! page offsets and page contents, and every sharer of a page reports the same
+//! kernel share count. A
+//! page whose share count is matched by enough views, all of one application, is
+//! taken as shared within it; such amounts are reported as inferred so the UI can
+//! mark them. Windows reports real share counts only to administrators (otherwise
+//! always 7); without them the number of matching views is taken as the number of
+//! sharers, which also makes fair shares estimates.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -58,6 +67,22 @@ pub struct SharedFilePage {
     pub kind: PageKind,
 }
 
+/// A resident shareable page without a backing file, as seen by one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AnonymousPage {
+    /// Size of the mapped view (the whole allocation), in pages.
+    pub view_pages: u32,
+    /// Page index within the view.
+    pub page: u32,
+    /// Kernel share count: working sets containing the page; 7 means 7 or more.
+    pub share_count: u8,
+    /// Hash of the page's contents; views of one section read the same bytes.
+    pub content: u64,
+}
+
+/// Highest share count the kernel reports.
+pub const MAX_SHARE_COUNT: u8 = 7;
+
 /// Working-set contents of one process, by page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageScan {
@@ -65,9 +90,8 @@ pub struct PageScan {
     pub private_pages: [u64; PageKind::COUNT],
     /// Resident shareable file-backed pages, one entry per distinct `FilePage`.
     pub file_pages: Vec<SharedFilePage>,
-    /// Resident shareable pages without a backing file (shared memory sections),
-    /// indexed by the kernel's share count (0..=7; 7 means 7 or more).
-    pub anonymous_by_share_count: [u64; 8],
+    /// Resident shareable pages without a backing file (shared memory sections).
+    pub anonymous_pages: Vec<AnonymousPage>,
 }
 
 /// One process in a working-set scan.
@@ -89,6 +113,9 @@ pub struct WorkingSetScan {
     /// Paths of mapped files, indexed by [`FilePage::file`].
     pub files: Vec<String>,
     pub processes: Vec<ProcessScan>,
+    /// Share counts of pages without a backing file are real. Windows reports them
+    /// only to administrators; otherwise they are always 7.
+    pub share_counts_exact: bool,
     /// How long the scan took.
     pub duration: Duration,
 }
@@ -139,9 +166,15 @@ pub struct MemoryUse {
     pub shared_with_other_apps: Shared,
     /// Pages used only by this application's processes.
     pub shared_within_app: Shared,
-    /// Shared memory without a backing file used by several processes, which may or
-    /// may not belong to the same application.
+    /// Shared memory without a backing file whose sharers could not be inferred.
     pub shared_unknown: Shared,
+    /// Shared memory without a backing file that is counted in `shared_within_app`
+    /// or `shared_with_other_apps` because matching views were found, not because
+    /// the sharers are known.
+    pub sharers_inferred: Shared,
+    /// Shared pages whose fair share is an estimate, because the number of sharers
+    /// is not known exactly.
+    pub share_estimated: Shared,
 }
 
 impl MemoryUse {
@@ -174,6 +207,52 @@ impl MemoryUse {
             .add(other.shared_with_other_apps);
         self.shared_within_app.add(other.shared_within_app);
         self.shared_unknown.add(other.shared_unknown);
+        self.sharers_inferred.add(other.sharers_inferred);
+        self.share_estimated.add(other.share_estimated);
+    }
+
+    /// About how much "freed if closed" and the split into shared within the app,
+    /// with other apps and unknown could be off: the fair share of shared memory
+    /// whose sharers are inferred or unknown.
+    pub fn sharing_uncertainty(&self) -> u64 {
+        self.sharers_inferred.fair + self.shared_unknown.fair
+    }
+
+    /// About how much fair shared and total figures could be off: the fair share of
+    /// pages whose number of sharers is estimated.
+    pub fn fair_share_uncertainty(&self) -> u64 {
+        self.share_estimated.fair
+    }
+}
+
+/// When an uncertain part makes a value worth marking. Almost every process maps
+/// some shared memory without a file (the window manager and other system
+/// components share sections with it), so marking any uncertainty at all would
+/// mark every application.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Noticeable {
+    /// Smallest uncertain part, as a fraction of the value, that is marked.
+    pub fraction: f64,
+    /// Smallest uncertain part that is marked, however small the value.
+    pub min_bytes: u64,
+}
+
+impl Default for Noticeable {
+    fn default() -> Self {
+        Self {
+            fraction: 0.10,
+            min_bytes: 1 << 20,
+        }
+    }
+}
+
+impl Noticeable {
+    /// Whether `uncertainty` (see [`MemoryUse::sharing_uncertainty`]) could change
+    /// `value` noticeably.
+    pub fn uncertain(&self, uncertainty: u64, value: u64) -> bool {
+        uncertainty > 0
+            && uncertainty >= self.min_bytes
+            && uncertainty as f64 >= self.fraction * value as f64
     }
 }
 
@@ -294,6 +373,164 @@ impl SharedPages {
     }
 }
 
+/// Identifies a page without a backing file as well as possible: views of one
+/// section have the same size, offsets and contents, and with exact share counts
+/// all sharers of a page report the same count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AnonymousKey {
+    view_pages: u32,
+    page: u32,
+    content: u64,
+    /// Only when share counts are exact.
+    share_count: Option<u8>,
+}
+
+impl AnonymousKey {
+    fn of(p: &AnonymousPage, share_counts_exact: bool) -> Self {
+        Self {
+            view_pages: p.view_pages,
+            page: p.page,
+            content: p.content,
+            share_count: share_counts_exact.then_some(p.share_count),
+        }
+    }
+}
+
+/// Matching views of every page without a backing file.
+fn anonymous_sharers(scan: &WorkingSetScan, app_of: &[usize]) -> HashMap<AnonymousKey, Sharers> {
+    let mut sharers = HashMap::new();
+    for (i, p) in scan.processes.iter().enumerate() {
+        let Some(pages) = &p.pages else { continue };
+        for ap in &pages.anonymous_pages {
+            count_sharer(
+                &mut sharers,
+                AnonymousKey::of(ap, scan.share_counts_exact),
+                app_of[i],
+            );
+        }
+    }
+    sharers
+}
+
+/// Pages without a backing file whose matching views are in more than one
+/// application, by process: indices into each process's `anonymous_pages`.
+///
+/// Page contents are only needed to tell such views apart; within one application
+/// they do not change the outcome. Reading contents is costly, so the collector
+/// first scans without them and then hashes only these pages.
+pub fn pages_shared_across_apps(scan: &WorkingSetScan) -> Vec<Vec<usize>> {
+    let infos: Vec<ProcessInfo> = scan.processes.iter().map(|p| p.info.clone()).collect();
+    let app_of = group_processes(&infos).group_of;
+    let sharers = anonymous_sharers(scan, &app_of);
+    scan.processes
+        .iter()
+        .map(|p| {
+            p.pages.as_ref().map_or_else(Vec::new, |pages| {
+                pages
+                    .anonymous_pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ap)| {
+                        sharers[&AnonymousKey::of(ap, scan.share_counts_exact)].app == MIXED
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+fn count_sharer<K: std::hash::Hash + Eq>(sharers: &mut HashMap<K, Sharers>, key: K, app: usize) {
+    sharers
+        .entry(key)
+        .and_modify(|s| {
+            s.count += 1;
+            if s.app != app {
+                s.app = MIXED;
+            }
+        })
+        .or_insert(Sharers { count: 1, app });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    WithinApp,
+    WithOtherApps,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AnonymousClass {
+    sharing: Sharing,
+    /// Number of processes the page is split between.
+    sharers: f64,
+    /// `sharing` comes from matching views, not from knowing the sharers.
+    inferred: bool,
+    /// `sharers` is an estimate.
+    estimated: bool,
+}
+
+/// Classifies a page without a backing file of a process in application `app`.
+/// `share_count` is the kernel's count when it is exact; `matching` counts the views
+/// (in all processes, this one included) with the same key.
+fn classify_anonymous(share_count: Option<u8>, matching: Sharers, app: usize) -> AnonymousClass {
+    let views = matching.count;
+    let all_in_app = matching.app == app;
+    match share_count {
+        // In no other working set: certainly used by this application alone.
+        Some(0 | 1) => AnonymousClass {
+            sharing: Sharing::WithinApp,
+            sharers: 1.0,
+            inferred: false,
+            estimated: false,
+        },
+        Some(count) if count < MAX_SHARE_COUNT => {
+            let count = u32::from(count);
+            // Every sharer is one of the matching views. When the views are all in
+            // this application, so are the sharers; across applications, they are
+            // only identified when there are no more views than sharers.
+            let sharing = if views >= count && all_in_app {
+                Sharing::WithinApp
+            } else if views == count {
+                Sharing::WithOtherApps
+            } else {
+                Sharing::Unknown
+            };
+            AnonymousClass {
+                sharing,
+                sharers: f64::from(count),
+                inferred: true,
+                estimated: false,
+            }
+        }
+        // Saturated: seven or more sharers.
+        Some(count) => {
+            let enough = views >= u32::from(count);
+            AnonymousClass {
+                sharing: match (enough, all_in_app) {
+                    (true, true) => Sharing::WithinApp,
+                    (true, false) => Sharing::WithOtherApps,
+                    (false, _) => Sharing::Unknown,
+                },
+                sharers: f64::from(views.max(u32::from(count))),
+                inferred: true,
+                estimated: true,
+            }
+        }
+        // No share count: the matching views are taken to be the sharers.
+        None => AnonymousClass {
+            sharing: if all_in_app {
+                Sharing::WithinApp
+            } else {
+                Sharing::WithOtherApps
+            },
+            sharers: f64::from(views),
+            inferred: true,
+            estimated: true,
+        },
+    }
+}
+
 /// Distributes every process's resident pages over processes and applications.
 pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     let page = scan.page_size;
@@ -322,20 +559,12 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     for (i, p) in scan.processes.iter().enumerate() {
         let Some(pages) = &p.pages else { continue };
         for sp in &pages.file_pages {
-            sharers
-                .entry(sp.page)
-                .and_modify(|s| {
-                    s.count += 1;
-                    if s.app != app_of[i] {
-                        s.app = MIXED;
-                    }
-                })
-                .or_insert(Sharers {
-                    count: 1,
-                    app: app_of[i],
-                });
+            count_sharer(&mut sharers, sp.page, app_of[i]);
         }
     }
+
+    let anonymous_key = |p: &AnonymousPage| AnonymousKey::of(p, scan.share_counts_exact);
+    let anonymous_sharers = anonymous_sharers(scan, &app_of);
 
     let mut modules: Vec<ModuleUsage> = scan
         .files
@@ -372,6 +601,8 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                 let mut with_others = SharedPages::default();
                 let mut within_app = SharedPages::default();
                 let mut unknown = SharedPages::default();
+                let mut inferred = SharedPages::default();
+                let mut estimated = SharedPages::default();
                 let mut files_seen: Vec<u32> = Vec::new();
 
                 for sp in &pages.file_pages {
@@ -396,16 +627,25 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                     }
                 }
 
-                for (count, &n) in pages.anonymous_by_share_count.iter().enumerate() {
-                    let share = n as f64 / count.max(1) as f64;
-                    by_kind[PageKind::Mapped.index()].add(share, n);
-                    // A share count of 1 means no other process has the page.
-                    if count <= 1 {
-                        within_app.add(share, n);
-                    } else {
-                        unknown.add(share, n);
+                for ap in &pages.anonymous_pages {
+                    let known = scan.share_counts_exact.then_some(ap.share_count);
+                    let c = classify_anonymous(known, anonymous_sharers[&anonymous_key(ap)], app);
+                    let share = 1.0 / c.sharers;
+                    by_kind[PageKind::Mapped.index()].add(share, 1);
+                    match c.sharing {
+                        Sharing::WithinApp => within_app.add(share, 1),
+                        Sharing::WithOtherApps => with_others.add(share, 1),
+                        Sharing::Unknown => unknown.add(share, 1),
+                    }
+                    if c.inferred && c.sharing != Sharing::Unknown {
+                        inferred.add(share, 1);
+                    }
+                    if c.estimated {
+                        estimated.add(share, 1);
                     }
                 }
+                usage.sharers_inferred = inferred.to_bytes(page);
+                usage.share_estimated = estimated.to_bytes(page);
 
                 for (out, acc) in usage.shared.iter_mut().zip(&by_kind) {
                     *out = acc.to_bytes(page);
@@ -484,7 +724,7 @@ mod tests {
             pages: Some(PageScan {
                 private_pages: private,
                 file_pages,
-                anonymous_by_share_count: [0; 8],
+                anonymous_pages: Vec::new(),
             }),
         }
     }
@@ -494,8 +734,33 @@ mod tests {
             page_size: PAGE,
             files: vec!["C:\\Windows\\ntdll.dll".into(), "C:\\app\\a.dll".into()],
             processes,
+            share_counts_exact: true,
             duration: Duration::ZERO,
         }
+    }
+
+    /// Adds `pages` pages of a view of `view_pages` pages, all with `share_count`.
+    fn with_anonymous(
+        mut p: ProcessScan,
+        view_pages: u32,
+        pages: u32,
+        share_count: u8,
+    ) -> ProcessScan {
+        let scan = p.pages.as_mut().expect("accessible");
+        scan.anonymous_pages
+            .extend((0..pages).map(|page| AnonymousPage {
+                view_pages,
+                page,
+                share_count,
+                content: 0,
+            }));
+        p
+    }
+
+    fn child_of(mut p: ProcessScan, parent: u32) -> ProcessScan {
+        p.info.parent_pid = parent;
+        p.info.create_time = u64::from(p.info.pid);
+        p
     }
 
     fn app<'a>(a: &'a Attribution, image: &str) -> &'a AppAttribution {
@@ -602,24 +867,186 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_shared_pages_use_share_count() {
-        let mut p = proc(1, "a.exe", 0, vec![]);
-        let pages = p.pages.as_mut().expect("accessible");
-        pages.anonymous_by_share_count[1] = 3;
-        pages.anonymous_by_share_count[4] = 8;
+    fn anonymous_page_in_one_working_set_is_certainly_within_app() {
+        let p = with_anonymous(proc(1, "a.exe", 0, vec![]), 8, 8, 1);
         let a = attribute(&scan(vec![p]));
-        let usage = &a.processes[0].usage;
-        assert_eq!(usage.shared_total(SharedMode::Full), 11 * PAGE);
-        assert_eq!(usage.shared_total(SharedMode::Fair), 5 * PAGE);
-        assert_eq!(usage.shared_within_app.fair, 3 * PAGE);
+        let app = &a.apps[0];
         assert_eq!(
-            usage.shared_unknown,
+            app.usage.shared_within_app,
             Shared {
-                fair: 2 * PAGE,
+                fair: 8 * PAGE,
                 full: 8 * PAGE
             }
         );
-        assert_eq!(usage.kind(PageKind::Mapped, SharedMode::Fair), 5 * PAGE);
+        assert_eq!(app.freed_if_closed(), 8 * PAGE);
+        assert_eq!(app.usage.sharing_uncertainty(), 0);
+        assert_eq!(app.usage.fair_share_uncertainty(), 0);
+        assert_eq!(app.usage.kind(PageKind::Mapped, SharedMode::Fair), 8 * PAGE);
+    }
+
+    #[test]
+    fn anonymous_views_matched_within_app_are_inferred_within_app() {
+        let parent = with_anonymous(proc(1, "a.exe", 0, vec![]), 8, 8, 2);
+        let child = child_of(with_anonymous(proc(2, "w.exe", 0, vec![]), 8, 8, 2), 1);
+        let a = attribute(&scan(vec![parent, child]));
+        let app = &a.apps[0];
+        assert_eq!(app.processes.len(), 2);
+        assert_eq!(
+            app.usage.shared_within_app,
+            Shared {
+                fair: 8 * PAGE,
+                full: 16 * PAGE
+            }
+        );
+        assert_eq!(app.freed_if_closed(), 8 * PAGE);
+        assert_eq!(
+            app.usage.sharers_inferred,
+            Shared {
+                fair: 8 * PAGE,
+                full: 16 * PAGE
+            }
+        );
+        assert!(app.usage.sharing_uncertainty() > 0);
+        // The share count is exact, so the fair split is not an estimate.
+        assert_eq!(app.usage.fair_share_uncertainty(), 0);
+    }
+
+    #[test]
+    fn anonymous_views_matched_across_apps_are_shared_with_others() {
+        let a = attribute(&scan(vec![
+            with_anonymous(proc(1, "a.exe", 0, vec![]), 8, 8, 2),
+            with_anonymous(proc(2, "b.exe", 0, vec![]), 8, 8, 2),
+            // Same view size, but a different share count: another section.
+            with_anonymous(proc(3, "c.exe", 0, vec![]), 8, 8, 1),
+        ]));
+        for image in ["a.exe", "b.exe"] {
+            let usage = &app(&a, image).usage;
+            assert_eq!(
+                usage.shared_with_other_apps,
+                Shared {
+                    fair: 4 * PAGE,
+                    full: 8 * PAGE
+                }
+            );
+            assert_eq!(app(&a, image).freed_if_closed(), 0);
+        }
+        assert_eq!(app(&a, "c.exe").freed_if_closed(), 8 * PAGE);
+    }
+
+    #[test]
+    fn anonymous_page_with_unmatched_sharers_stays_unknown() {
+        // Three sharers, two views found: the third sharer could be anything.
+        let parent = with_anonymous(proc(1, "a.exe", 0, vec![]), 4, 4, 3);
+        let child = child_of(with_anonymous(proc(2, "a.exe", 0, vec![]), 4, 4, 3), 1);
+        let a = attribute(&scan(vec![parent, child]));
+        let app = &a.apps[0];
+        assert_eq!(
+            app.usage.shared_unknown,
+            Shared {
+                fair: 8 * PAGE / 3,
+                full: 8 * PAGE
+            }
+        );
+        assert_eq!(app.freed_if_closed(), 0);
+        assert_eq!(app.usage.sharers_inferred, Shared::default());
+        assert!(app.usage.sharing_uncertainty() > 0);
+    }
+
+    #[test]
+    fn anonymous_views_with_different_contents_do_not_match() {
+        let a = with_anonymous(proc(1, "a.exe", 0, vec![]), 8, 8, 2);
+        let mut b = with_anonymous(proc(2, "b.exe", 0, vec![]), 8, 8, 2);
+        for page in &mut b.pages.as_mut().expect("accessible").anonymous_pages {
+            page.content = 1;
+        }
+        let a = attribute(&scan(vec![a, b]));
+        // Each has a second sharer that is not the other one.
+        for image in ["a.exe", "b.exe"] {
+            assert_eq!(app(&a, image).usage.shared_unknown.full, 8 * PAGE);
+            assert_eq!(
+                app(&a, image).usage.shared_with_other_apps,
+                Shared::default()
+            );
+        }
+    }
+
+    #[test]
+    fn only_pages_matched_across_apps_need_contents() {
+        let parent = with_anonymous(proc(1, "a.exe", 0, vec![]), 4, 4, 2);
+        let parent = with_anonymous(parent, 8, 2, 2);
+        let child = child_of(with_anonymous(proc(2, "w.exe", 0, vec![]), 4, 4, 2), 1);
+        let other = with_anonymous(proc(3, "b.exe", 0, vec![]), 8, 2, 2);
+        let needed = pages_shared_across_apps(&scan(vec![parent, child, other]));
+        // The 4-page views are all in one app; the 8-page views span two.
+        assert_eq!(needed, [vec![4, 5], vec![], vec![0, 1]]);
+    }
+
+    #[test]
+    fn saturated_share_count_needs_seven_views() {
+        let mut procs: Vec<_> = (11..=18)
+            .map(|pid| with_anonymous(proc(pid, "a.exe", 0, vec![]), 2, 2, MAX_SHARE_COUNT))
+            .collect();
+        let a = attribute(&scan(procs.clone()));
+        // Eight instances of one program: one application, split eight ways.
+        assert_eq!(
+            a.apps[0].usage.shared_within_app,
+            Shared {
+                fair: 2 * PAGE,
+                full: 16 * PAGE
+            }
+        );
+        assert!(a.apps[0].usage.fair_share_uncertainty() > 0);
+
+        procs.truncate(3);
+        let a = attribute(&scan(procs));
+        assert_eq!(a.apps[0].usage.shared_unknown.full, 6 * PAGE);
+        assert_eq!(a.apps[0].freed_if_closed(), 0);
+    }
+
+    #[test]
+    fn without_exact_share_counts_matching_views_are_the_sharers() {
+        let mut s = scan(vec![
+            with_anonymous(proc(1, "a.exe", 0, vec![]), 8, 8, MAX_SHARE_COUNT),
+            child_of(
+                with_anonymous(proc(2, "w.exe", 0, vec![]), 8, 8, MAX_SHARE_COUNT),
+                1,
+            ),
+            with_anonymous(proc(3, "b.exe", 0, vec![]), 4, 4, MAX_SHARE_COUNT),
+        ]);
+        s.share_counts_exact = false;
+        let a = attribute(&s);
+        let parent = app(&a, "a.exe");
+        assert_eq!(
+            parent.usage.shared_within_app,
+            Shared {
+                fair: 8 * PAGE,
+                full: 16 * PAGE
+            }
+        );
+        assert!(parent.usage.fair_share_uncertainty() > 0);
+        assert!(parent.usage.sharing_uncertainty() > 0);
+        assert_eq!(app(&a, "b.exe").freed_if_closed(), 4 * PAGE);
+    }
+
+    #[test]
+    fn only_noticeable_uncertainty_is_marked() {
+        const MIB: u64 = 1 << 20;
+        let n = Noticeable::default();
+        // A little inferred memory in a big app is not worth a mark.
+        assert!(!n.uncertain(5 * MIB, 3000 * MIB));
+        assert!(n.uncertain(35 * MIB, 196 * MIB));
+        assert!(n.uncertain(10 * MIB, 100 * MIB));
+        // Tiny amounts never are, even in tiny apps.
+        assert!(!n.uncertain(MIB / 2, 2 * MIB));
+        assert!(!n.uncertain(0, 0));
+
+        // Without thresholds, any uncertainty is marked, but no uncertainty is not.
+        let any = Noticeable {
+            fraction: 0.0,
+            min_bytes: 0,
+        };
+        assert!(any.uncertain(1, 3000 * MIB));
+        assert!(!any.uncertain(0, 3000 * MIB));
     }
 
     #[test]
@@ -628,7 +1055,7 @@ mod tests {
         let pages = p.pages.as_mut().expect("accessible");
         pages.private_pages[PageKind::Jit.index()] = 2;
         pages.file_pages[1].kind = PageKind::ImageData;
-        pages.anonymous_by_share_count[3] = 3;
+        let p = with_anonymous(p, 3, 3, 3);
         let a = attribute(&scan(vec![p, proc(2, "b.exe", 1, vec![code(0, 0)])]));
         for p in &a.processes {
             for mode in [SharedMode::Fair, SharedMode::Full] {

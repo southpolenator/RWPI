@@ -23,7 +23,8 @@ mod imp {
 
     use anyhow::Context;
     use rwpi_core::attribution::{
-        FilePage, PageKind, PageScan, ProcessScan, SharedFilePage, WorkingSetScan,
+        pages_shared_across_apps, AnonymousPage, FilePage, PageKind, PageScan, ProcessScan,
+        SharedFilePage, WorkingSetScan,
     };
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_BAD_LENGTH, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
@@ -32,6 +33,7 @@ mod imp {
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_DEBUG_NAME,
         SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Memory::{
         VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_IMAGE, MEM_MAPPED, PAGE_TYPE,
     };
@@ -57,11 +59,18 @@ mod imp {
         /// `PSAPI_WORKING_SET_INFORMATION`: entry count followed by the entries.
         ws_buf: Vec<usize>,
         name_buf: Vec<u16>,
+        /// See [`WorkingSetScan::share_counts_exact`].
+        share_counts_exact: bool,
+        /// Pages read for hashing their contents.
+        read_buf: Vec<u64>,
     }
 
     impl WorkingSetCollector {
         pub fn new() -> anyhow::Result<Self> {
-            if enable_debug_privilege() {
+            // The kernel reports real share counts of pagefile-backed pages only to
+            // callers that can enable SeDebugPrivilege (administrators).
+            let elevated = enable_debug_privilege();
+            if elevated {
                 tracing::info!("SeDebugPrivilege enabled; scanning all processes");
             } else {
                 tracing::info!("not elevated; only the current user's processes are scanned");
@@ -75,6 +84,8 @@ mod imp {
                 page_size: u64::from(info.dwPageSize),
                 ws_buf: Vec::new(),
                 name_buf: vec![0; 1024],
+                share_counts_exact: elevated,
+                read_buf: Vec::new(),
             })
         }
 
@@ -85,12 +96,14 @@ mod imp {
             entries.retain(|p| p.memory.name != COMPRESSION_PROCESS);
             let infos = self.identity.identify(&entries);
             let mut processes = Vec::with_capacity(entries.len());
+            // Addresses of each process's `anonymous_pages`.
+            let mut anonymous_vas = Vec::with_capacity(entries.len());
             for (p, info) in entries.into_iter().zip(infos) {
-                let pages = match self.scan_process(info.pid, &mut files) {
-                    Ok(pages) => Some(pages),
+                let (pages, vas) = match self.scan_process(info.pid, &mut files) {
+                    Ok((pages, vas)) => (Some(pages), vas),
                     Err(e) => {
                         tracing::trace!("cannot scan {} ({}): {e:#}", info.name, info.pid);
-                        None
+                        (None, Vec::new())
                     }
                 };
                 processes.push(ProcessScan {
@@ -99,16 +112,51 @@ mod imp {
                     private_working_set: p.memory.private_working_set,
                     pages,
                 });
+                anonymous_vas.push(vas);
             }
-            Ok(WorkingSetScan {
+            let mut scan = WorkingSetScan {
                 page_size: self.page_size,
                 files: files.paths,
                 processes,
-                duration: start.elapsed(),
-            })
+                share_counts_exact: self.share_counts_exact,
+                duration: Default::default(),
+            };
+            self.hash_contents(&mut scan, &anonymous_vas);
+            scan.duration = start.elapsed();
+            Ok(scan)
         }
 
-        fn scan_process(&mut self, pid: u32, files: &mut FileTable) -> anyhow::Result<PageScan> {
+        /// Fills in the contents of the pages that need them; see
+        /// [`pages_shared_across_apps`].
+        fn hash_contents(&mut self, scan: &mut WorkingSetScan, anonymous_vas: &[Vec<usize>]) {
+            let needed = pages_shared_across_apps(scan);
+            let page_size = self.page_size as usize;
+            for ((p, indices), all_vas) in scan.processes.iter_mut().zip(needed).zip(anonymous_vas)
+            {
+                let Some(pages) = p.pages.as_mut().filter(|_| !indices.is_empty()) else {
+                    continue;
+                };
+                // SAFETY: OpenProcess has no memory-safety preconditions.
+                let Ok(handle) = (unsafe { OpenProcess(PROCESS_VM_READ, false, p.info.pid) })
+                else {
+                    continue;
+                };
+                let handle = OwnedHandle(handle);
+                let vas: Vec<usize> = indices.iter().map(|&i| all_vas[i]).collect();
+                let hashes = hash_pages(handle.0, page_size, &vas, &mut self.read_buf);
+                for (i, hash) in indices.into_iter().zip(hashes) {
+                    pages.anonymous_pages[i].content = hash;
+                }
+            }
+        }
+
+        /// Scans one process's working set; also returns the addresses of its
+        /// `anonymous_pages`, whose contents are not read yet.
+        fn scan_process(
+            &mut self,
+            pid: u32,
+            files: &mut FileTable,
+        ) -> anyhow::Result<(PageScan, Vec<usize>)> {
             // SAFETY: OpenProcess has no memory-safety preconditions.
             let handle =
                 unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
@@ -124,6 +172,8 @@ mod imp {
             let mut scan = PageScan::default();
             let mut region: Option<Region> = None;
             let mut mapped_names: HashMap<usize, Option<u32>> = HashMap::new();
+            let mut view_pages: HashMap<usize, usize> = HashMap::new();
+            let mut anonymous_vas: Vec<usize> = Vec::new();
             for &e in entries.iter() {
                 let va = e & page_mask;
                 if !region.is_some_and(|r| r.contains(va)) {
@@ -161,15 +211,29 @@ mod imp {
                 match file_page {
                     Some(page) => scan.file_pages.push(SharedFilePage { page, kind }),
                     None => {
-                        let count = (e >> SHARE_COUNT_SHIFT) & SHARE_COUNT_MASK;
-                        scan.anonymous_by_share_count[count] += 1;
+                        // Pages of an unqueryable region get view size 0; they only
+                        // match each other.
+                        let (view_pages, page) = region.map_or((0, 0), |r| {
+                            let view = *view_pages.entry(r.alloc).or_insert_with(|| {
+                                allocation_size(handle.0, r.alloc) / self.page_size as usize
+                            });
+                            (view, (va - r.alloc) / self.page_size as usize)
+                        });
+                        anonymous_vas.push(va);
+                        scan.anonymous_pages.push(AnonymousPage {
+                            view_pages: u32::try_from(view_pages).unwrap_or(u32::MAX),
+                            page: u32::try_from(page).unwrap_or(u32::MAX),
+                            share_count: ((e >> SHARE_COUNT_SHIFT) & SHARE_COUNT_MASK) as u8,
+                            // Read later, and only where needed; see `hash_contents`.
+                            content: 0,
+                        });
                     }
                 }
             }
             // A file mapped twice at the same offset is one set of physical pages.
             scan.file_pages.sort_unstable_by_key(|p| p.page);
             scan.file_pages.dedup_by_key(|p| p.page);
-            Ok(scan)
+            Ok((scan, anonymous_vas))
         }
     }
 
@@ -273,6 +337,96 @@ mod imp {
             )
         };
         (written != 0).then_some(mbi)
+    }
+
+    /// Most pages read with one `ReadProcessMemory` call. Each call has a high fixed
+    /// cost (attaching to the target's address space), so consecutive pages are read
+    /// together.
+    const READ_RUN_PAGES: usize = 256;
+
+    /// Hashes of the pages at `vas` (ascending), to tell views of different sections
+    /// of the same size apart. Unreadable pages hash to 0.
+    fn hash_pages(
+        process: HANDLE,
+        page_size: usize,
+        vas: &[usize],
+        buf: &mut Vec<u64>,
+    ) -> Vec<u64> {
+        let words = page_size / size_of::<u64>();
+        let mut hashes = vec![0; vas.len()];
+        let mut start = 0;
+        while start < vas.len() {
+            let mut end = start + 1;
+            while end < vas.len()
+                && end - start < READ_RUN_PAGES
+                && vas[end] == vas[end - 1] + page_size
+            {
+                end += 1;
+            }
+            let run = &mut hashes[start..end];
+            if read_memory(process, vas[start], run.len() * words, buf) {
+                for (hash, data) in run.iter_mut().zip(buf.chunks_exact(words)) {
+                    *hash = content_hash(data);
+                }
+            } else {
+                // Part of the run may have left the working set; read page by page.
+                for (hash, &va) in run.iter_mut().zip(&vas[start..end]) {
+                    if read_memory(process, va, words, buf) {
+                        *hash = content_hash(buf);
+                    }
+                }
+            }
+            start = end;
+        }
+        hashes
+    }
+
+    /// Reads `words` 64-bit words at `va` in `process` into `buf`.
+    fn read_memory(process: HANDLE, va: usize, words: usize, buf: &mut Vec<u64>) -> bool {
+        buf.resize(words, 0);
+        // SAFETY: `buf` is writable for `words` words; the address is only read in
+        // the target process, and a failed or partial read is reported as an error.
+        unsafe {
+            ReadProcessMemory(
+                process,
+                va as *const c_void,
+                buf.as_mut_ptr().cast(),
+                words * size_of::<u64>(),
+                None,
+            )
+        }
+        .is_ok()
+    }
+
+    /// Not cryptographic: a collision only makes two views look alike. Four
+    /// independent FNV-1a lanes, so the multiplications do not wait on each other.
+    fn content_hash(words: &[u64]) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut lanes = [0xcbf2_9ce4_8422_2325u64; 4];
+        for chunk in words.as_chunks::<4>().0 {
+            for (lane, &w) in lanes.iter_mut().zip(chunk) {
+                *lane = (*lane ^ w).wrapping_mul(PRIME);
+            }
+        }
+        lanes
+            .iter()
+            .fold(0, |h: u64, &lane| {
+                (h.rotate_left(17) ^ lane).wrapping_mul(PRIME)
+            })
+            // 0 stands for unreadable.
+            .max(1)
+    }
+
+    /// Size of the allocation (for a mapped view, the whole view) starting at `base`.
+    fn allocation_size(process: HANDLE, base: usize) -> usize {
+        let mut size = 0;
+        while let Some(mbi) = query_region(process, base + size) {
+            if mbi.AllocationBase as usize != base || mbi.RegionSize == 0 {
+                break;
+            }
+            size += mbi.RegionSize;
+        }
+        size
     }
 
     fn mapped_file_name(process: HANDLE, address: usize, buf: &mut [u16]) -> Option<String> {

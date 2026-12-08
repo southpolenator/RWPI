@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use gpui::{AssetSource, SharedString};
 
 pub const SHIELD_ICON: &str = "icons/shield.svg";
+pub const SETTINGS_ICON: &str = "icons/settings.svg";
 pub const OVERVIEW_ICON: &str = "icons/overview.svg";
 pub const MEMORY_ICON: &str = "icons/memory.svg";
 /// Kinds of process groups: application, service, Windows component, kernel.
@@ -31,6 +32,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/kind-kernel.svg"),
     ),
     (SHIELD_ICON, include_bytes!("../assets/icons/shield.svg")),
+    (
+        SETTINGS_ICON,
+        include_bytes!("../assets/icons/settings.svg"),
+    ),
     (
         OVERVIEW_ICON,
         include_bytes!("../assets/icons/overview.svg"),

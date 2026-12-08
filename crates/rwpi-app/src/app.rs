@@ -2,48 +2,82 @@
 
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, relative, rgb, size, Anchor, AnyElement, App,
-    Bounds, Context, Div, Entity, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Bounds, Context, Div, Entity, Focusable, Stateful, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
-use rwpi_collectors::elevation::{self, Relaunch};
+use std::time::Duration;
+
+use rwpi_collectors::elevation::{self, Relaunch, Startup};
 
 use crate::{
-    assets::{Assets, MEMORY_ICON, OVERVIEW_ICON},
+    assets::{Assets, MEMORY_ICON, OVERVIEW_ICON, SETTINGS_ICON},
     components::{
         toolbar::{
-            admin_indicator, area_tab, spacer, toolbar, view_strip, views_group, TAB_UNDERLINE,
+            admin_indicator, area_tab, icon_button, spacer, toolbar, view_strip, views_group,
+            TAB_UNDERLINE,
         },
         widgets::segment,
     },
+    restore::{Placement, Restore},
+    settings::Settings,
     theme,
-    views::{applications::ApplicationsView, memory::MemoryView, overview::OverviewView},
+    views::{
+        applications::{ApplicationsView, RestartElevated},
+        memory::MemoryView,
+        overview::OverviewView,
+        settings::{Dismissed, SettingsDialog},
+    },
 };
 
 const WINDOW_TITLE: &str = "Windows Performance Insights";
 /// How long the views pop-up stays after the mouse leaves its tab and itself.
 const MENU_CLOSE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// How long a restarting instance waits for the elevated copy's window before it
+/// exits anyway.
+const RESTART_SHOW_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn run() {
+    let restore = Restore::parse(std::env::args().skip(1));
     gpui_platform::application()
         .with_assets(Assets)
-        .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1280.0), px(860.0)), cx);
+        .run(move |cx: &mut App| {
+            let window_bounds = match restore.placement {
+                Some(p) => {
+                    let bounds =
+                        Bounds::new(point(px(p.x), px(p.y)), size(px(p.width), px(p.height)));
+                    if p.maximized {
+                        WindowBounds::Maximized(bounds)
+                    } else {
+                        WindowBounds::Windowed(bounds)
+                    }
+                }
+                None => {
+                    WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(860.0)), cx))
+                }
+            };
+            cx.set_global(Settings::load());
+            let screen = restore.screen.as_deref().and_then(Screen::from_id);
             let opened = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some(WINDOW_TITLE.into()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
-                |_window, cx| cx.new(RootView::new),
+                |window, cx| cx.new(|cx| RootView::new(screen, window, cx)),
             );
             if let Err(e) = opened {
                 tracing::error!("failed to open main window: {e:#}");
                 cx.quit();
                 return;
             }
-            cx.activate(true);
+            // `App::activate` does nothing on Windows. An elevated restart was
+            // started by the UAC service, so Windows does not raise its window by
+            // itself; the previous instance allowed it to take the foreground.
+            elevation::bring_own_window_to_front();
         });
 }
 
@@ -109,6 +143,25 @@ impl Screen {
             Screen::MemoryApplications => "Applications",
         }
     }
+
+    const ALL: [Screen; 3] = [
+        Screen::Overview,
+        Screen::MemorySystem,
+        Screen::MemoryApplications,
+    ];
+
+    /// Identifier on the command line of an elevated restart.
+    fn id(self) -> &'static str {
+        match self {
+            Screen::Overview => "overview",
+            Screen::MemorySystem => "memory-system",
+            Screen::MemoryApplications => "memory-applications",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
 }
 
 /// Window root: owns the toolbar and the currently shown view.
@@ -128,11 +181,20 @@ struct RootView {
     elevated: bool,
     /// A UAC prompt for the elevated restart is open.
     relaunching: bool,
+    /// The Settings dialog, while open.
+    settings: Option<Entity<SettingsDialog>>,
 }
 
 impl RootView {
-    fn new(cx: &mut Context<Self>) -> Self {
-        Self {
+    fn new(screen: Option<Screen>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let applications = cx.new(ApplicationsView::new);
+        cx.subscribe_in(
+            &applications,
+            window,
+            |this, _, _: &RestartElevated, window, cx| this.restart_elevated(window, cx),
+        )
+        .detach();
+        let mut this = Self {
             screen: Screen::MemorySystem,
             last_memory_screen: Screen::MemorySystem,
             hovered_area: None,
@@ -140,10 +202,15 @@ impl RootView {
             menu_hovered: false,
             overview: cx.new(|_| OverviewView::new()),
             memory: cx.new(MemoryView::new),
-            applications: cx.new(ApplicationsView::new),
+            applications,
             elevated: elevation::is_elevated(),
             relaunching: false,
+            settings: None,
+        };
+        if let Some(screen) = screen {
+            this.show(screen, cx);
         }
+        this
     }
 
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
@@ -186,26 +253,51 @@ impl RootView {
         }
     }
 
-    /// Asks for elevation (UAC). Only if the elevated copy was really started does
-    /// this instance quit; if the prompt is declined it keeps running unelevated.
-    /// The prompt blocks, so it runs off the UI thread.
-    fn restart_elevated(&mut self, cx: &mut Context<Self>) {
+    /// Asks for elevation (UAC). This instance quits only once the elevated copy's
+    /// window shows, which then takes over the foreground, window placement and
+    /// screen; if the prompt is declined or the copy exits early, this instance
+    /// keeps running unelevated. The prompt blocks, so it runs off the UI thread.
+    fn restart_elevated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.relaunching {
             return;
         }
         self.relaunching = true;
         cx.notify();
+        let (maximized, bounds) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (false, b),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (true, b),
+        };
+        let restore = Restore {
+            placement: Some(Placement {
+                maximized,
+                x: bounds.origin.x.into(),
+                y: bounds.origin.y.into(),
+                width: bounds.size.width.into(),
+                height: bounds.size.height.into(),
+            }),
+            screen: Some(self.screen.id().to_string()),
+        };
+        let args = restore.args(std::env::args().skip(1));
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async { elevation::relaunch_elevated() })
+                .background_spawn(async move {
+                    let process = match elevation::relaunch_elevated(args)? {
+                        Relaunch::Started(process) => process,
+                        Relaunch::Cancelled => return Ok(None),
+                    };
+                    anyhow::Ok(Some(process.wait_until_shown(RESTART_SHOW_TIMEOUT)))
+                })
                 .await;
             match result {
-                Ok(Relaunch::Started) => {
+                Ok(Some(Startup::Shown | Startup::TimedOut)) => {
                     tracing::info!("restarted elevated; exiting");
                     cx.update(|cx| cx.quit());
                     return;
                 }
-                Ok(Relaunch::Cancelled) => tracing::info!("elevation declined; continuing"),
+                Ok(Some(Startup::Exited)) => {
+                    tracing::warn!("the elevated copy exited before showing its window")
+                }
+                Ok(None) => tracing::info!("elevation declined; continuing"),
                 Err(e) => tracing::warn!("cannot restart elevated: {e:#}"),
             }
             let _ = this.update(cx, |this, cx| {
@@ -214,6 +306,23 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        let dialog = cx.new(SettingsDialog::new);
+        cx.subscribe(&dialog, |this, _, _: &Dismissed, cx| {
+            this.settings = None;
+            cx.notify();
+        })
+        .detach();
+        // Focused so that Escape reaches it.
+        dialog.read(cx).focus_handle(cx).focus(window, cx);
+        self.settings = Some(dialog);
+        self.close_menu();
+        cx.notify();
     }
 
     /// Closes the pop-up shortly after the mouse left both the tab and the pop-up,
@@ -321,8 +430,15 @@ impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let admin = admin_indicator("administrator", self.elevated, self.relaunching)
             .when(!self.elevated && !self.relaunching, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| this.restart_elevated(cx)))
+                d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx)))
             });
+        let settings_button = icon_button(
+            "settings",
+            SETTINGS_ICON,
+            "Settings",
+            self.settings.is_some(),
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         let tabs = div()
             .h_full()
             .flex()
@@ -334,7 +450,14 @@ impl Render for RootView {
             .flex_col()
             .bg(rgb(theme::BACKGROUND))
             .text_color(rgb(theme::TEXT))
-            .child(toolbar().child(tabs).child(spacer()).child(admin))
+            .relative()
+            .child(
+                toolbar()
+                    .child(tabs)
+                    .child(spacer())
+                    .child(admin)
+                    .child(settings_button),
+            )
             .children(self.view_strip())
             .child(
                 div()
@@ -343,5 +466,6 @@ impl Render for RootView {
                     .w_full()
                     .child(self.active_view()),
             )
+            .children(self.settings.clone())
     }
 }
