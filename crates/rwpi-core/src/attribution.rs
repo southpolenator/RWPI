@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::memory::app_key;
+use crate::apps::{group_processes, AppKind, ProcessInfo, Service};
 
 /// What a resident page holds, derived from its region type and protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,8 +73,8 @@ pub struct PageScan {
 /// One process in a working-set scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessScan {
-    pub pid: u32,
-    pub name: String,
+    /// Identity and origin, used to group processes into applications.
+    pub info: ProcessInfo,
     pub private_commit: u64,
     /// Private working set from the system process list; used when `pages` is `None`.
     pub private_working_set: u64,
@@ -195,9 +195,18 @@ pub struct AppModule {
     pub fair: u64,
 }
 
+/// An application, service, Windows component or kernel process group; see
+/// [`crate::apps`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppAttribution {
+    /// Stable across scans; see [`crate::apps::AppGroup::key`].
+    pub key: String,
+    pub kind: AppKind,
     pub name: String,
+    /// Image file name of the main process.
+    pub image: String,
+    pub path: Option<String>,
+    pub services: Vec<Service>,
     /// Indices into [`Attribution::processes`].
     pub processes: Vec<usize>,
     pub inaccessible_processes: usize,
@@ -290,20 +299,23 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     let page = scan.page_size;
 
     // Group processes into applications.
-    let mut app_of = Vec::with_capacity(scan.processes.len());
-    let mut apps: Vec<AppAttribution> = Vec::new();
-    let mut app_index: HashMap<String, usize> = HashMap::new();
-    for (i, p) in scan.processes.iter().enumerate() {
-        let idx = *app_index.entry(app_key(&p.name)).or_insert_with(|| {
-            apps.push(AppAttribution {
-                name: p.name.clone(),
-                ..Default::default()
-            });
-            apps.len() - 1
-        });
-        apps[idx].processes.push(i);
-        app_of.push(idx);
-    }
+    let infos: Vec<ProcessInfo> = scan.processes.iter().map(|p| p.info.clone()).collect();
+    let grouping = group_processes(&infos);
+    let app_of = grouping.group_of;
+    let mut apps: Vec<AppAttribution> = grouping
+        .groups
+        .into_iter()
+        .map(|g| AppAttribution {
+            key: g.key,
+            kind: g.kind,
+            name: g.name,
+            image: g.image,
+            path: g.path,
+            services: g.services,
+            processes: g.processes,
+            ..Default::default()
+        })
+        .collect();
 
     // Count sharers of every file-backed page.
     let mut sharers: HashMap<FilePage, Sharers> = HashMap::new();
@@ -406,8 +418,8 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         apps[app].usage.add(&usage);
         apps[app].private_commit += p.private_commit;
         processes.push(ProcessAttribution {
-            pid: p.pid,
-            name: p.name.clone(),
+            pid: p.info.pid,
+            name: p.info.name.clone(),
             accessible: p.pages.is_some(),
             usage,
             private_commit: p.private_commit,
@@ -462,8 +474,11 @@ mod tests {
         let mut private = [0; PageKind::COUNT];
         private[PageKind::PrivateData.index()] = private_pages;
         ProcessScan {
-            pid,
-            name: name.into(),
+            info: ProcessInfo {
+                pid,
+                name: name.into(),
+                ..Default::default()
+            },
             private_commit: 0,
             private_working_set: 0,
             pages: Some(PageScan {
@@ -483,8 +498,11 @@ mod tests {
         }
     }
 
-    fn app<'a>(a: &'a Attribution, name: &str) -> &'a AppAttribution {
-        a.apps.iter().find(|x| x.name == name).expect("app present")
+    fn app<'a>(a: &'a Attribution, image: &str) -> &'a AppAttribution {
+        a.apps
+            .iter()
+            .find(|x| x.image == image)
+            .expect("app present")
     }
 
     #[test]
@@ -569,6 +587,21 @@ mod tests {
     }
 
     #[test]
+    fn child_processes_belong_to_their_application() {
+        let parent = proc(10, "Code.exe", 2, vec![code(1, 0)]);
+        let mut child = proc(11, "node.exe", 3, vec![code(1, 0)]);
+        child.info.parent_pid = 10;
+        let a = attribute(&scan(vec![parent, child]));
+        assert_eq!(a.apps.len(), 1);
+        let code = &a.apps[0];
+        assert_eq!(code.image, "Code.exe");
+        assert_eq!(code.processes, [0, 1]);
+        // The page both processes use is not shared with any other application.
+        assert_eq!(code.usage.shared_within_app.fair, PAGE);
+        assert_eq!(code.freed_if_closed(), 6 * PAGE);
+    }
+
+    #[test]
     fn anonymous_shared_pages_use_share_count() {
         let mut p = proc(1, "a.exe", 0, vec![]);
         let pages = p.pages.as_mut().expect("accessible");
@@ -624,8 +657,8 @@ mod tests {
             proc(1, "small.exe", 1, vec![]),
             proc(2, "big.exe", 9, vec![]),
         ]));
-        let names: Vec<_> = a.apps.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, ["big.exe", "small.exe"]);
+        let images: Vec<_> = a.apps.iter().map(|x| x.image.as_str()).collect();
+        assert_eq!(images, ["big.exe", "small.exe"]);
     }
 
     #[test]

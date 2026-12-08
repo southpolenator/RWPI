@@ -4,7 +4,7 @@
 pub const COMPRESSION_PROCESS: &str = "Memory Compression";
 
 #[cfg(windows)]
-pub(crate) use imp::ProcessLister;
+pub(crate) use imp::{ProcessEntry, ProcessLister};
 
 #[cfg(windows)]
 mod imp {
@@ -37,13 +37,13 @@ mod imp {
         _hard_fault_count: u32,
         _number_of_threads_high_watermark: u32,
         _cycle_time: u64,
-        _create_time: i64,
+        create_time: i64,
         _user_time: i64,
         _kernel_time: i64,
         image_name: UnicodeString,
         _base_priority: i32,
         unique_process_id: usize,
-        _inherited_from_unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
         _handle_count: u32,
         _session_id: u32,
         _unique_process_key: usize,
@@ -67,6 +67,16 @@ mod imp {
         assert!(std::mem::offset_of!(SystemProcessInfo, pagefile_usage) == 184);
     };
 
+    /// A process from the system process list.
+    pub(crate) struct ProcessEntry {
+        pub(crate) memory: ProcessMemory,
+        /// Process that created this one. It may have exited and its PID may since
+        /// have been reused; compare creation times before trusting it.
+        pub(crate) parent_pid: u32,
+        /// Creation time in 100 ns units since 1601 (FILETIME).
+        pub(crate) create_time: u64,
+    }
+
     /// Lists processes from the system process list; no process handles are needed.
     #[derive(Default)]
     pub(crate) struct ProcessLister {
@@ -78,6 +88,11 @@ mod imp {
         /// All processes except the Idle pseudo-process, including the `Memory Compression`
         /// store.
         pub(crate) fn list(&mut self) -> anyhow::Result<Vec<ProcessMemory>> {
+            Ok(self.entries()?.into_iter().map(|e| e.memory).collect())
+        }
+
+        /// Like [`list`](Self::list), with process-tree information.
+        pub(crate) fn entries(&mut self) -> anyhow::Result<Vec<ProcessEntry>> {
             let buf = &mut self.buf;
             const MAX_ATTEMPTS: usize = 8;
             let mut attempt = 0;
@@ -122,12 +137,16 @@ mod imp {
                     unsafe { ptr::read_unaligned(base.add(offset).cast::<SystemProcessInfo>()) };
                 let pid = info.unique_process_id as u32;
                 if pid != 0 {
-                    processes.push(ProcessMemory {
-                        pid,
-                        name: image_name(&info.image_name, base, end),
-                        private_working_set: info.working_set_private_size.max(0) as u64,
-                        working_set: info.working_set_size as u64,
-                        private_commit: info.pagefile_usage as u64,
+                    processes.push(ProcessEntry {
+                        memory: ProcessMemory {
+                            pid,
+                            name: image_name(&info.image_name, base, end),
+                            private_working_set: info.working_set_private_size.max(0) as u64,
+                            working_set: info.working_set_size as u64,
+                            private_commit: info.pagefile_usage as u64,
+                        },
+                        parent_pid: info.inherited_from_unique_process_id as u32,
+                        create_time: info.create_time.max(0) as u64,
                     });
                 }
                 if info.next_entry_offset == 0 {

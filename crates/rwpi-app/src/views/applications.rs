@@ -4,19 +4,22 @@
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, Context, Div, FontWeight, SharedString, Stateful, Task,
-    Window,
+    div, prelude::*, px, relative, rgb, rgba, svg, Context, Div, ElementId, FontWeight,
+    SharedString, Stateful, Task, Window,
 };
 use rwpi_collectors::elevation;
 use rwpi_collectors::working_set::WorkingSetCollector;
+use rwpi_core::apps::{service_name, AppKind};
 use rwpi_core::attribution::{
     attribute, AppAttribution, Attribution, MemoryUse, PageKind, SharedMode,
 };
 use rwpi_core::memory::format_bytes;
 
 use crate::{
+    assets::{KIND_APP_ICON, KIND_KERNEL_ICON, KIND_SERVICE_ICON, KIND_WINDOWS_ICON},
     components::{
         scrollbar::{scroll_y, ScrollState},
+        tooltip,
         widgets::{heading, muted, panel, segment, segmented, swatch},
     },
     sampler::{self, SamplerControl},
@@ -32,7 +35,6 @@ const DETAIL_MODULES: usize = 10;
 const COL_PROCESSES: f32 = 40.;
 const COL_BYTES: f32 = 72.;
 const COL_COMMIT: f32 = 92.;
-const COL_BAR: f32 = 120.;
 
 /// What the usage bars show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +47,10 @@ enum Breakdown {
 
 pub struct ApplicationsView {
     latest: Option<Attribution>,
-    /// Selected application, by name, so the selection survives rescans.
+    /// Selected application, by key, so the selection survives rescans.
     selected: Option<String>,
+    /// Only applications of this kind are listed; `None` lists all.
+    filter: Option<AppKind>,
     mode: SharedMode,
     breakdown: Breakdown,
     control: SamplerControl,
@@ -72,6 +76,7 @@ impl ApplicationsView {
         Self {
             latest: None,
             selected: None,
+            filter: None,
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
             control,
@@ -89,16 +94,14 @@ impl ApplicationsView {
             a.inaccessible_processes,
             a.processes.len()
         );
+        let effect = "only their private memory is known, so shared and total figures \
+                      marked \"≥\" are lower bounds (\"–\": unknown).";
         notice(if self.elevated {
-            format!(
-                "{unreadable} (protected processes); apps marked \"limited\" show their \
-                 private memory only."
-            )
+            format!("{unreadable} (protected processes); {effect}")
         } else {
             format!(
-                "{unreadable} (other users' processes, services, protected processes); apps \
-                 marked \"limited\" show their private memory only. \"Restart as \
-                 administrator\" in the toolbar reads most of them."
+                "{unreadable} (other users' processes, services, protected processes); \
+                 {effect} \"Restart as administrator\" in the toolbar reads most of them."
             )
         })
     }
@@ -128,10 +131,33 @@ impl ApplicationsView {
                 cx.notify();
             }))
         };
+        let filter = |kind: Option<AppKind>, label: &'static str| {
+            segment(
+                ("filter", kind.map_or(0, |k| k as usize + 1)),
+                label,
+                self.filter == kind,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.filter = kind;
+                cx.notify();
+            }))
+        };
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_6()
+            .gap_x_6()
+            .gap_y_2()
+            .child(labeled_toggle(
+                "Show",
+                [
+                    filter(None, "All"),
+                    filter(Some(AppKind::Application), "Apps"),
+                    filter(Some(AppKind::Service), "Services"),
+                    filter(Some(AppKind::Windows), "Windows"),
+                    filter(Some(AppKind::Kernel), "Kernel"),
+                ],
+            ))
             .child(labeled_toggle(
                 "Shared pages",
                 [
@@ -148,16 +174,25 @@ impl ApplicationsView {
             ))
     }
 
+    /// Applications passing the kind filter, in `a.apps` order.
+    fn visible_apps<'a>(&self, a: &'a Attribution) -> impl Iterator<Item = &'a AppAttribution> {
+        let filter = self.filter;
+        a.apps
+            .iter()
+            .filter(move |app| filter.is_none_or(|kind| app.kind == kind))
+    }
+
     fn app_table(&self, a: &Attribution, selected: &str, cx: &mut Context<Self>) -> Div {
         let mode = self.mode;
-        let mut apps: Vec<&AppAttribution> = a.apps.iter().collect();
+        let mut apps: Vec<&AppAttribution> = self.visible_apps(a).collect();
         apps.sort_by_key(|app| std::cmp::Reverse(app.total(mode)));
         let max_total = apps.first().map_or(1, |app| app.total(mode).max(1));
 
         let rows = apps.into_iter().enumerate().map(|(i, app)| {
             let unknown_shared = app.inaccessible_processes == app.processes.len();
-            let name = app.name.clone();
-            let is_selected = app.name == selected;
+            let limited = app.inaccessible_processes > 0;
+            let key = app.key.clone();
+            let is_selected = app.key == selected;
             div()
                 .id(("app-row", i))
                 .flex()
@@ -176,26 +211,25 @@ impl ApplicationsView {
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(name.clone());
+                    this.selected = Some(key.clone());
                     cx.notify();
                 }))
+                .child(kind_icon(("app-kind", i), app.kind).mr_2())
+                // The usage bar sits under the name so the name gets the width the
+                // numeric columns leave over.
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .flex()
-                        .gap_2()
-                        .items_baseline()
+                        .flex_col()
+                        .gap_1()
                         .child(div().min_w(px(0.)).truncate().child(app.name.clone()))
-                        .when(app.inaccessible_processes > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("limited"),
-                            )
-                        }),
+                        .child(stacked_bar(
+                            &segments(&app.usage, mode, self.breakdown),
+                            max_total,
+                            px(5.),
+                        )),
                 )
                 .child(cell(COL_PROCESSES, app.processes.len().to_string()))
                 .child(bytes_cell(app.usage.private_total()))
@@ -204,19 +238,14 @@ impl ApplicationsView {
                     if unknown_shared {
                         "–".to_string()
                     } else {
-                        format_bytes(app.usage.shared_total(mode))
+                        at_least(app.usage.shared_total(mode), limited)
                     },
                 ))
                 .child(
-                    cell(COL_BYTES, format_bytes(app.total(mode)))
+                    cell(COL_BYTES, at_least(app.total(mode), limited))
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
-                .child(div().w(px(COL_BAR)).ml_4().child(stacked_bar(
-                    &segments(&app.usage, mode, self.breakdown),
-                    max_total,
-                    px(10.),
-                )))
         });
 
         let header = div()
@@ -227,7 +256,7 @@ impl ApplicationsView {
             .text_color(rgb(theme::TEXT_MUTED))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(div().flex_1().child("Application"))
+            .child(div().flex_1().child("Name"))
             .child(cell(COL_PROCESSES, "Proc."))
             .child(cell(COL_BYTES, "Private"))
             .child(cell(
@@ -238,8 +267,7 @@ impl ApplicationsView {
                 },
             ))
             .child(cell(COL_BYTES, "Total"))
-            .child(cell(COL_COMMIT, "Private commit"))
-            .child(div().w(px(COL_BAR)).ml_4());
+            .child(cell(COL_COMMIT, "Private commit"));
 
         panel()
             .flex_1()
@@ -269,12 +297,18 @@ impl Render for ApplicationsView {
         let selected = self
             .selected
             .as_ref()
-            .and_then(|name| a.apps.iter().find(|app| &app.name == name))
-            .or_else(|| a.apps.first());
-        let selected_name = selected.map(|app| app.name.clone()).unwrap_or_default();
+            .and_then(|key| self.visible_apps(a).find(|app| &app.key == key))
+            .or_else(|| self.visible_apps(a).next());
+        let selected_key = selected.map(|app| app.key.clone()).unwrap_or_default();
 
+        let count = |kind: AppKind| a.apps.iter().filter(|app| app.kind == kind).count();
         let summary = muted(format!(
-            "{} processes · {} mapped files · scanned in {} ms · refreshed every {} s",
+            "{} apps · {} services · {} Windows · {} kernel · {} processes · {} mapped files · \
+             scanned in {} ms · refreshed every {} s",
+            count(AppKind::Application),
+            count(AppKind::Service),
+            count(AppKind::Windows),
+            count(AppKind::Kernel),
             a.processes.len(),
             a.modules.len(),
             a.scan_duration.as_millis(),
@@ -292,7 +326,7 @@ impl Render for ApplicationsView {
                     .min_h(px(0.))
                     .flex()
                     .gap_4()
-                    .child(self.app_table(a, &selected_name, cx))
+                    .child(self.app_table(a, &selected_key, cx))
                     .children(
                         selected.map(|app| detail_panel(a, app, self.mode, &self.detail_scroll)),
                     ),
@@ -379,7 +413,7 @@ fn detail_panel(
 
     let process_rows = processes.iter().take(DETAIL_PROCESSES).map(|p| {
         small_row(
-            format!("PID {}", p.pid),
+            format!("{} · {}", p.name, p.pid),
             [
                 format_bytes(p.usage.private_total()),
                 if p.accessible {
@@ -412,20 +446,43 @@ fn detail_panel(
             .child(
                 div()
                     .flex()
-                    .items_baseline()
-                    .gap_3()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
                             .child(app.name.clone()),
                     )
-                    .child(muted(match app.processes.len() {
-                        1 => "1 process".to_string(),
-                        n => format!("{n} processes"),
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(kind_icon("detail-kind", app.kind))
+                            .child(muted(format!(
+                                "{} · {}",
+                                app.kind.label(),
+                                match app.processes.len() {
+                                    1 => "1 process".to_string(),
+                                    n => format!("{n} processes"),
+                                }
+                            ))),
+                    ),
             )
+            .child(muted(app.path.as_deref().map_or_else(
+                || kind_description(app.kind).to_string(),
+                wrappable_path,
+            )))
+            .when(!app.services.is_empty(), |d| {
+                d.child(heading("Services"))
+                    .children(app.services.iter().map(|s| {
+                        div()
+                            .text_xs()
+                            .child(service_name(s).to_string())
+                            .child(muted(s.name.clone()))
+                    }))
+            })
             .when(app.inaccessible_processes > 0, |d| {
                 d.child(muted(format!(
                     "{} of its processes could not be read; their shared pages are \
@@ -539,7 +596,54 @@ fn legend(items: &[(&'static str, u32)]) -> Div {
         }))
 }
 
-fn labeled_toggle(label: &'static str, options: [Stateful<Div>; 2]) -> Div {
+/// Formats `bytes`, marked as a lower bound when some processes could not be read
+/// and their shared pages are missing.
+fn at_least(bytes: u64, incomplete: bool) -> String {
+    if incomplete {
+        format!("≥ {}", format_bytes(bytes))
+    } else {
+        format_bytes(bytes)
+    }
+}
+
+/// Icon of an application kind, naming the kind in a tooltip.
+fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
+    let (icon, color) = match kind {
+        AppKind::Application => (KIND_APP_ICON, theme::KIND_APP),
+        AppKind::Service => (KIND_SERVICE_ICON, theme::KIND_SERVICE),
+        AppKind::Windows => (KIND_WINDOWS_ICON, theme::KIND_WINDOWS),
+        AppKind::Kernel => (KIND_KERNEL_ICON, theme::KIND_KERNEL),
+    };
+    // A tinted tile behind the glyph: colour tells kinds apart at a glance, the
+    // shape still does without colour vision.
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(22.))
+        .rounded_md()
+        .bg(rgba(color << 8 | theme::KIND_TILE_ALPHA))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(tooltip::text(kind.label()))
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(color)))
+}
+
+/// Lets a path wrap after each directory separator instead of only where the
+/// line breaker finds a word boundary (after the drive's colon).
+fn wrappable_path(path: &str) -> String {
+    path.replace('\\', "\\\u{200B}")
+}
+
+/// Shown in place of the image path for groups without one.
+fn kind_description(kind: AppKind) -> &'static str {
+    match kind {
+        AppKind::Kernel => "Part of the Windows kernel; has no program file.",
+        AppKind::Application | AppKind::Service | AppKind::Windows => "Program file unknown.",
+    }
+}
+
+fn labeled_toggle(label: &'static str, options: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     div()
         .flex()
         .items_center()
@@ -571,7 +675,14 @@ fn notice(text: String) -> Div {
 }
 
 fn cell(width: f32, text: impl Into<SharedString>) -> Div {
-    div().w(px(width)).flex().justify_end().child(text.into())
+    // Fixed width, so the name column absorbs a narrow window and headers stay
+    // aligned with values.
+    div()
+        .w(px(width))
+        .flex_none()
+        .flex()
+        .justify_end()
+        .child(text.into())
 }
 
 fn bytes_cell(bytes: u64) -> Div {

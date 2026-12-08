@@ -7,8 +7,29 @@ use gpui::{AssetSource, SharedString};
 pub const SHIELD_ICON: &str = "icons/shield.svg";
 pub const OVERVIEW_ICON: &str = "icons/overview.svg";
 pub const MEMORY_ICON: &str = "icons/memory.svg";
+/// Kinds of process groups: application, service, Windows component, kernel.
+pub const KIND_APP_ICON: &str = "icons/kind-app.svg";
+pub const KIND_SERVICE_ICON: &str = "icons/kind-service.svg";
+pub const KIND_WINDOWS_ICON: &str = "icons/kind-windows.svg";
+pub const KIND_KERNEL_ICON: &str = "icons/kind-kernel.svg";
 
 const ASSETS: &[(&str, &[u8])] = &[
+    (
+        KIND_APP_ICON,
+        include_bytes!("../assets/icons/kind-app.svg"),
+    ),
+    (
+        KIND_SERVICE_ICON,
+        include_bytes!("../assets/icons/kind-service.svg"),
+    ),
+    (
+        KIND_WINDOWS_ICON,
+        include_bytes!("../assets/icons/kind-windows.svg"),
+    ),
+    (
+        KIND_KERNEL_ICON,
+        include_bytes!("../assets/icons/kind-kernel.svg"),
+    ),
     (SHIELD_ICON, include_bytes!("../assets/icons/shield.svg")),
     (
         OVERVIEW_ICON,

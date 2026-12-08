@@ -5,6 +5,7 @@ pub mod disk;
 pub mod elevation;
 pub mod etw;
 pub mod gpu;
+mod identity;
 pub mod memory;
 pub mod network;
 pub mod process;

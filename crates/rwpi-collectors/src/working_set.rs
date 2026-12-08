@@ -42,6 +42,7 @@ mod imp {
         PROCESS_VM_READ,
     };
 
+    use crate::identity::IdentityResolver;
     use crate::process::{ProcessLister, COMPRESSION_PROCESS};
 
     /// `PSAPI_WORKING_SET_BLOCK` bit fields.
@@ -51,6 +52,7 @@ mod imp {
 
     pub struct WorkingSetCollector {
         lister: ProcessLister,
+        identity: IdentityResolver,
         page_size: u64,
         /// `PSAPI_WORKING_SET_INFORMATION`: entry count followed by the entries.
         ws_buf: Vec<usize>,
@@ -69,6 +71,7 @@ mod imp {
             unsafe { GetSystemInfo(&mut info) };
             Ok(Self {
                 lister: ProcessLister::default(),
+                identity: IdentityResolver::new(),
                 page_size: u64::from(info.dwPageSize),
                 ws_buf: Vec::new(),
                 name_buf: vec![0; 1024],
@@ -78,23 +81,22 @@ mod imp {
         pub fn scan(&mut self) -> anyhow::Result<WorkingSetScan> {
             let start = Instant::now();
             let mut files = FileTable::default();
-            let mut processes = Vec::new();
-            for p in self.lister.list()? {
-                if p.name == COMPRESSION_PROCESS {
-                    continue;
-                }
-                let pages = match self.scan_process(p.pid, &mut files) {
+            let mut entries = self.lister.entries()?;
+            entries.retain(|p| p.memory.name != COMPRESSION_PROCESS);
+            let infos = self.identity.identify(&entries);
+            let mut processes = Vec::with_capacity(entries.len());
+            for (p, info) in entries.into_iter().zip(infos) {
+                let pages = match self.scan_process(info.pid, &mut files) {
                     Ok(pages) => Some(pages),
                     Err(e) => {
-                        tracing::trace!("cannot scan {} ({}): {e:#}", p.name, p.pid);
+                        tracing::trace!("cannot scan {} ({}): {e:#}", info.name, info.pid);
                         None
                     }
                 };
                 processes.push(ProcessScan {
-                    pid: p.pid,
-                    name: p.name,
-                    private_commit: p.private_commit,
-                    private_working_set: p.private_working_set,
+                    info,
+                    private_commit: p.memory.private_commit,
+                    private_working_set: p.memory.private_working_set,
                     pages,
                 });
             }
@@ -350,7 +352,7 @@ mod imp {
             let me = scan
                 .processes
                 .iter()
-                .find(|p| p.pid == std::process::id())
+                .find(|p| p.info.pid == std::process::id())
                 .expect("own process listed");
             let pages = me.pages.as_ref().expect("own process is accessible");
             assert!(pages.private_pages[PageKind::PrivateData.index()] > 0);

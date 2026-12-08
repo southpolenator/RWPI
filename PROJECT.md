@@ -13,6 +13,7 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
   rwpi-core/            platform-independent data model
+    src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/metric.rs         MetricKind – identifiers of tracked metrics
@@ -24,6 +25,7 @@ crates/
     src/elevation.rs      elevation check and elevated restart (UAC)
     src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
     src/process.rs        system process list (NtQuerySystemInformation)
+    src/identity.rs       process identity: image path, description, services, windows
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs, disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
@@ -162,7 +164,8 @@ computes per-app "freed if closed" (private + pages no other app uses).
 
 - Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Unelevated, only the user's
   own processes open; elevated, `SeDebugPrivilege` is enabled. Unreadable processes
-  contribute only their private working set and are flagged "limited".
+  contribute only their private working set; the view marks the affected shared and
+  total figures as lower bounds ("≥", or "–" when nothing is known).
 - When unelevated, the toolbar offers "Restart as administrator":
   `elevation::relaunch_elevated` runs `ShellExecuteExW` with the `runas` verb (same
   arguments and working directory) on its own COM-initialized thread. The current
@@ -171,7 +174,35 @@ computes per-app "freed if closed" (private + pages no other app uses).
   terminal, so its log output is not visible there.
 - A scan takes ~1 s of CPU (release) for ~400 processes, so it runs every 5 s and
   only while the Applications view is visible (`SamplerControl::set_active`).
-- Applications are processes grouped by image name.
+
+### Applications, services, Windows, kernel
+
+`rwpi_core::apps::group_processes` groups processes into what a user recognises;
+the identity it needs comes from `rwpi-collectors/src/identity.rs`, all without
+opening processes, so it works unelevated:
+
+| Data | Source |
+|------|--------|
+| Parent PID, creation time | `SystemProcessInformation` (creation time detects reused parent PIDs) |
+| Image path | `NtQuerySystemInformation(SystemProcessIdInformation)` (class 88), NT path mapped to a drive with `QueryDosDeviceW` |
+| Display name | `FileDescription` from the image's version resource, cached per path |
+| Hosted services | `EnumServicesStatusExW(SC_ENUM_PROCESS_INFO)`, including per-user services |
+| Has a window | `EnumWindows`: visible, unowned, titled top-level windows |
+
+Each process first gets a kind of its own: **Kernel** (System, and Registry /
+Secure System / Memory Compression under it), **Service** (hosts a running
+service), **Windows** (image in the Windows directory) or **App**. Then:
+
+- An app takes in the processes it starts, recursively (renderers, helpers, language
+  servers, consoles), so it is everything that goes away when it is closed. A child
+  with its own window and a different image than its parent is a launched program
+  and starts its own group.
+- A service takes in its children too, except `svchost.exe`, which starts unrelated
+  COM servers and apps. Windows components (Explorer, …) take in nothing, since
+  they start almost every user program.
+- Top-level processes of the same kind and image are one group (several instances
+  of one program). Services are named by display name (per-user `_<id>` suffix
+  dropped), apps and Windows components by file description.
 
 ### Build profile overrides
 

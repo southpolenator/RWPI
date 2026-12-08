@@ -29,3 +29,13 @@ pub const SERIES: [u32; 7] = [
     0x0aac23, // green
     0x9887ef, // violet
 ];
+
+/// Application kinds (icon tiles in the Applications view). Applications, the
+/// common case, stay neutral; the others use `SERIES` hues that stay apart under
+/// colour-vision deficiencies.
+pub const KIND_APP: u32 = TEXT;
+pub const KIND_SERVICE: u32 = SERIES[2];
+pub const KIND_WINDOWS: u32 = SERIES[0];
+pub const KIND_KERNEL: u32 = SERIES[4];
+/// Alpha of the tinted tile behind a kind icon.
+pub const KIND_TILE_ALPHA: u32 = 0x33;
