@@ -19,3 +19,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_Console"] }
+
+[build-dependencies]
+embed-resource.workspace = true

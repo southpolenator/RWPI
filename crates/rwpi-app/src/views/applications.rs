@@ -34,9 +34,12 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const DETAIL_PROCESSES: usize = 12;
 const DETAIL_MODULES: usize = 10;
 
-const COL_PROCESSES: f32 = 40.;
-const COL_BYTES: f32 = 72.;
-const COL_COMMIT: f32 = 92.;
+// Cell widths include the cell padding.
+const COL_PROCESSES: f32 = 56.;
+const COL_BYTES: f32 = 88.;
+const COL_SHARED: f32 = 104.;
+const COL_COMMIT: f32 = 116.;
+const COL_BAR: f32 = 120.;
 
 const FREED_TOOLTIP: &str = "Freed if closed: memory released when every process of the \
                              application exits (private pages and pages no other \
@@ -70,6 +73,68 @@ enum Breakdown {
     Content,
 }
 
+/// Sortable columns of the applications table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Name,
+    Processes,
+    Freed,
+    Private,
+    Shared,
+    Total,
+    Commit,
+}
+
+/// Order of the applications table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sort {
+    column: Column,
+    descending: bool,
+}
+
+impl Sort {
+    /// The order after clicking `column`'s header: the sorted column reverses,
+    /// another one starts in its natural order (names A–Z, amounts largest first).
+    fn clicked(self, column: Column) -> Sort {
+        Sort {
+            column,
+            descending: if column == self.column {
+                !self.descending
+            } else {
+                column != Column::Name
+            },
+        }
+    }
+}
+
+/// Sorts `apps` by `sort`; ties are ordered by name, so rows keep their places
+/// across rescans.
+fn sort_apps(apps: &mut [&AppAttribution], sort: Sort, mode: SharedMode) {
+    let name_order = |a: &AppAttribution, b: &AppAttribution| {
+        let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
+        lower(&a.name)
+            .cmp(&lower(&b.name))
+            .then_with(|| a.key.cmp(&b.key))
+    };
+    apps.sort_by(|a, b| {
+        let order = match sort.column {
+            Column::Name => name_order(a, b),
+            Column::Processes => a.processes.len().cmp(&b.processes.len()),
+            Column::Freed => a.freed_if_closed().cmp(&b.freed_if_closed()),
+            Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
+            Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
+            Column::Total => a.total(mode).cmp(&b.total(mode)),
+            Column::Commit => a.private_commit.cmp(&b.private_commit),
+        };
+        let order = if sort.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        order.then_with(|| name_order(a, b))
+    });
+}
+
 pub struct ApplicationsView {
     latest: Option<Attribution>,
     /// Selected application, by key, so the selection survives rescans.
@@ -78,6 +143,7 @@ pub struct ApplicationsView {
     filter: Option<AppKind>,
     mode: SharedMode,
     breakdown: Breakdown,
+    sort: Sort,
     control: SamplerControl,
     table_scroll: ScrollState,
     detail_scroll: ScrollState,
@@ -106,6 +172,11 @@ impl ApplicationsView {
             filter: None,
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
+            // What closing an application would give back is what the user acts on.
+            sort: Sort {
+                column: Column::Freed,
+                descending: true,
+            },
             control,
             table_scroll: ScrollState::default(),
             detail_scroll: ScrollState::default(),
@@ -239,8 +310,7 @@ impl ApplicationsView {
         let mode = self.mode;
         let marks = cx.global::<Settings>().uncertainty_marks;
         let mut apps: Vec<&AppAttribution> = self.visible_apps(a).collect();
-        // What closing an application would give back is what the user acts on.
-        apps.sort_by_key(|app| std::cmp::Reverse(app.freed_if_closed()));
+        sort_apps(&mut apps, self.sort, mode);
         let max_total = apps
             .iter()
             .map(|app| app.total(mode))
@@ -257,7 +327,6 @@ impl ApplicationsView {
                 .id(("app-row", i))
                 .flex()
                 .items_center()
-                .px_2()
                 .py_1()
                 .text_sm()
                 .border_b_1()
@@ -274,22 +343,13 @@ impl ApplicationsView {
                     this.selected = Some(key.clone());
                     cx.notify();
                 }))
-                .child(kind_icon(("app-kind", i), app.kind).mr_2())
-                // The usage bar sits under the name so the name gets the width the
-                // numeric columns leave over.
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
+                    name_cell()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().min_w(px(0.)).truncate().child(app.name.clone()))
-                        .child(stacked_bar(
-                            &segments(&app.usage, mode, self.breakdown),
-                            max_total,
-                            px(5.),
-                        )),
+                        .items_center()
+                        .gap_2()
+                        .child(kind_icon(("app-kind", i), app.kind))
+                        .child(div().min_w(px(0.)).truncate().child(app.name.clone())),
                 )
                 .child(cell(COL_PROCESSES, app.processes.len().to_string()))
                 .child(
@@ -304,7 +364,7 @@ impl ApplicationsView {
                 )
                 .child(bytes_cell(app.usage.private_total()))
                 .child(cell(
-                    COL_BYTES,
+                    COL_SHARED,
                     if unknown_shared {
                         "–".to_string()
                     } else {
@@ -322,38 +382,61 @@ impl ApplicationsView {
                     ),
                 ))
                 .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
+                .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
+                    &segments(&app.usage, mode, self.breakdown),
+                    max_total,
+                    px(8.),
+                )))
         });
 
+        let header_cell = |column: Column, label: &'static str| {
+            let sorted = (self.sort.column == column).then_some(self.sort.descending);
+            let arrow = match sorted {
+                Some(true) => " ▾",
+                Some(false) => " ▴",
+                None => "",
+            };
+            let base = match column {
+                Column::Name => name_cell(),
+                Column::Processes => numeric_cell(COL_PROCESSES),
+                Column::Shared => numeric_cell(COL_SHARED),
+                Column::Commit => numeric_cell(COL_COMMIT),
+                Column::Freed | Column::Private | Column::Total => numeric_cell(COL_BYTES),
+            };
+            base.id(("sort", column as usize))
+                .py_1()
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(theme::TEXT)))
+                .when(sorted.is_some(), |d| d.text_color(rgb(theme::TEXT)))
+                .when(column == Column::Freed, |d| {
+                    d.tooltip(tooltip::text(FREED_TOOLTIP))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sort = this.sort.clicked(column);
+                    cx.notify();
+                }))
+                .child(format!("{label}{arrow}"))
+        };
         let header = div()
             .flex()
-            .px_2()
-            .py_1()
             .text_xs()
             .text_color(rgb(theme::TEXT_MUTED))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(div().flex_1().child("Name"))
-            .child(cell(COL_PROCESSES, "Proc."))
-            .child(
-                div()
-                    .id("freed-header")
-                    .w(px(COL_BYTES))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .tooltip(tooltip::text(FREED_TOOLTIP))
-                    .child("Freed"),
-            )
-            .child(cell(COL_BYTES, "Private"))
-            .child(cell(
-                COL_BYTES,
+            .child(header_cell(Column::Name, "Name"))
+            .child(header_cell(Column::Processes, "Proc."))
+            .child(header_cell(Column::Freed, "Freed"))
+            .child(header_cell(Column::Private, "Private"))
+            .child(header_cell(
+                Column::Shared,
                 match mode {
                     SharedMode::Fair => "Shared (fair)",
                     SharedMode::Full => "Shared (full)",
                 },
             ))
-            .child(cell(COL_BYTES, "Total"))
-            .child(cell(COL_COMMIT, "Private commit"));
+            .child(header_cell(Column::Total, "Total"))
+            .child(header_cell(Column::Commit, "Private commit"))
+            .child(div().w(px(COL_BAR)).flex_none());
 
         panel()
             .flex_1()
@@ -820,15 +903,20 @@ fn notice(text: impl IntoElement) -> Div {
         .child(text)
 }
 
-fn cell(width: f32, text: impl Into<SharedString>) -> Div {
+/// The name column: takes the width the numeric columns leave over.
+fn name_cell() -> Div {
+    div().flex_1().min_w(px(0.)).px_2()
+}
+
+/// An empty right-aligned numeric column.
+fn numeric_cell(width: f32) -> Div {
     // Fixed width, so the name column absorbs a narrow window and headers stay
     // aligned with values.
-    div()
-        .w(px(width))
-        .flex_none()
-        .flex()
-        .justify_end()
-        .child(text.into())
+    div().w(px(width)).flex_none().px_2().flex().justify_end()
+}
+
+fn cell(width: f32, text: impl Into<SharedString>) -> Div {
+    numeric_cell(width).child(text.into())
 }
 
 fn bytes_cell(bytes: u64) -> Div {
@@ -873,4 +961,74 @@ fn small_row(first: String, rest: [String; 3]) -> Div {
         .text_xs()
         .child(div().flex_1().min_w(px(0.)).truncate().child(first))
         .children(rest.map(|v| div().w(px(72.)).flex().justify_end().child(v)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, processes: usize, commit: u64) -> AppAttribution {
+        AppAttribution {
+            key: name.to_string(),
+            name: name.to_string(),
+            processes: (0..processes).collect(),
+            private_commit: commit,
+            ..Default::default()
+        }
+    }
+
+    fn sorted(apps: &[AppAttribution], sort: Sort) -> Vec<&str> {
+        let mut refs: Vec<&AppAttribution> = apps.iter().collect();
+        sort_apps(&mut refs, sort, SharedMode::Fair);
+        refs.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn clicking_a_column_sorts_names_ascending_and_amounts_descending() {
+        let start = Sort {
+            column: Column::Freed,
+            descending: true,
+        };
+        assert_eq!(
+            start.clicked(Column::Name),
+            Sort {
+                column: Column::Name,
+                descending: false
+            }
+        );
+        assert_eq!(
+            start.clicked(Column::Commit),
+            Sort {
+                column: Column::Commit,
+                descending: true
+            }
+        );
+    }
+
+    #[test]
+    fn clicking_the_sorted_column_reverses_it() {
+        let sort = Sort {
+            column: Column::Total,
+            descending: true,
+        };
+        assert!(!sort.clicked(Column::Total).descending);
+        assert!(
+            sort.clicked(Column::Total)
+                .clicked(Column::Total)
+                .descending
+        );
+    }
+
+    #[test]
+    fn sorts_by_column_with_ties_by_name() {
+        let apps = [app("b", 1, 30), app("C", 2, 10), app("a", 2, 20)];
+        let by = |column, descending| sorted(&apps, Sort { column, descending });
+        assert_eq!(by(Column::Name, false), ["a", "b", "C"]);
+        assert_eq!(by(Column::Name, true), ["C", "b", "a"]);
+        assert_eq!(by(Column::Commit, true), ["b", "a", "C"]);
+        assert_eq!(by(Column::Commit, false), ["C", "a", "b"]);
+        // Equal process counts stay in name order either way.
+        assert_eq!(by(Column::Processes, true), ["a", "C", "b"]);
+        assert_eq!(by(Column::Processes, false), ["b", "a", "C"]);
+    }
 }

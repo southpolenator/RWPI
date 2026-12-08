@@ -1,0 +1,3 @@
+// Resource ID 1 is the icon GPUI loads for the window and taskbar; as the first icon
+// in the executable, Explorer also shows it for rwpi.exe.
+1 ICON "rwpi.ico"

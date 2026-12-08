@@ -3829,6 +3829,7 @@ name = "rwpi-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "rwpi-collectors",
