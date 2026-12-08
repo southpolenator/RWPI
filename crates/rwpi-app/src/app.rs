@@ -556,6 +556,12 @@ impl Render for RootView {
                     .w_full()
                     .child(self.active_view()),
             )
-            .children(self.settings.clone())
+            // Deferred above the views strip and pop-up (priorities 1 and 2), which
+            // are deferred too and would otherwise draw over the modal dialog.
+            .children(
+                self.settings
+                    .clone()
+                    .map(|dialog| deferred(dialog).with_priority(3)),
+            )
     }
 }

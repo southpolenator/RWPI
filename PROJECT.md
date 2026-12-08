@@ -100,6 +100,10 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
   depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)
   is a modal overlay owned by `RootView` while open; Escape, a click outside or
   "Close" dismisses it. GPUI has no text input, so options are segmented choices.
+  Options are grouped into tabs (currently Refresh, Scanning, Display; to be
+  regrouped by view once there are more). The dialog has a fixed size, shrunk to
+  fit a small window, and its tab's content scrolls. It is `deferred` above the
+  views strip and pop-up, which are deferred too.
 - Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
   `AssetSource`). Tooltips use `components::tooltip::text`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`

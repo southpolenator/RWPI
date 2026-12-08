@@ -1,5 +1,7 @@
-//! The Settings dialog: a modal panel over the window. Changes apply and are saved
-//! immediately; Escape, a click outside or "Close" dismisses it.
+//! The Settings dialog: a modal panel over the window with one tab per group of
+//! options. Changes apply and are saved immediately; Escape, a click outside or
+//! "Close" dismisses it. The dialog shrinks with the window and its tab's content
+//! scrolls, so every option stays reachable.
 
 use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Div, EventEmitter, FocusHandle, Focusable,
@@ -8,7 +10,10 @@ use gpui::{
 use rwpi_core::attribution::Noticeable;
 
 use crate::{
-    components::widgets::{heading, muted, segment, segmented},
+    components::{
+        scrollbar::{scroll_y, ScrollState},
+        widgets::{heading, muted, segment, segmented},
+    },
     settings::{Choice, Settings},
     theme,
 };
@@ -25,12 +30,41 @@ const BYTES_CHOICES: [(u64, &str); 4] = [
 ];
 /// Backdrop dimming the window behind the dialog.
 const BACKDROP: u32 = 0x0000_0099;
+/// Size of the dialog when the window has room for it. Fixed, so switching tabs
+/// does not resize it.
+const WIDTH: f32 = 560.;
+const HEIGHT: f32 = 480.;
+/// Least space kept between the dialog and the window edges.
+const MARGIN: f32 = 16.;
+
+/// A group of options, shown as one tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Refresh,
+    Scanning,
+    Display,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Refresh, Tab::Scanning, Tab::Display];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Refresh => "Refresh",
+            Tab::Scanning => "Scanning",
+            Tab::Display => "Display",
+        }
+    }
+}
 
 /// Emitted when the dialog should close; `RootView` owns it.
 pub struct Dismissed;
 
 pub struct SettingsDialog {
     focus: FocusHandle,
+    tab: Tab,
+    /// Scroll position of the shown tab's content.
+    scroll: ScrollState,
 }
 
 impl EventEmitter<Dismissed> for SettingsDialog {}
@@ -45,6 +79,8 @@ impl SettingsDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            tab: Tab::Refresh,
+            scroll: ScrollState::default(),
         }
     }
 
@@ -56,6 +92,125 @@ impl SettingsDialog {
             }
         });
         cx.notify();
+    }
+
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            // Each tab opens at its top.
+            self.scroll = ScrollState::default();
+            cx.notify();
+        }
+    }
+
+    /// The title followed by the tabs, in one row to leave small windows more room
+    /// for the options.
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .gap_3()
+            .px_5()
+            .pt_2()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(div().pb_1p5().text_lg().child("Settings"))
+            .children(Tab::ALL.iter().enumerate().map(|(i, &tab)| {
+                tab_button(("settings-tab", i), tab.label(), tab == self.tab)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show(tab, cx)))
+            }))
+    }
+
+    /// The shown tab's options, followed by their defaults.
+    fn content(&self, cx: &mut Context<Self>) -> Div {
+        let (section, defaults) = match self.tab {
+            Tab::Refresh => (
+                self.refresh_section(cx),
+                "Defaults: refresh every 15 s, manual only on battery.".to_owned(),
+            ),
+            Tab::Scanning => (
+                self.scanning_section(cx),
+                "Defaults: never recheck, size and contents, content breakdown on.".to_owned(),
+            ),
+            Tab::Display => {
+                let marks = Noticeable::default();
+                (
+                    self.uncertainty_section(cx),
+                    format!(
+                        "Defaults: marks on, {}% and {} MiB.",
+                        marks.fraction * 100.,
+                        marks.min_bytes / MIB
+                    ),
+                )
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_5()
+            .py_4()
+            .child(section)
+            .child(muted(defaults))
+    }
+
+    fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Applications: refresh"))
+            .child(muted(
+                "A scan reads every process's memory pages, which costs CPU time and \
+                 battery. Memory use changes slowly; the Refresh button scans on demand.",
+            ))
+            .child(row(
+                "Refresh every",
+                self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
+            ))
+            .child(row(
+                "On battery",
+                self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
+            ))
+    }
+
+    fn scanning_section(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Applications: scan detail"))
+            .child(row(
+                "Recheck all",
+                self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
+            ))
+            .child(muted(
+                "Scans reuse what they found for processes that have not changed. \
+                 \"Recheck all\" also reads those again; only a file renamed while a \
+                 completely idle process maps it (as updaters do with DLLs) needs it.",
+            ))
+            .child(row(
+                "Match shared memory",
+                self.choices(cx, "matching", settings.shared_matching, |s, v| {
+                    s.shared_matching = v
+                }),
+            ))
+            .child(row(
+                "Content breakdown",
+                self.choices(cx, "breakdown", settings.content_breakdown, |s, v| {
+                    s.content_breakdown = v
+                }),
+            ))
+            .child(muted(
+                "Faster options leave private, total and \"freed if closed\" figures \
+                 exact. \"Size only\" matches shared memory without a file by view size \
+                 and position, without reading it: more sharers are estimates (*), and \
+                 unrelated memory of one size can count as shared. Without the content \
+                 breakdown, private memory is not split into code, data and heap.",
+            ))
     }
 
     fn uncertainty_section(&self, cx: &mut Context<Self>) -> Div {
@@ -122,57 +277,6 @@ impl SettingsDialog {
             .child(row("When off by at least", segmented(percent)).when(!on, |d| d.opacity(0.5)))
             .child(row("and at least", segmented(bytes)).when(!on, |d| d.opacity(0.5)))
     }
-}
-
-impl SettingsDialog {
-    fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>().clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Applications: refresh"))
-            .child(muted(
-                "A scan reads every process's memory pages, which costs CPU time and \
-                 battery. Memory use changes slowly; the Refresh button scans on demand.",
-            ))
-            .child(row(
-                "Refresh every",
-                self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
-            ))
-            .child(row(
-                "On battery",
-                self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
-            ))
-            .child(row(
-                "Recheck all",
-                self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
-            ))
-            .child(muted(
-                "Scans reuse what they found for processes that have not changed. \
-                 \"Recheck all\" also reads those again; only a file renamed while a \
-                 completely idle process maps it (as updaters do with DLLs) needs it.",
-            ))
-            .child(row(
-                "Match shared memory",
-                self.choices(cx, "matching", settings.shared_matching, |s, v| {
-                    s.shared_matching = v
-                }),
-            ))
-            .child(row(
-                "Content breakdown",
-                self.choices(cx, "breakdown", settings.content_breakdown, |s, v| {
-                    s.content_breakdown = v
-                }),
-            ))
-            .child(muted(
-                "Faster options leave private, total and \"freed if closed\" figures \
-                 exact. \"Size only\" matches shared memory without a file by view size \
-                 and position, without reading it: more sharers are estimates (*), and \
-                 unrelated memory of one size can count as shared. Without the content \
-                 breakdown, private memory is not split into code, data and heap.",
-            ))
-    }
 
     /// One segment per value of `C`, the current one selected.
     fn choices<C: Choice>(
@@ -190,8 +294,30 @@ impl SettingsDialog {
 }
 
 impl Render for SettingsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let defaults = Noticeable::default();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = WIDTH.min(f32::from(viewport.width) - 2. * MARGIN).max(0.);
+        let height = HEIGHT.min(f32::from(viewport.height) - 2. * MARGIN).max(0.);
+
+        let footer = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_5()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(muted("Saved in %APPDATA%\\RWPI\\settings.txt.")),
+            )
+            .child(
+                button("settings-close", "Close")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
+            );
         let dialog = div()
             .id("settings-dialog")
             .track_focus(&self.focus)
@@ -201,32 +327,23 @@ impl Render for SettingsDialog {
                 }
             }))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(Dismissed)))
-            .w(px(520.))
+            .w(px(width))
+            .h(px(height))
             .flex()
             .flex_col()
-            .gap_4()
-            .p_5()
+            .overflow_hidden()
             .rounded_lg()
             .bg(rgb(theme::PANEL))
             .border_1()
             .border_color(rgb(theme::BORDER))
             .shadow_lg()
-            .child(div().text_lg().child("Settings"))
-            .child(self.refresh_section(cx))
-            .child(self.uncertainty_section(cx))
-            .child(muted(format!(
-                "Defaults: refresh every 15 s, manual only on battery, never recheck, \
-                 size and contents, content breakdown on; marks on, {}% and {} MiB. Saved \
-                 in %APPDATA%\\RWPI\\settings.txt.",
-                defaults.fraction * 100.,
-                defaults.min_bytes / MIB
-            )))
+            .child(self.header(cx))
             .child(
-                div().flex().justify_end().child(
-                    button("settings-close", "Close")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
-                ),
-            );
+                scroll_y("settings-content", &self.scroll, self.content(cx))
+                    .flex_1()
+                    .w_full(),
+            )
+            .child(footer);
         // The backdrop takes all mouse input, so the window behind stays inert.
         div()
             .absolute()
@@ -241,13 +358,42 @@ impl Render for SettingsDialog {
     }
 }
 
+/// A label and its control; the control moves under the label when the dialog
+/// is too narrow for both.
 fn row(label: &'static str, control: Div) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_3()
+        .gap_x_3()
+        .gap_y_1()
         .child(div().w(px(150.)).text_sm().child(label))
         .child(control)
+}
+
+fn tab_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_2()
+        .text_sm()
+        .cursor_pointer()
+        .border_b_2()
+        .map(|d| {
+            if selected {
+                d.border_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::TEXT))
+            } else {
+                d.border_color(gpui::transparent_black())
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+            }
+        })
+        .child(label)
 }
 
 fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
