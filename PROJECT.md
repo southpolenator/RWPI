@@ -589,3 +589,12 @@ and per-process memory views.
   is not exposed to user mode, so sizes are image sizes and do not add up to the
   System view's "Drivers"; the view must say so. Reachable from the Kernel & drivers
   box.
+- **Trace explorer**: an on-demand, elevated view that records a short ETW kernel
+  trace (e.g. 10 s, started by the user, never continuously; `etw.rs`) and explains
+  CPU time the Applications view cannot attribute: interrupt and DPC time per
+  driver (charged to no process), the System process's threads by driver, work
+  done by services for other apps (`dwm`, `wmiprvse`, `svchost`, RPC/WMI/COM
+  callers) and kernel time spent in filter drivers (e.g. endpoint security) inside
+  an app's own threads, via sampled kernel stacks. Reachable from the CPU view's
+  kernel figure. Open questions: trace overhead and size, and mapping stack
+  addresses to drivers (`SystemModuleInformation`, as in the Drivers view).
