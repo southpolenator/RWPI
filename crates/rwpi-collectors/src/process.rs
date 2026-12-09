@@ -11,6 +11,7 @@ mod imp {
     use std::{mem::size_of, ptr};
 
     use anyhow::{bail, Context};
+    use rwpi_core::app_cpu::{ProcessCounters, ThreadCounters};
     use rwpi_core::memory::ProcessMemory;
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessInformation,
@@ -32,19 +33,19 @@ mod imp {
     #[derive(Clone, Copy)]
     struct SystemProcessInfo {
         next_entry_offset: u32,
-        _number_of_threads: u32,
+        number_of_threads: u32,
         working_set_private_size: i64,
-        _hard_fault_count: u32,
+        hard_fault_count: u32,
         _number_of_threads_high_watermark: u32,
-        _cycle_time: u64,
+        cycle_time: u64,
         create_time: i64,
-        _user_time: i64,
-        _kernel_time: i64,
+        user_time: i64,
+        kernel_time: i64,
         image_name: UnicodeString,
         _base_priority: i32,
         unique_process_id: usize,
         inherited_from_unique_process_id: usize,
-        _handle_count: u32,
+        handle_count: u32,
         _session_id: u32,
         _unique_process_key: usize,
         _peak_virtual_size: usize,
@@ -57,6 +58,32 @@ mod imp {
         _quota_peak_non_paged_pool_usage: usize,
         _quota_non_paged_pool_usage: usize,
         pagefile_usage: usize,
+        _peak_pagefile_usage: usize,
+        _private_page_count: usize,
+        read_operation_count: i64,
+        write_operation_count: i64,
+        other_operation_count: i64,
+        _read_transfer_count: i64,
+        _write_transfer_count: i64,
+        _other_transfer_count: i64,
+    }
+
+    /// `SYSTEM_THREAD_INFORMATION`; an array of them follows each process record.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemThreadInfo {
+        kernel_time: i64,
+        user_time: i64,
+        create_time: i64,
+        _wait_time: u32,
+        start_address: usize,
+        _unique_process: usize,
+        unique_thread: usize,
+        priority: i32,
+        _base_priority: i32,
+        context_switches: u32,
+        thread_state: u32,
+        wait_reason: u32,
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -65,6 +92,11 @@ mod imp {
         assert!(std::mem::offset_of!(SystemProcessInfo, unique_process_id) == 80);
         assert!(std::mem::offset_of!(SystemProcessInfo, working_set_size) == 144);
         assert!(std::mem::offset_of!(SystemProcessInfo, pagefile_usage) == 184);
+        assert!(std::mem::offset_of!(SystemProcessInfo, read_operation_count) == 208);
+        assert!(size_of::<SystemProcessInfo>() == 256);
+        assert!(std::mem::offset_of!(SystemThreadInfo, start_address) == 32);
+        assert!(std::mem::offset_of!(SystemThreadInfo, context_switches) == 64);
+        assert!(size_of::<SystemThreadInfo>() == 80);
     };
 
     /// A process from the system process list.
@@ -78,6 +110,9 @@ mod imp {
         /// Page faults so far, hard and soft. A page enters the working set only
         /// through a fault, so an unchanged count means no page was added.
         pub(crate) page_faults: u32,
+        pub(crate) cpu: ProcessCounters,
+        /// Empty unless asked for ([`ProcessLister::entries_with_threads`]).
+        pub(crate) threads: Vec<ThreadCounters>,
     }
 
     /// Lists processes from the system process list; no process handles are needed.
@@ -91,6 +126,15 @@ mod imp {
         /// All processes except the Idle pseudo-process, including the `Memory Compression`
         /// store, with process-tree information.
         pub(crate) fn entries(&mut self) -> anyhow::Result<Vec<ProcessEntry>> {
+            self.list(false)
+        }
+
+        /// [`entries`](Self::entries) with the threads of every process.
+        pub(crate) fn entries_with_threads(&mut self) -> anyhow::Result<Vec<ProcessEntry>> {
+            self.list(true)
+        }
+
+        fn list(&mut self, with_threads: bool) -> anyhow::Result<Vec<ProcessEntry>> {
             let buf = &mut self.buf;
             const MAX_ATTEMPTS: usize = 8;
             let mut attempt = 0;
@@ -146,6 +190,23 @@ mod imp {
                         parent_pid: info.inherited_from_unique_process_id as u32,
                         create_time: info.create_time.max(0) as u64,
                         page_faults: info.page_fault_count,
+                        cpu: ProcessCounters {
+                            user_time: info.user_time.max(0) as u64,
+                            kernel_time: info.kernel_time.max(0) as u64,
+                            cycles: info.cycle_time,
+                            page_faults: info.page_fault_count,
+                            hard_faults: info.hard_fault_count,
+                            read_operations: info.read_operation_count.max(0) as u64,
+                            write_operations: info.write_operation_count.max(0) as u64,
+                            other_operations: info.other_operation_count.max(0) as u64,
+                            handles: info.handle_count,
+                            threads: info.number_of_threads,
+                        },
+                        threads: if with_threads {
+                            threads(&info, base, offset, end)
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
                 if info.next_entry_offset == 0 {
@@ -155,6 +216,42 @@ mod imp {
             }
             Ok(processes)
         }
+    }
+
+    /// The threads listed after the process record at `offset`; any that would
+    /// run past the end of the buffer are left out.
+    fn threads(
+        info: &SystemProcessInfo,
+        base: *const u8,
+        offset: usize,
+        end: usize,
+    ) -> Vec<ThreadCounters> {
+        let first = offset + size_of::<SystemProcessInfo>();
+        let available = end.saturating_sub(first) / size_of::<SystemThreadInfo>();
+        (0..(info.number_of_threads as usize).min(available))
+            .map(|i| {
+                // SAFETY: the record lies within the buffer (`available` bounds it),
+                // where the kernel wrote the process's SYSTEM_THREAD_INFORMATION
+                // array; read_unaligned has no alignment requirement.
+                let t = unsafe {
+                    ptr::read_unaligned(
+                        base.add(first + i * size_of::<SystemThreadInfo>())
+                            .cast::<SystemThreadInfo>(),
+                    )
+                };
+                ThreadCounters {
+                    tid: t.unique_thread as u32,
+                    create_time: t.create_time.max(0) as u64,
+                    user_time: t.user_time.max(0) as u64,
+                    kernel_time: t.kernel_time.max(0) as u64,
+                    context_switches: t.context_switches,
+                    state: t.thread_state,
+                    wait_reason: t.wait_reason,
+                    priority: t.priority,
+                    start_address: t.start_address as u64,
+                }
+            })
+            .collect()
     }
 
     /// Reads an image name that must point into the process-list buffer.

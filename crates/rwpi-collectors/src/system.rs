@@ -59,6 +59,27 @@ pub fn windows_version() -> anyhow::Result<WindowsVersion> {
     anyhow::bail!("not running on Windows")
 }
 
+/// RAM usable by Windows, in bytes (installed RAM less what firmware and
+/// hardware reserve): the base of memory shares, as in Task Manager.
+#[cfg(windows)]
+pub fn usable_memory() -> anyhow::Result<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a valid, writable MEMORYSTATUSEX with `dwLength` set as
+    // the API requires.
+    unsafe { GlobalMemoryStatusEx(&mut status)? };
+    Ok(status.ullTotalPhys)
+}
+
+#[cfg(not(windows))]
+pub fn usable_memory() -> anyhow::Result<u64> {
+    anyhow::bail!("not running on Windows")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +114,12 @@ mod tests {
     fn queries_running_os() {
         let version = windows_version().expect("RtlGetVersion should succeed");
         assert!(version.major >= 10, "unexpected version: {version}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queries_usable_memory() {
+        let bytes = usable_memory().expect("GlobalMemoryStatusEx should succeed");
+        assert!(bytes >= 1 << 30, "under 1 GiB: {bytes}");
     }
 }

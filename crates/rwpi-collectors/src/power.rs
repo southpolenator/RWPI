@@ -101,6 +101,37 @@ pub fn local_time() -> ClockTime {
     ClockTime::from_day_ms((ms % u128::from(ClockTime::DAY_MS)) as u64)
 }
 
+/// The current time in FILETIME units (100 ns since 1601, UTC), as process
+/// creation times are given.
+#[cfg(windows)]
+pub fn filetime_now() -> u64 {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
+    // SAFETY: GetSystemTimeAsFileTime has no preconditions.
+    let t = unsafe { GetSystemTimeAsFileTime() };
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+#[cfg(not(windows))]
+pub fn filetime_now() -> u64 {
+    /// Seconds from 1601 to 1970.
+    const UNIX_EPOCH_IN_FILETIME: u64 = 11_644_473_600;
+    let since_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (UNIX_EPOCH_IN_FILETIME + since_unix.as_secs()) * 10_000_000
+        + u64::from(since_unix.subsec_nanos() / 100)
+}
+
+/// Local wall-clock time of a past moment given in FILETIME units, e.g. when a
+/// process exited; `None` for 0 (unknown) or a moment in the future.
+pub fn clock_time_of(filetime: u64) -> Option<ClockTime> {
+    let ago = filetime_now()
+        .checked_sub(filetime)
+        .filter(|_| filetime != 0)?;
+    Some(local_time().earlier_by(std::time::Duration::from_nanos(ago.saturating_mul(100))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +164,22 @@ mod tests {
         assert_eq!(ago(90_250), "00:00:00.000");
         assert_eq!(ago(90_251), "23:59:59.999");
         assert_eq!(ago((24 * 3600 + 30) * 1000), "00:01:00.250");
+    }
+
+    #[test]
+    fn clock_time_of_a_past_filetime_is_that_long_ago() {
+        assert_eq!(clock_time_of(0), None);
+        assert_eq!(clock_time_of(u64::MAX), None, "in the future");
+        let now = local_time();
+        let minute_ago = clock_time_of(filetime_now() - 60 * 10_000_000).expect("past");
+        let expected = now.earlier_by(std::time::Duration::from_secs(60));
+        // The two calls are a moment apart.
+        let diff =
+            (minute_ago.day_ms() + ClockTime::DAY_MS - expected.day_ms()) % ClockTime::DAY_MS;
+        assert!(
+            !(1000..=ClockTime::DAY_MS - 1000).contains(&diff),
+            "{minute_ago} vs {expected}"
+        );
     }
 
     #[test]

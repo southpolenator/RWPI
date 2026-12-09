@@ -188,8 +188,11 @@ impl SettingsDialog {
             ))
             .child(heading("Applications: refresh"))
             .child(muted(
-                "A scan reads every process's memory pages, which costs CPU time and \
-                 battery. Memory use changes slowly; the Refresh button scans on demand.",
+                "One refresh for the Applications views: the memory scan and the CPU \
+                 sample, each only when the shown page needs it. A memory scan reads \
+                 every process's memory pages, which costs CPU time and battery; CPU \
+                 is the average since the previous refresh. The Refresh button \
+                 refreshes on demand.",
             ))
             .child(row(
                 "Refresh every",

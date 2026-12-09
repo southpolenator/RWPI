@@ -113,7 +113,24 @@ pub fn spawn<C, T>(
     schedule: Schedule,
     active: bool,
     init: impl FnOnce() -> anyhow::Result<C> + Send + 'static,
+    sample: impl FnMut(&mut C) -> anyhow::Result<T> + Send + 'static,
+) -> (Receiver<T>, SamplerControl)
+where
+    T: Send + 'static,
+{
+    spawn_pausable(name, schedule, active, init, sample, |_| {})
+}
+
+/// [`spawn`], calling `pause` once whenever the sampler is paused after
+/// sampling, so the collector can release what it holds between samples (handles,
+/// trace sessions) while its view is hidden.
+pub fn spawn_pausable<C, T>(
+    name: &'static str,
+    schedule: Schedule,
+    active: bool,
+    init: impl FnOnce() -> anyhow::Result<C> + Send + 'static,
     mut sample: impl FnMut(&mut C) -> anyhow::Result<T> + Send + 'static,
+    mut pause: impl FnMut(&mut C) + Send + 'static,
 ) -> (Receiver<T>, SamplerControl)
 where
     T: Send + 'static,
@@ -142,12 +159,22 @@ where
             };
             let mut failing = false;
             let mut last = None;
+            // Nothing to release before the first sample.
+            let mut released = true;
             loop {
                 {
                     let mut state = shared.lock();
                     loop {
                         if state.stop {
                             return;
+                        }
+                        if !state.active && !released {
+                            // Not under the lock: releasing may take a while.
+                            drop(state);
+                            pause(&mut collector);
+                            released = true;
+                            state = shared.lock();
+                            continue;
                         }
                         match next(&state, last, Instant::now()) {
                             Next::Sample => break,
@@ -168,6 +195,7 @@ where
                     }
                     state.requested = false;
                 }
+                released = false;
                 last = Some(Instant::now());
                 match sample(&mut collector) {
                     Ok(value) => {
@@ -205,19 +233,55 @@ where
     V: 'static,
     T: 'static,
 {
+    forward(cx, rx, move |view, mut values: Vec<T>| {
+        if let Some(value) = values.pop() {
+            apply(view, value);
+        }
+    })
+}
+
+/// [`forward_latest`] passing every value, oldest first, for views that add
+/// samples up.
+pub fn forward_all<V, T>(
+    cx: &mut Context<V>,
+    rx: Receiver<T>,
+    apply: impl Fn(&mut V, T) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: 'static,
+{
+    forward(cx, rx, move |view, values: Vec<T>| {
+        for value in values {
+            apply(view, value);
+        }
+    })
+}
+
+/// Polls `rx` and passes what arrived since the last poll to `apply`, then
+/// re-renders the view once.
+fn forward<V, T>(
+    cx: &mut Context<V>,
+    rx: Receiver<T>,
+    apply: impl Fn(&mut V, Vec<T>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: 'static,
+{
     cx.spawn(async move |this, cx| loop {
         cx.background_executor().timer(POLL_INTERVAL).await;
-        let mut newest = None;
+        let mut arrived = Vec::new();
         loop {
             match rx.try_recv() {
-                Ok(value) => newest = Some(value),
+                Ok(value) => arrived.push(value),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        if let Some(value) = newest {
+        if !arrived.is_empty() {
             let updated = this.update(cx, |view, cx| {
-                apply(view, value);
+                apply(view, arrived);
                 cx.notify();
             });
             if updated.is_err() {
@@ -335,5 +399,40 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "thread ends with its control"
         );
+    }
+
+    #[test]
+    fn pause_releases_once_after_each_active_stretch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let counted = pauses.clone();
+        let (rx, control) = spawn_pausable(
+            "test-pausable",
+            Schedule::Manual,
+            false,
+            || Ok(()),
+            |_| Ok(()),
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let timeout = 5 * SECOND;
+        let settle = || std::thread::sleep(Duration::from_millis(200));
+        settle();
+        assert_eq!(pauses.load(Ordering::SeqCst), 0, "nothing sampled yet");
+        control.set_active(true);
+        assert!(rx.recv_timeout(timeout).is_ok());
+        control.set_active(false);
+        settle();
+        assert_eq!(pauses.load(Ordering::SeqCst), 1);
+        control.set_active(false);
+        settle();
+        assert_eq!(pauses.load(Ordering::SeqCst), 1, "already released");
+        control.set_active(true);
+        control.refresh();
+        assert!(rx.recv_timeout(timeout).is_ok());
+        control.set_active(false);
+        settle();
+        assert_eq!(pauses.load(Ordering::SeqCst), 2);
     }
 }

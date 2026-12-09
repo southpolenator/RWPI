@@ -176,6 +176,42 @@ mod imp {
             infos
         }
 
+        /// Identity of a process known only from its start event, which may
+        /// already have exited: no services, windows or command line, but image,
+        /// description and parent, which is enough to group it.
+        pub(crate) fn identify_started(
+            &mut self,
+            pid: u32,
+            parent_pid: u32,
+            create_time: u64,
+            nt_image_path: &str,
+        ) -> ProcessInfo {
+            let path = nt_to_dos(nt_image_path, &self.devices);
+            let name = nt_image_path
+                .rsplit('\\')
+                .next()
+                .unwrap_or(nt_image_path)
+                .to_string();
+            let description = path.as_ref().and_then(|path| {
+                self.descriptions
+                    .entry(path.clone())
+                    .or_insert_with(|| file_description(path))
+                    .clone()
+            });
+            ProcessInfo {
+                pid,
+                name,
+                parent_pid,
+                create_time,
+                windows_component: path
+                    .as_ref()
+                    .is_some_and(|path| path.to_lowercase().starts_with(&self.windows_dir)),
+                path,
+                description,
+                ..Default::default()
+            }
+        }
+
         /// Win32 path of the process's image; `None` for processes without one
         /// (System, Registry) or on network shares and other unmapped devices.
         fn image_path(&mut self, pid: u32) -> Option<String> {

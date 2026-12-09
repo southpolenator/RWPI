@@ -13,9 +13,11 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
   rwpi-core/            platform-independent data model
+    src/app_cpu.rs        per-application CPU use from two process-list readings
     src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
     src/cpu.rs            CpuInfo (cores, caches), CpuSample, CpuHistory; format_mhz/uptime/count
+    src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
     src/hash.rs           FastMap: fast hasher for the page maps
     src/history.rs        History: chart time series with gaps (RAM Usage, CPU)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
@@ -30,11 +32,14 @@ crates/
     src/elevation.rs      elevation check and elevated restart (UAC)
     src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
     src/process.rs        system process list (NtQuerySystemInformation)
+    src/app_cpu.rs        AppCpuCollector – per-process and per-thread CPU, thread names / start modules
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
     src/pdh.rs            shared PDH query helpers
-    src/disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
+    src/exits.rs          ExitTracker – final counters of processes that exit between samples
+    src/etw.rs            process start/exit events from a real-time trace session (elevated)
+    src/disk.rs, network.rs, gpu.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
@@ -44,7 +49,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, applications; processes, disk, network are stubs); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, applications/ with summary, cpu (and period: since clear) and memory pages; processes, disk, network are stubs); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -90,7 +95,15 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, CPU, RAM; later Disk, …). An area
+  The toolbar has one tab per area (Overview, CPU, RAM, Applications; later Disk,
+  …); RAM shows the System view. Applications has three views: Summary (RAM freed
+  if closed and CPU per application), CPU and Memory; the other areas are single
+  pages (the strip under the toolbar costs height). Summary's "Values" switch
+  shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
+  the unit in the column header) or as percentages (of the RAM Windows can use,
+  `system::usable_memory`, and of all logical processors). A default selection
+  is kept only once a page has all its data: Summary lists applications by name
+  until the first memory scan arrives. An area
   with drill-down views shows them in a strip under the toolbar, centred under the
   area's tab (snapped inside the window near its edges). Hovering the tab of another
   area pops up that area's views in exactly the place its strip would be, so the
@@ -129,6 +142,8 @@ view and collector follows these rules (the current mechanism is described under
 
 - **Sample only what is visible.** Every sampler is paused while its view is hidden:
   `RootView::show` calls the view's `set_active`. A new view adds itself there.
+  A collector that holds resources between samples (handles, trace sessions)
+  releases them when paused (`sampler::spawn_pausable`).
 - **No busy waiting.** Background work goes through `sampler::spawn` with a
   `Schedule`; it sleeps until a sample is due or its control changes. No hand-made
   `loop { sleep(..) }` that polls for state, and no thread or timer that wakes up
@@ -162,6 +177,15 @@ view and collector follows these rules (the current mechanism is described under
   a policy (the power source) run at most every 30 s.
 - Known exception, to be removed: `forward_latest` checks each sampler's channel
   every 200 ms while the app runs.
+- Deliberate exception: elevated, Applications › Summary and CPU keep a trace
+  session for process start and exit events running while shown (see "Processes
+  that exit between samples"). Event traces are otherwise started only by the
+  user; this one is limited to two events, its thread sleeps until events
+  arrive, it stops when the page is hidden, and it costs under 10 % of the
+  samples it serves (measured 3–9 %, see there).
+- Deliberate exception: the Applications view takes one CPU reading when the app
+  starts, hidden or not, as the start of the CPU page's "Since clear" period (see
+  "CPU use over a period"); nothing more until a page needs data.
 - Deliberate exception: the System view's sampler keeps running while the view is
   hidden, so the RAM Usage chart has the app's whole history. Hidden, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
@@ -399,7 +423,7 @@ mapping it):
   every attached process. Logging is set up with `log_internal_errors(false)`,
   because tracing-subscriber reports a failed write with `eprintln!`, which panics
   on a broken stderr (the pipe, once the old instance has ended).
-- Scans run only while the Applications view is visible
+- Memory scans run only while Applications › Summary or Memory is visible
   (`SamplerControl::set_active`), on the schedule from Settings (see "Refresh and
   battery").
 
@@ -469,9 +493,18 @@ thread on every vsync even when idle (~19 ms of CPU per second at this revision)
 Memory use changes slowly and every scan costs CPU time, so the Applications view
 refreshes rarely and lets the user choose (Settings, `settings.rs`):
 
-- **Refresh every** 5 s / 15 s (default) / 1 min / manual. A refresh icon button
-  ("Refresh now" tooltip) in the view scans on demand; the view shows when its
-  data is from (wall-clock time, so no timer re-renders it).
+- **Refresh every** 5 s / 15 s (default) / 1 min / manual. One refresh serves all
+  Applications pages: one sampler (`views/applications`: `Wanted`, `collect`)
+  takes the CPU sample and then the memory scan, each only when the shown page
+  needs it (`needs`: Summary both, CPU the CPU sample or the period, Memory the
+  scan), so RAM and CPU describe the same moment and CPU is the average since the
+  refresh before. Showing a page (or switching between Summary, CPU and Memory)
+  refreshes only the parts it needs that are missing or older than the refresh
+  interval (`stale`; on manual, only missing ones), through a one-off
+  `Wanted::once`; otherwise the schedule carries on. Nothing is sampled while the
+  view is hidden. A refresh icon button ("Refresh now") refreshes the page's parts
+  on demand; the view shows when its data is from (wall-clock time, so no timer
+  re-renders it).
 - **On battery**: same as plugged in, or manual only (default). The power source
   (`rwpi_collectors::power`, `GetSystemPowerStatus`) is checked every 30 s.
 - **Recheck all**, **Match shared memory** and **Content breakdown**: see "Scan
@@ -485,6 +518,163 @@ view is never empty. The System view takes full snapshots only while visible and
 the RAM Usage chart's counters always (see "Battery and CPU use"), at the update
 speed set in Settings (as Task Manager: high 0.5 s, normal 1 s by default, low 4 s).
 The UI still checks each sampler's channel every 200 ms (`forward_latest`).
+
+### Per-application CPU
+
+Applications › CPU and the CPU column of Applications › Summary need no elevation
+for the figures; only thread names and start modules do (see below).
+
+| Data | Source |
+|------|--------|
+| User and kernel time, page faults (hard too), read/write/other I/O operations, handles, threads, per process | `NtQuerySystemInformation(SystemProcessInformation)`, fields past the ones the memory views read |
+| User and kernel time, context switches, state and wait reason, priority, start address, per thread | the `SYSTEM_THREAD_INFORMATION` array after each process record (`ProcessLister::entries_with_threads`) |
+| Processors' idle, kernel, user, DPC and interrupt time | `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`; covers the calling thread's processor group, so with more than 64 logical processors the shares are one group's |
+| Thread name | `GetThreadDescription` (`THREAD_QUERY_LIMITED_INFORMATION`) |
+| Start module of a user-mode thread | `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` and `GetMappedFileNameW` |
+| Driver of a kernel thread (start address in kernel space) | `NtQuerySystemInformation(SystemModuleInformation)` (class 11); Windows reports kernel addresses only to administrators |
+
+`rwpi_core::app_cpu::app_cpu` turns two readings into shares of all logical
+processors' time (they add up over processes, as in Task Manager) and per-second
+rates, matching processes and threads by ID and creation time; one started in
+between counts from its start. Processes are grouped with `apps::group_processes`,
+so application keys are the memory scan's and Summary joins the two by key (RAM of
+processes by PID; "–" for what started after the last memory scan). Rates are over
+the time since the previous sample, however long (one refresh interval, or since
+the last manual refresh), or a fresh 200 ms span for the first sample, after a
+pause or when the previous one is more recent than that.
+
+Thread names and start modules are read only for the 20 busiest threads of the
+application shown in the CPU page's detail panel (`AppCpuCollector::sample`'s
+`inspect`, which the view sets; a change samples at once) and cached per thread
+instance. Unelevated, threads of other users' processes cannot be opened, and
+kernel threads (System) show no driver.
+
+The detail panel inspects kernel time: kernel/user split, the activity that makes
+the kernel work for the application (context switches, page faults, I/O
+operations per second, handles, threads), its processes and busiest threads with
+their state. Interrupts and DPCs, charged to no process, are in the summary line.
+
+The CPU sample is taken while Summary or CPU is shown (or CPU use is being added
+up, see below), at the Applications refresh (15 s by default; it was 1 s when
+these costs were measured, so they are per second at that rate). Cost, release build
+(~385 processes, ~6,700 threads): a sample ~8 ms, of which the process list call
+~4.5 ms, identity (image paths, services, windows) ~2 ms and grouping and rates
+~1.5 ms; the first sample ~0.3 s (the 200 ms span, and file descriptions read once). With
+the CPU page shown the app used ~20 ms of CPU per second (Overview ~3–11 ms, its
+kernel part noisy); Summary and Memory are dominated by the memory scan (~70–80 ms).
+The detail panel's application stays selected once shown: following the busiest
+application made every sample re-target the thread descriptions and sample again
+at once, a 200 ms loop.
+
+#### CPU use over a period
+
+The CPU page's "Period" switch shows either the last refresh (rates, threads) or
+CPU use since the period started ("Since clear", `views/applications/period.rs`):
+when the app started, or when the user last clicked Clear. The process list's
+counters are running totals, so a period is just the difference between its
+first reading and the latest one: no sampling in between. The view takes one CPU
+reading when the app starts (whatever is shown) and `AppCpuCollector` keeps it as
+the baseline (`reset_period` on Clear); `period()` computes, with `app_cpu`, what
+every process used from the baseline to the latest sample, plus the processes that
+exited in between, each counted from the baseline (`record_exits`: once, though
+`ExitTracker` lists an exit for 10 s). Showing "Since clear" refreshes only when
+there is no second reading yet or it is older than the refresh interval; after
+Clear, one refresh takes the new baseline and the next the figures.
+`rwpi_core::cpu_period::CpuPeriod::of` turns the result into processor time and
+counts per process instance and per application (user, kernel, estimated time,
+context switches, page faults, I/O; processes started and exited during the
+period); applications whose processes have all exited stay listed, dimmed. The
+table shows averages over the period (share of all logical processors), CPU time
+and the counts.
+
+What a period cannot see: processes that started and exited without a sample
+in between. Exits are found through the process handles the collector keeps,
+also while sampling is paused (`pause` stops only the trace session and has the
+next live rates start from a fresh span), so a process that ran at one sample
+and exited later is counted. Unelevated, processes that start and exit between
+two samples are missed; elevated, only those that do so while the page is
+hidden (the trace session runs only while it is shown).
+
+#### Processes that exit between samples
+
+A process that exits is gone from the next reading, so its processor time since
+the previous one would be lost, and one that starts and exits between two
+readings would never be seen. Windows does not add a child's time to its parent.
+`rwpi-collectors/src/exits.rs` (`ExitTracker`) recovers them:
+
+- **Handles (unelevated too).** Every process instance seen is opened once
+  (`PROCESS_QUERY_LIMITED_INFORMATION`, checked against its creation time) and
+  the handle kept. A process object lives until its last handle closes, and the
+  process list does not show exited ones (measured), so a process gone from the
+  list is read through its handle: final user/kernel time, I/O, page faults, exit
+  time and code. Unelevated only the user's own processes open (179 of 386 on the
+  development machine). A handle costs ~16 bytes in our handle table; an exited
+  process held open a few KB of kernel memory until the next sample (too small to
+  measure against pool noise with 1,000 held).
+- **Start/exit events (elevated).** A real-time trace session (`etw.rs`,
+  `Microsoft-Windows-Kernel-Process`, keyword `0x10`: process start and stop only)
+  is flushed (`EVENT_TRACE_CONTROL_FLUSH`) before each reading, so events arrive
+  within milliseconds instead of with the once-a-second buffer flush. A start event
+  for a process not in a reading opens it at once; it has often exited already but
+  is still readable while its parent holds its handle (exact figures). One that is
+  gone by then is known from its exit event: cycles, read/write operations, hard
+  faults and exit code, but no times. Its processor time is estimated by
+  converting cycles with the time-per-cycle of the processes in both readings, is
+  not split into kernel and user mode (`CpuUse::estimated`, grey in the bars), and
+  is charged through the start event's parent to the parent's application.
+  Events are decoded with TDH by property name, so every event version reads the
+  same. Sessions are named `RWPI-Processes-<pid>-<creation time>-<n>`; at start,
+  sessions of ours whose process is gone are stopped (sessions outlive a crashed
+  process; Windows allows 64). An exit event may arrive a sample late; such a
+  process waits up to 3 s for it.
+- **What is left.** `SystemCpu::unattributed` is busy time minus interrupts, DPCs
+  and every process's share: unelevated mostly processes that started and exited
+  unseen, elevated only rounding (times advance in clock ticks). Unelevated, at 1 %
+  or more the CPU page says so, with the "Restart as administrator" link.
+
+Exited processes stay listed for 10 s, dimmed, with "exited hh:mm:ss" and exit
+code in the tooltip; their time counts only in the interval they ran in. An app
+whose processes have all exited is dimmed; more than three exited processes of an
+app are summed up in one row (`TableRow::Exited`), with the image names in its
+tooltip. Thread detail ends with the process.
+
+While nothing is sampled (the view hidden, or the Memory page shown),
+`sampler::spawn_pausable` and `collect` call `AppCpuCollector::pause`, which
+stops the trace session. Process handles are kept, so the period still counts
+processes that exit meanwhile; the cost is at most one exited process object (a
+few KB of kernel memory) per process seen, until the next sample. Tested end to
+end, unelevated and elevated (and
+`…the_period_counts_a_process_that_exits_while_paused`):
+`app_cpu::imp::tests::counts_a_process_that_exits_between_samples_from_its_handle`,
+`…counts_processes_that_start_and_exit_between_samples_when_elevated` (a child it
+holds: exact; one it lets go: estimated; both in this process's app) and
+`etw::imp::tests::reports_a_short_lived_process_start_and_exit`. With handle
+tracking the CPU page still costs ~16–23 ms of CPU per second.
+
+Cost of the event pipeline, release build, elevated, one sample per second
+(~8 ms) with 0 / 10 / 50 short-lived processes started per second; CPU measured
+in thread cycles (thread times advance in 15.6 ms ticks, too coarse):
+
+| | none | 10/s | 50/s |
+|---|---|---|---|
+| Flush call (CPU) | 40–110 µs | 50–120 µs | 45–135 µs |
+| Consumer thread (receive, TDH decode) | 380–410 µs/s | 160–270 µs/s | 500–680 µs/s |
+| Event handling in `ExitTracker::update` | 0 | ~12 µs | 40–60 µs |
+| Total, share of the sample | ~5–6 % | ~3–5 % | ~6–9 % |
+
+Starting the session takes ~0.9 ms; it adds ~180 KB of private memory, flat
+under churn, and 2–3 kernel buffers of 8 KB. The rule for such a pipeline is
+that it costs under 10 % of the sample it serves (or under 50 µs), so it stays
+on whenever the app runs elevated, without a setting. What dominates: the
+explicit flush wakes the consumer thread even for empty buffers (~400 µs);
+without flushing, Windows delivers non-empty buffers once a second (consumer
+~22 µs/s idle) but events then arrive up to ~1 s late, so fewer short-lived
+processes are opened in time (more estimates). Per event, TDH decoding by
+property name costs ~6 µs. If the share must shrink: flush only after an
+interval with events, and decode the two events from their known layouts.
+Unelevated, handle tracking costs 50–210 µs per sample. Exited processes listed
+for 10 s add work to every sample (~0.3 ms with ~300 of them at 50/s); much
+higher churn would need them summed per application sooner.
 
 ### Applications, services, Windows, kernel
 
@@ -570,8 +760,8 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM › System and RAM › Applications views with live
-data. Not yet: other collectors, `Store` wiring, Shared modules
+Overview (Windows version), CPU, RAM (System) and Applications (Summary, CPU,
+Memory) views with live data. Not yet: other collectors, `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do

@@ -1,9 +1,11 @@
 //! Windows data sources. Each collector produces `Sample`s on demand.
 
+pub mod app_cpu;
 pub mod cpu;
 pub mod disk;
 pub mod elevation;
 pub mod etw;
+mod exits;
 pub mod gpu;
 mod identity;
 pub mod memory;
