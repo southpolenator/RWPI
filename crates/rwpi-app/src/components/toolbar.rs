@@ -31,12 +31,18 @@ pub fn spacer() -> Div {
     div().flex_1()
 }
 
-/// An area tab (icon + label). `selected`: its area is shown; `open`: its menu
-/// is showing. The caller adds `on_click`/`on_hover` and the menu as a child.
+/// Width of a tab's live figure ("100%"), fixed so the tab does not change width
+/// as the figure changes.
+const TAB_FIGURE_WIDTH: f32 = 34.;
+
+/// An area tab (icon + label, and a live figure such as the area's total load).
+/// `selected`: its area is shown; `open`: its menu is showing. The caller adds
+/// `on_click`/`on_hover` and the menu as a child.
 pub fn area_tab(
     id: impl Into<ElementId>,
     icon: &'static str,
     label: &'static str,
+    figure: Option<String>,
     selected: bool,
     open: bool,
 ) -> Stateful<Div> {
@@ -68,6 +74,13 @@ pub fn area_tab(
             theme::TEXT_MUTED
         })))
         .child(label)
+        .children(figure.map(|figure| {
+            div()
+                .w(px(TAB_FIGURE_WIDTH))
+                .text_right()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(figure)
+        }))
 }
 
 /// Height of a [`views_group`], borders included. It starts on the toolbar's bottom

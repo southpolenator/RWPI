@@ -19,9 +19,9 @@
 
 use std::time::Duration;
 
-use crate::apps::{group_processes, AppKind, ProcessInfo, Service};
+use crate::apps::{AppKind, ProcessInfo, Service};
 use crate::hash::FastMap;
-use crate::roles::process_roles;
+use crate::process_map::AppMap;
 
 /// What a resident page holds, derived from its region type and protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -276,6 +276,8 @@ impl Noticeable {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessAttribution {
     pub pid: u32,
+    /// With `pid`, identifies the process instance (PIDs are reused).
+    pub create_time: u64,
     pub name: String,
     /// What the process does in its application; see [`crate::roles`].
     pub role: Option<String>,
@@ -482,9 +484,9 @@ fn anonymous_sharers(scan: &WorkingSetScan, app_of: &[usize]) -> FastMap<Anonymo
 /// Page contents are only needed to tell such views apart; within one application
 /// they do not change the outcome. Reading contents is costly, so the collector
 /// first scans without them and then hashes only these pages.
-pub fn pages_shared_across_apps(scan: &WorkingSetScan) -> Vec<Vec<usize>> {
+pub fn pages_shared_across_apps(scan: &WorkingSetScan, apps: &AppMap) -> Vec<Vec<usize>> {
     let infos: Vec<ProcessInfo> = scan.processes.iter().map(|p| p.info.clone()).collect();
-    let app_of = group_processes(&infos).group_of;
+    let app_of = apps.membership(&infos).group_of;
     let sharers = anonymous_sharers(scan, &app_of);
     scan.processes
         .iter()
@@ -641,16 +643,17 @@ fn anonymous_full(nth: u32, matching: Sharers, class: &AnonymousClass) -> f64 {
     (sections - f64::from(nth - 1)).clamp(0.0, 1.0)
 }
 
-/// Distributes every process's resident pages over processes and applications.
-pub fn attribute(scan: &WorkingSetScan) -> Attribution {
+/// Distributes every process's resident pages over processes and applications,
+/// grouped by `apps` (which should know every scanned process).
+pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
     let page = scan.page_size;
 
     // Group processes into applications.
     let infos: Vec<ProcessInfo> = scan.processes.iter().map(|p| p.info.clone()).collect();
-    let grouping = group_processes(&infos);
-    let mut roles = process_roles(&infos, &grouping);
-    let app_of = grouping.group_of;
-    let mut apps: Vec<AppAttribution> = grouping
+    let membership = apps.membership(&infos);
+    let mut roles = membership.roles;
+    let app_of = membership.group_of;
+    let mut apps: Vec<AppAttribution> = membership
         .groups
         .into_iter()
         .map(|g| AppAttribution {
@@ -799,6 +802,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         apps[app].private_commit += p.private_commit;
         processes[i] = ProcessAttribution {
             pid: p.info.pid,
+            create_time: p.info.create_time,
             name: p.info.name.clone(),
             role: roles[i].take(),
             window_titles: p.info.window_titles.clone(),
@@ -844,6 +848,19 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn infos(scan: &WorkingSetScan) -> Vec<ProcessInfo> {
+        scan.processes.iter().map(|p| p.info.clone()).collect()
+    }
+
+    /// [`super::attribute`] grouped by a map of exactly the scanned processes.
+    fn attribute(scan: &WorkingSetScan) -> Attribution {
+        super::attribute(scan, &AppMap::of(&infos(scan)))
+    }
+
+    fn pages_shared_across_apps(scan: &WorkingSetScan) -> Vec<Vec<usize>> {
+        super::pages_shared_across_apps(scan, &AppMap::of(&infos(scan)))
+    }
 
     const PAGE: u64 = 4096;
 
@@ -1134,6 +1151,44 @@ mod tests {
         );
         assert_eq!(app.freed_if_closed(), 12 * PAGE);
         assert_eq!(app.total(SharedMode::Full), app.total(SharedMode::Fair));
+    }
+
+    #[test]
+    fn cpu_and_memory_agree_on_applications_through_one_map() {
+        use crate::app_cpu::{app_cpu, CpuReading, ProcessReading};
+        use crate::process_map::ProcessMap;
+
+        let parent = child_of(proc(10, "Code.exe", 2, vec![]), 1);
+        let child = child_of(proc(11, "node.exe", 3, vec![]), 10);
+        let mut map = ProcessMap::new();
+
+        // The CPU sample sees both processes.
+        let both = CpuReading {
+            processes: [&parent, &child]
+                .iter()
+                .map(|p| ProcessReading {
+                    info: p.info.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        map.update(&[parent.info.clone(), child.info.clone()], 100);
+        let cpu = app_cpu(&both, &both, &[], Duration::from_secs(1), 1, map.apps());
+        let cpu_key = |pid: u32| {
+            cpu.apps
+                .iter()
+                .find(|a| a.processes.iter().any(|&p| cpu.processes[p].pid == pid))
+                .map(|a| a.key.as_str())
+        };
+        assert_eq!(cpu_key(11), Some("app:code.exe"));
+
+        // The parent exits before the scan, which sees only the child.
+        map.update(std::slice::from_ref(&child.info), 200);
+        let memory = super::attribute(&scan(vec![child.clone()]), map.apps());
+        assert_eq!(memory.apps[0].key, "app:code.exe", "as on the CPU page");
+        // Grouped by its own list alone, the scan would have made it an application.
+        assert_eq!(attribute(&scan(vec![child])).apps[0].key, "app:node.exe");
     }
 
     #[test]

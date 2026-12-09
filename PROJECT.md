@@ -22,11 +22,9 @@ crates/
     src/history.rs        History: chart time series with gaps (RAM Usage, CPU)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
-    src/metric.rs         MetricKind – identifiers of tracked metrics
-    src/sample.rs         Sample – one timestamped metric value
-    src/store.rs          Store – bounded ring-buffer time series per metric
+    src/process_map.rs    ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
   rwpi-collectors/      Windows data sources
-    src/lib.rs            Collector trait
+    src/lib.rs            module list
     src/system.rs         static system info (Windows version via RtlGetVersion)
     src/power.rs          power source (battery or plugged in) and local time
     src/elevation.rs      elevation check and elevated restart (UAC)
@@ -43,7 +41,7 @@ crates/
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/sampler.rs        sampler thread (pausable; periodic or manual schedule; refresh on demand) + forwarding to views
+    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, apps.rs (data entities)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
@@ -72,23 +70,54 @@ crates/
 - Windows-only code is gated with `#[cfg(windows)]`, with a `#[cfg(not(windows))]`
   fallback so the workspace still compiles elsewhere.
 
-### Data flow (planned)
+### Data provider
 
 ```
-collectors (background thread, periodic) --Sample--> channel --> core::Store --> app views
+collectors (worker thread per data kind) --channel--> data entity (cache) --observe--> views, widgets
+                ^                                          |
+                +-------- Demand (source, schedule) -------+--- held by each consumer
 ```
 
-- Each data source implements `Collector::collect(&mut self, out: &mut Vec<Sample>)`.
-- A background sampler drives the collectors on an interval and sends samples to the
-  UI side, which appends them to the `Store` and notifies views to re-render.
-- Views read from the `Store`; they never call collectors directly.
-- Collectors with structured output (e.g. `MemoryCollector`) return a snapshot type
-  from `rwpi-core` instead of `Sample`s. Their sampler thread sends snapshots over a
-  `std::sync::mpsc` channel; the view polls it from a GPUI task and keeps the latest.
-  Collectors holding OS handles are created on the sampler thread, so they need not
-  be `Send`.
-- One-off static information (e.g. OS version) may be queried directly from
-  `rwpi_collectors::system`.
+Views never own collectors or sampler threads. `provider::DataProvider` (a GPUI
+global, started after `Settings`) holds one entity per kind of data: `CpuData`
+(loads, full samples), `MemoryData` (usage counters, snapshots) and `AppsData`
+(per-application CPU, CPU over the period, the memory scan). Each owns a worker
+thread with its collectors and caches the latest values (and the chart histories),
+so every consumer of a value shares one sample of it: the CPU view's chart and the
+CPU tab's total load are the same readings.
+
+- **Demand.** A consumer holds a `Demand` (RAII) per source it shows, with the
+  `Schedule` it needs (`Every(interval)` or `Manual`). A source is sampled as often
+  as its most frequent demand, at once when it has no data or its data is older than
+  the interval (lazily, so asking is enough to get data), and not at all without
+  demand. Dropping the demand withdraws it; a hidden view drops its demands. With no
+  demand left, the worker sleeps and its collector releases what it holds
+  (`AppCpuCollector::pause` stops the trace session).
+- **Refresh and requests.** `Demand::refresh` samples a source once at once, whatever
+  the schedule (the refresh buttons); a request (`AppsData::request`) does so
+  without a demand (the period's first reading at startup).
+- **Passes.** A worker takes every due source in one pass, and with them those due
+  within half their interval, so sources sampled together stay together (Summary's
+  RAM and CPU describe the same moment). A pass can produce more than was due (a
+  full CPU sample also gives the loads) and invalidate a source (Clear drops the
+  period), which the scheduling takes into account (`worker::Pass`).
+- **Delivery.** Workers send readings through `provider::channel`, whose receiving
+  end is a future: the entity's GPUI task sleeps until a reading arrives, stores it
+  and notifies. Consumers `observe` the entity and read the cache (`Arc`s, cheap to
+  hand out); the chart histories are `Rc`s that a render takes for the frame.
+  Parts of `AppsData` carry the pass they came from, so a view takes in only what
+  is new.
+- **Applications and processes.** `AppsData`'s worker owns the one process map
+  every per-application result is grouped by; see "The process map". A pass tells
+  the collectors what is demanded (`Pass::demanded`), so a scan alone does not
+  reset the CPU interval while the CPU is still shown.
+- **Rates.** Rate-like data (PDH loads, per-application CPU since the previous
+  sample) is computed between consecutive samples of its source, so a consumer at a
+  slower schedule than another sees rates over the faster one's interval. Today
+  every such source has one schedule; a second consumer at another speed would need
+  per-consumer baselines (the readings are cumulative, as the period already uses).
+- One-off static information (e.g. OS version, `cpu_info`) may be queried directly
+  from `rwpi_collectors`.
 
 ### UI structure
 
@@ -110,7 +139,10 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
   pop-up previews the page and any view is one click away; it closes 150 ms after
   the mouse leaves tab and pop-up. Clicking the tab itself
   opens the area's last shown view. Pages do not repeat the area/view name as
-  a title. Toolbar right: a shield + "Administrator" indicator, green when elevated,
+  a title. The CPU tab shows the total load after its label (fixed width, so the
+  tab does not move), from the CPU charts' samples (experimental: area tabs with
+  live totals may replace the Overview page). Toolbar right: a shield +
+  "Administrator" indicator, green when elevated,
   red (click to restart elevated) when not, and a gear button opening Settings.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
@@ -140,12 +172,13 @@ own CPU time and wake-ups cost battery and disturb the figures it shows, so ever
 view and collector follows these rules (the current mechanism is described under
 "Refresh and battery" and "Scan performance"):
 
-- **Sample only what is visible.** Every sampler is paused while its view is hidden:
-  `RootView::show` calls the view's `set_active`. A new view adds itself there.
-  A collector that holds resources between samples (handles, trace sessions)
-  releases them when paused (`sampler::spawn_pausable`).
-- **No busy waiting.** Background work goes through `sampler::spawn` with a
-  `Schedule`; it sleeps until a sample is due or its control changes. No hand-made
+- **Sample only what is visible.** A view holds its demands only while shown:
+  `RootView::show` calls the view's `set_active` (or `show`). A new view adds
+  itself there. A collector that holds resources between samples (handles, trace
+  sessions) releases them when nothing is demanded (`worker::spawn`'s `pause`).
+- **No busy waiting.** Background work goes through a provider worker
+  (`provider::worker::spawn`); it sleeps until a sample is due or a demand changes,
+  and the UI sleeps until a reading arrives. No hand-made
   `loop { sleep(..) }` that polls for state, and no thread or timer that wakes up
   when there is nothing to do.
 - **Expensive data is refreshed rarely and on the user's terms.** Anything costing
@@ -175,8 +208,6 @@ view and collector follows these rules (the current mechanism is described under
 - **Measure.** A new collector or sample is timed in a release build, first sample
   and steady state, and its cost recorded in this file. Cheap checks that only gate
   a policy (the power source) run at most every 30 s.
-- Known exception, to be removed: `forward_latest` checks each sampler's channel
-  every 200 ms while the app runs.
 - Deliberate exception: elevated, Applications › Summary and CPU keep a trace
   session for process start and exit events running while shown (see "Processes
   that exit between samples"). Event traces are otherwise started only by the
@@ -186,15 +217,16 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
-- Deliberate exception: the System view's sampler keeps running while the view is
-  hidden, so the RAM Usage chart has the app's whole history. Hidden, it reads only
+- Deliberate exception: `MemoryData` demands the usage counters as long as the app
+  runs, so the RAM Usage chart has the app's whole history. Without the System view, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
   `GetPerformanceInfo`, ~60 µs), not the process list; measured on Overview, the app
   used ~14 ms of CPU per second with it, as without.
-- Deliberate exception: the CPU view's sampler likewise keeps running while the
-  view is hidden, so its charts have the app's whole history. Hidden, it reads only
-  the per-processor loads (`CpuCollector::usage`: three PDH counter arrays, ~0.23 ms
-  of CPU), not speeds or process counts (a full sample ~1.2 ms).
+- Deliberate exception: `CpuData` likewise demands the per-processor loads as long
+  as the app runs, so the CPU charts have the app's whole history and the CPU tab
+  shows the total load. Without the CPU view, it reads only the loads
+  (`CpuCollector::usage`: three PDH counter arrays, ~0.23 ms of CPU), not speeds or
+  process counts (a full sample ~1.2 ms).
 
 ## Key technical decisions
 
@@ -273,7 +305,7 @@ second, the fastest update speed, whatever speed is set, so a wider window shows
 more history; an hour is kept. Its samples are taken while the app runs, also while
 the view is hidden; a pause of more than three sampling intervals (the app was too
 busy, or suspended) is a gap. The history is
-kept in memory, not saved. Samples are timed on the sampler thread. Hovering the
+kept in memory, not saved. Samples are timed on the worker thread. Hovering the
 chart marks the nearest sample and shows its time (to the millisecond) and values
 (the chart records where it was painted, `ChartBounds`; the view re-renders only
 when the hovered sample changes). The chart's legend repeats the
@@ -322,7 +354,7 @@ sample, or, when that is longer than 10 s (sampling was paused) or shorter than
 200 ms (the first sample), over a fresh 200 ms span the collector waits out once.
 PDH now and then cannot compute a rate (`PDH_CALC_NEGATIVE_DENOMINATOR`; seen in
 8 of 600 reads 50 ms apart); such a sample is measured once more over a fresh span.
-The sampler runs as long as the app does, at Settings › Refresh › CPU: update
+The loads are sampled as long as the app does (`CpuData`), at Settings › Refresh › CPU: update
 speed (as the System view's): full samples while the view is shown, only the
 charts' loads otherwise (see "Battery and CPU use"). `core::history::History` is
 shared with the RAM Usage chart.
@@ -424,7 +456,7 @@ mapping it):
   because tracing-subscriber reports a failed write with `eprintln!`, which panics
   on a broken stderr (the pipe, once the old instance has ended).
 - Memory scans run only while Applications › Summary or Memory is visible
-  (`SamplerControl::set_active`), on the schedule from Settings (see "Refresh and
+  (the view demands `AppPart::Memory` only then), on the schedule from Settings (see "Refresh and
   battery").
 
 ### Scan performance
@@ -494,14 +526,14 @@ Memory use changes slowly and every scan costs CPU time, so the Applications vie
 refreshes rarely and lets the user choose (Settings, `settings.rs`):
 
 - **Refresh every** 5 s / 15 s (default) / 1 min / manual. One refresh serves all
-  Applications pages: one sampler (`views/applications`: `Wanted`, `collect`)
-  takes the CPU sample and then the memory scan, each only when the shown page
-  needs it (`needs`: Summary both, CPU the CPU sample or the period, Memory the
-  scan), so RAM and CPU describe the same moment and CPU is the average since the
-  refresh before. Showing a page (or switching between Summary, CPU and Memory)
-  refreshes only the parts it needs that are missing or older than the refresh
-  interval (`stale`; on manual, only missing ones), through a one-off
-  `Wanted::once`; otherwise the schedule carries on. Nothing is sampled while the
+  Applications pages: one worker (`provider::apps`) takes the CPU sample and then
+  the memory scan in one pass. The shown page demands only the parts it needs
+  (`needs`: Summary both, CPU the CPU sample or the period, Memory the scan), so
+  RAM and CPU describe the same moment and CPU is the average since the refresh
+  before. Showing a page (or switching between Summary, CPU and Memory) refreshes
+  only the parts it needs that are missing or older than the refresh interval (on
+  manual, only missing ones); a part refreshed alone joins the others' pass at
+  the next refresh. Nothing is sampled while the
   view is hidden. A refresh icon button ("Refresh now") refreshes the page's parts
   on demand; the view shows when its data is from (wall-clock time, so no timer
   re-renders it).
@@ -510,14 +542,21 @@ refreshes rarely and lets the user choose (Settings, `settings.rs`):
 - **Recheck all**, **Match shared memory** and **Content breakdown**: see "Scan
   performance".
 
-Samplers (`sampler.rs`) sleep on a condition variable until a sample is due or
-their control changes (pause, schedule, refresh request), so a paused or manual
-sampler does not wake up at all; the interval runs from the start of a sample.
-The first sample is taken as soon as a sampler is active, even when manual, so a
-view is never empty. The System view takes full snapshots only while visible and
-the RAM Usage chart's counters always (see "Battery and CPU use"), at the update
-speed set in Settings (as Task Manager: high 0.5 s, normal 1 s by default, low 4 s).
-The UI still checks each sampler's channel every 200 ms (`forward_latest`).
+Provider workers (`provider/worker.rs`) sleep on a condition variable until a
+sample is due or a demand changes (schedule, refresh request), so an undemanded or
+manual source does not wake its worker at all; the interval runs from the start of
+a sample. A source is sampled as soon as it is demanded and has no data, even when
+manual, so a view is never empty. The System view takes full snapshots only while
+visible and the RAM Usage chart's counters always (see "Battery and CPU use"), at
+the update speed set in Settings (as Task Manager: high 0.5 s, normal 1 s by
+default, low 4 s). The UI wakes only when a reading arrives.
+
+Measured with the provider (release build, 8 logical processors, 20 s per screen):
+on the System view each second has one memory pass (snapshot and usage) and one
+CPU pass (loads); on the CPU view one CPU pass (sample and loads); on Summary the
+first scan runs alone after the startup CPU reading and is merged with the CPU
+sample from the next refresh on. CPU use of the app: System ~14 ms/s, CPU ~9 ms/s,
+Overview ~12 ms/s, Applications › CPU ~17 ms/s.
 
 ### Per-application CPU
 
@@ -536,9 +575,11 @@ for the figures; only thread names and start modules do (see below).
 `rwpi_core::app_cpu::app_cpu` turns two readings into shares of all logical
 processors' time (they add up over processes, as in Task Manager) and per-second
 rates, matching processes and threads by ID and creation time; one started in
-between counts from its start. Processes are grouped with `apps::group_processes`,
-so application keys are the memory scan's and Summary joins the two by key (RAM of
-processes by PID; "–" for what started after the last memory scan). Rates are over
+between counts from its start. Processes are grouped by the process map (see
+"Applications, services, Windows, kernel"), as the memory scan is, so application
+keys and membership are the same on every page and Summary joins the two by key (RAM of
+processes by PID and creation time; "–" for what started after the last memory
+scan). Rates are over
 the time since the previous sample, however long (one refresh interval, or since
 the last manual refresh), or a fresh 200 ms span for the first sample, after a
 pause or when the previous one is more recent than that.
@@ -639,7 +680,7 @@ app are summed up in one row (`TableRow::Exited`), with the image names in its
 tooltip. Thread detail ends with the process.
 
 While nothing is sampled (the view hidden, or the Memory page shown),
-`sampler::spawn_pausable` and `collect` call `AppCpuCollector::pause`, which
+the worker (`pause`) and `provider::apps::collect` call `AppCpuCollector::pause`, which
 stops the trace session. Process handles are kept, so the period still counts
 processes that exit meanwhile; the cost is at most one exited process object (a
 few KB of kernel memory) per process seen, until the next sample. Tested end to
@@ -708,6 +749,43 @@ service), **Windows** (image in the Windows directory) or **App**. Then:
 - Top-level processes of the same kind and image are one group (several instances
   of one program). Services are named by display name (per-user `_<id>` suffix
   dropped), apps and Windows components by file description.
+
+#### The process map: one grouping for every page
+
+These rules run in one place: `rwpi_core::process_map::ProcessMap`, which the
+Applications worker (`provider::apps`) owns. Every per-application result (CPU
+use, the period, the memory scan, later disk and network) is grouped through it
+(`AppMap::membership`), never by grouping its own process list, so a process is in
+the same application on every page.
+
+- **Updated in place, from every reading.** Each reading of the process list is
+  complete, so the collector that reads it calls `ProcessMap::update` with it: new
+  instances (keyed by PID and creation time, `ProcessId`) are added, known ones get
+  their current identity (windows and services change, and with them the group of
+  a launched program) and missing ones are marked exited. Processes known only from
+  exit tracking are added with `add_exited`. `AppCpuCollector::sample` and
+  `WorkingSetCollector::scan` take the map for this.
+- **No races.** The map lives on the one worker thread that computes all
+  per-application data, and each computation first updates the map from the very
+  reading its data comes from and then groups by it. So every process in a result
+  is in the map, and nothing reads the map while it changes. Results taken in
+  different passes are grouped by the map as it was at their pass; between them a
+  process can only move when its identity changed (it opened a window), and the
+  next refresh agrees again. Summary joins RAM to CPU rows by process instance.
+- **Exited processes stay a while.** An exited process is kept for 10 s
+  (`EXITED_RETENTION`), and as long as a running process descends from it, so a
+  child keeps its application when its parent exits (grouping its own list, a scan
+  after the parent's exit made the child an application of its own). The period's
+  exited processes, which may have left the map long ago, are added back before the
+  period is grouped.
+- Cost: one `group_processes` and `process_roles` over the map (live and retained
+  processes) per reading, where each result used to group its own list; not timed
+  separately. With the map, the app used ~9 ms of CPU per second on Applications ›
+  CPU and ~105–115 ms on Summary and Memory (dominated by the scan), no more than
+  before.
+
+Tested in `process_map::tests` and, across CPU and memory with a parent exiting in
+between, `attribution::tests::cpu_and_memory_agree_on_applications_through_one_map`.
 
 `rwpi_core::roles` tags what each process of an app does, from its command line:
 Chromium-based programs (Chrome, Edge, WebView2, Electron apps) pass `--type=`

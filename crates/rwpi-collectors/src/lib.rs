@@ -1,4 +1,5 @@
-//! Windows data sources. Each collector produces `Sample`s on demand.
+//! Windows data sources. Collectors are driven by the app's data provider and
+//! return structured readings from `rwpi-core`.
 
 pub mod app_cpu;
 pub mod cpu;
@@ -16,10 +17,3 @@ pub mod power;
 pub mod process;
 pub mod system;
 pub mod working_set;
-
-use rwpi_core::sample::Sample;
-
-pub trait Collector: Send {
-    fn name(&self) -> &'static str;
-    fn collect(&mut self, out: &mut Vec<Sample>) -> anyhow::Result<()>;
-}

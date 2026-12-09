@@ -55,6 +55,7 @@ mod imp {
         SharedFilePage, WorkingSetScan,
     };
     use rwpi_core::hash::FastHasher;
+    use rwpi_core::process_map::{AppMap, ProcessMap};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_BAD_LENGTH, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
     };
@@ -208,10 +209,13 @@ mod imp {
             self.recheck = every;
         }
 
-        pub fn scan(&mut self) -> anyhow::Result<WorkingSetScan> {
+        /// Scans every process's working set. The process list it reads updates
+        /// `map`, which tells which views are shared across applications.
+        pub fn scan(&mut self, map: &mut ProcessMap) -> anyhow::Result<WorkingSetScan> {
             let start = Instant::now();
             let entries = self.lister.entries()?;
             let infos = self.identity.identify(&entries);
+            map.update(&infos, crate::power::filetime_now());
 
             let full = match (self.last_full, self.recheck) {
                 (None, _) => true,
@@ -294,7 +298,7 @@ mod imp {
                 duration: Default::default(),
             };
             if self.detail.match_contents {
-                self.hash_contents(&mut scan, &anonymous_vas);
+                self.hash_contents(&mut scan, &anonymous_vas, map.apps());
             }
             scan.duration = start.elapsed();
             Ok(scan)
@@ -303,8 +307,13 @@ mod imp {
         /// Fills in the contents of the pages that need them; see
         /// [`pages_shared_across_apps`]. Contents change without page faults, so
         /// they are read in every scan, reused classification or not.
-        fn hash_contents(&mut self, scan: &mut WorkingSetScan, anonymous_vas: &[Vec<usize>]) {
-            let needed = pages_shared_across_apps(scan);
+        fn hash_contents(
+            &mut self,
+            scan: &mut WorkingSetScan,
+            anonymous_vas: &[Vec<usize>],
+            apps: &AppMap,
+        ) {
+            let needed = pages_shared_across_apps(scan, apps);
             let work: Vec<(usize, Vec<usize>)> = needed
                 .into_iter()
                 .enumerate()
@@ -840,7 +849,8 @@ mod imp {
         #[test]
         fn scans_own_process() {
             let mut collector = WorkingSetCollector::new().expect("collector");
-            let scan = collector.scan().expect("scan");
+            let mut map = ProcessMap::new();
+            let scan = collector.scan(&mut map).expect("scan");
             let me = scan
                 .processes
                 .iter()
@@ -869,13 +879,14 @@ mod imp {
         #[test]
         fn reused_classification_equals_a_fresh_one() {
             let mut collector = WorkingSetCollector::new().expect("collector");
+            let mut map = ProcessMap::new();
             collector.verify_reuse = true;
-            let first = collector.scan().expect("scan");
+            let first = collector.scan(&mut map).expect("scan");
             assert_eq!(reused(&first), 0, "nothing to reuse in the first scan");
             let (mut reused, mut readable) = (0, 0);
             for _ in 0..3 {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                let scan = collector.scan().expect("scan");
+                let scan = collector.scan(&mut map).expect("scan");
                 reused += self::reused(&scan);
                 readable += scan.processes.iter().filter(|p| p.pages.is_some()).count();
             }
@@ -891,13 +902,14 @@ mod imp {
         #[test]
         fn recheck_interval_controls_full_scans() {
             let mut collector = WorkingSetCollector::new().expect("collector");
-            collector.scan().expect("scan");
-            assert!(reused(&collector.scan().expect("scan")) > 0);
+            let mut map = ProcessMap::new();
+            collector.scan(&mut map).expect("scan");
+            assert!(reused(&collector.scan(&mut map).expect("scan")) > 0);
             collector.set_recheck_interval(Some(Duration::ZERO));
-            assert_eq!(reused(&collector.scan().expect("scan")), 0);
-            assert_eq!(reused(&collector.scan().expect("scan")), 0);
+            assert_eq!(reused(&collector.scan(&mut map).expect("scan")), 0);
+            assert_eq!(reused(&collector.scan(&mut map).expect("scan")), 0);
             collector.set_recheck_interval(None);
-            assert!(reused(&collector.scan().expect("scan")) > 0);
+            assert!(reused(&collector.scan(&mut map).expect("scan")) > 0);
         }
 
         #[test]
@@ -994,14 +1006,15 @@ mod imp {
         #[test]
         fn changing_classification_reclassifies_everything() {
             let mut collector = WorkingSetCollector::new().expect("collector");
+            let mut map = ProcessMap::new();
             collector.verify_reuse = true;
-            collector.scan().expect("scan");
-            assert!(reused(&collector.scan().expect("scan")) > 0);
+            collector.scan(&mut map).expect("scan");
+            assert!(reused(&collector.scan(&mut map).expect("scan")) > 0);
             collector.set_detail(ScanDetail {
                 classify_private: false,
                 ..ScanDetail::default()
             });
-            let scan = collector.scan().expect("scan");
+            let scan = collector.scan(&mut map).expect("scan");
             assert_eq!(reused(&scan), 0, "classified the other way before");
             let me = scan
                 .processes
@@ -1012,18 +1025,19 @@ mod imp {
             assert_eq!(me.private_pages, [0; PageKind::COUNT]);
             assert!(me.private_unclassified > 0);
             // Reuse also holds with classification off.
-            assert!(reused(&collector.scan().expect("scan")) > 0);
+            assert!(reused(&collector.scan(&mut map).expect("scan")) > 0);
             assert_eq!(collector.reuse_mismatches, 0);
         }
 
         #[test]
         fn without_content_matching_no_contents_are_read() {
             let mut collector = WorkingSetCollector::new().expect("collector");
+            let mut map = ProcessMap::new();
             collector.set_detail(ScanDetail {
                 match_contents: false,
                 ..ScanDetail::default()
             });
-            let scan = collector.scan().expect("scan");
+            let scan = collector.scan(&mut map).expect("scan");
             let anonymous: Vec<&AnonymousPage> = scan
                 .processes
                 .iter()
@@ -1059,7 +1073,10 @@ mod stub {
 
         pub fn set_detail(&mut self, _detail: super::ScanDetail) {}
 
-        pub fn scan(&mut self) -> anyhow::Result<WorkingSetScan> {
+        pub fn scan(
+            &mut self,
+            _map: &mut rwpi_core::process_map::ProcessMap,
+        ) -> anyhow::Result<WorkingSetScan> {
             anyhow::bail!("working-set scanning is only available on Windows")
         }
     }

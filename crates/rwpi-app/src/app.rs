@@ -20,6 +20,7 @@ use crate::{
         },
         widgets::segment,
     },
+    provider::DataProvider,
     restore::{Placement, Restore},
     settings::Settings,
     theme,
@@ -84,6 +85,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 }
             };
             cx.set_global(Settings::load());
+            DataProvider::init(cx);
             let screen = restore.screen.as_deref().and_then(Screen::from_id);
             let opened = cx.open_window(
                 WindowOptions {
@@ -270,6 +272,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // The CPU tab shows the total load from the charts' samples.
+        let cpu_data = DataProvider::global(cx).cpu.clone();
+        cx.observe(&cpu_data, |_, _, cx| cx.notify()).detach();
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
             &applications,
@@ -313,8 +318,10 @@ impl RootView {
         // periodic wake-up costs battery.
         self.applications
             .update(cx, |view, cx| view.show(screen.applications_page(), cx));
-        self.memory.read(cx).set_active(screen == Screen::Memory);
-        self.cpu.read(cx).set_active(screen == Screen::Cpu);
+        self.memory
+            .update(cx, |view, cx| view.set_active(screen == Screen::Memory, cx));
+        self.cpu
+            .update(cx, |view, cx| view.set_active(screen == Screen::Cpu, cx));
         cx.notify();
     }
 
@@ -430,8 +437,9 @@ impl RootView {
                         let _ = this.update(cx, |this, cx| {
                             // Stop sampling; the views go with the window.
                             this.applications.update(cx, |view, cx| view.show(None, cx));
-                            this.memory.read(cx).set_active(false);
-                            this.cpu.read(cx).set_active(false);
+                            this.memory
+                                .update(cx, |view, cx| view.set_active(false, cx));
+                            this.cpu.update(cx, |view, cx| view.set_active(false, cx));
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {
@@ -489,6 +497,17 @@ impl RootView {
         .detach();
     }
 
+    /// A live figure shown on an area's tab: the CPU tab's total load.
+    fn figure(&self, area: Area, cx: &App) -> Option<String> {
+        match area {
+            Area::Cpu => {
+                let load = DataProvider::global(cx).cpu.read(cx).total()?;
+                Some(format!("{:.0}%", load.usage))
+            }
+            Area::Overview | Area::Memory | Area::Applications => None,
+        }
+    }
+
     /// Area tab. Under the shown area's tab sit its views (the strip); hovering
     /// another area's tab pops up that area's views in the same place.
     fn tab(&self, area: Area, cx: &mut Context<Self>) -> AnyElement {
@@ -501,40 +520,47 @@ impl RootView {
         } else {
             None
         };
-        area_tab(area.label(), area.icon(), area.label(), shown, open)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered_area = Some(area);
-                    // The shown area's views are already in the strip.
-                    if !area.screens().is_empty() && area != this.screen.area() {
-                        this.menu_area = Some(area);
-                    }
-                } else if this.hovered_area == Some(area) {
-                    this.hovered_area = None;
-                    this.schedule_menu_close(cx);
+        area_tab(
+            area.label(),
+            area.icon(),
+            area.label(),
+            self.figure(area, cx),
+            shown,
+            open,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.hovered_area = Some(area);
+                // The shown area's views are already in the strip.
+                if !area.screens().is_empty() && area != this.screen.area() {
+                    this.menu_area = Some(area);
                 }
-                cx.notify();
-            }))
-            .when_some(views, |tab, views| {
-                // Centred under the tab and starting on the toolbar's bottom border,
-                // over the strip, snapped inside the window near its edges. Deferred
-                // so the pop-up draws over the page; the pop-up above the strip.
-                tab.child(
-                    div().absolute().top_full().left(relative(0.5)).child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::TopCenter)
-                                // Absolute positions exclude the tab's underline border.
-                                .offset(point(px(0.), TAB_UNDERLINE))
-                                .snap_to_window_with_margin(px(8.))
-                                .child(views),
-                        )
-                        .with_priority(if open { 2 } else { 1 }),
-                    ),
-                )
-            })
-            .into_any_element()
+            } else if this.hovered_area == Some(area) {
+                this.hovered_area = None;
+                this.schedule_menu_close(cx);
+            }
+            cx.notify();
+        }))
+        .when_some(views, |tab, views| {
+            // Centred under the tab and starting on the toolbar's bottom border,
+            // over the strip, snapped inside the window near its edges. Deferred
+            // so the pop-up draws over the page; the pop-up above the strip.
+            tab.child(
+                div().absolute().top_full().left(relative(0.5)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopCenter)
+                            // Absolute positions exclude the tab's underline border.
+                            .offset(point(px(0.), TAB_UNDERLINE))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(views),
+                    )
+                    .with_priority(if open { 2 } else { 1 }),
+                ),
+            )
+        })
+        .into_any_element()
     }
 
     /// `area`'s views as a row; `popup` adds the pop-up frame and hover tracking.

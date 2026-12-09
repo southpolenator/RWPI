@@ -19,6 +19,7 @@ mod imp {
     use rwpi_core::app_cpu::{
         app_cpu, AppsCpu, CpuReading, ExitedProcess, ProcessCounters, ProcessReading, SystemTimes,
     };
+    use rwpi_core::process_map::ProcessMap;
     use windows::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessorPerformanceInformation, SYSTEM_INFORMATION_CLASS,
     };
@@ -157,10 +158,15 @@ mod imp {
         /// over the interval), or over a fresh 200 ms span when there is none
         /// (first sample), it is too recent, or sampling was paused in between.
         /// The busiest threads of the application with key `inspect` get their
-        /// names and start modules. Also extends the period (see
+        /// [`period`](Self::period)); the first sample starts it. Every reading
+        /// of the process list updates `map`, which groups the result.
         /// [`period`](Self::period)); the first sample starts it.
-        pub fn sample(&mut self, inspect: Option<&str>) -> anyhow::Result<AppsCpu> {
-            let (mut at, mut reading) = self.read()?;
+        pub fn sample(
+            &mut self,
+            inspect: Option<&str>,
+            map: &mut ProcessMap,
+        ) -> anyhow::Result<AppsCpu> {
+            let (mut at, mut reading) = self.read(map)?;
             let last = self.previous.take();
             let fresh = self.rates_stale
                 || last
@@ -169,7 +175,7 @@ mod imp {
             let span_start = if fresh {
                 let first = (at, reading);
                 std::thread::sleep(MIN_RATE_SPAN);
-                (at, reading) = self.read()?;
+                (at, reading) = self.read(map)?;
                 Some(first)
             } else {
                 None
@@ -191,6 +197,7 @@ mod imp {
                 .exits
                 .update(&since_last.1, &reading, &mut self.identity);
             self.record_exits(&exited);
+            add_exited(map, &exited);
             // After a pause, what processes used before the span is not "now":
             // they are listed, adding nothing.
             let live_exited: Vec<ExitedProcess> = if span_start.is_some() && last.is_some() {
@@ -210,6 +217,7 @@ mod imp {
                 &live_exited,
                 at.duration_since(rates_from.0),
                 self.logical_processors,
+                map.apps(),
             );
             self.rates_stale = false;
             cpu.exit_events = self.exits.has_events();
@@ -238,20 +246,23 @@ mod imp {
         /// What every process used from the start of the period (the first sample,
         /// or the last [`reset_period`](Self::reset_period)) to the latest sample,
         /// processes that exited in between included, and the start in FILETIME
-        /// units. `None` before a sample after the start.
-        pub fn period(&self) -> Option<(AppsCpu, u64)> {
+        /// units, grouped by `map`. `None` before a sample after the start.
+        pub fn period(&self, map: &mut ProcessMap) -> Option<(AppsCpu, u64)> {
             let baseline = self.baseline.as_ref()?;
             let (at, reading) = self.previous.as_ref()?;
             let span = at.duration_since(baseline.at);
             if span.is_zero() {
                 return None;
             }
+            // Processes that exited long ago may have left the map.
+            add_exited(map, &self.period_exited);
             let mut cpu = app_cpu(
                 &baseline.reading,
                 reading,
                 &self.period_exited,
                 span,
                 self.logical_processors,
+                map.apps(),
             );
             cpu.exit_events = self.exits.has_events();
             Some((cpu, baseline.filetime))
@@ -296,13 +307,14 @@ mod imp {
             self.period_exits_seen = seen;
         }
 
-        fn read(&mut self) -> anyhow::Result<(Instant, CpuReading)> {
+        fn read(&mut self, map: &mut ProcessMap) -> anyhow::Result<(Instant, CpuReading)> {
             // Events up to now arrive while the list is read.
             self.exits.flush();
             let entries = self.lister.entries_with_threads()?;
             let at = Instant::now();
             let system = self.system_times()?;
             let infos = self.identity.identify(&entries);
+            map.update(&infos, power::filetime_now());
             let processes = entries
                 .into_iter()
                 .zip(infos)
@@ -422,6 +434,14 @@ mod imp {
                 Err(e) => tracing::debug!("cannot list drivers: {e:#}"),
             }
             find(&self.drivers)
+        }
+    }
+
+    /// Has `map` know processes that exited, so their figures can be grouped.
+    fn add_exited(map: &mut ProcessMap, exited: &[ExitedProcess]) {
+        if !exited.is_empty() {
+            let infos: Vec<_> = exited.iter().map(|e| e.info.clone()).collect();
+            map.add_exited(&infos, power::filetime_now());
         }
     }
 
@@ -564,6 +584,7 @@ mod imp {
         #[test]
         fn samples_this_process_and_describes_its_threads() {
             let mut collector = AppCpuCollector::new().expect("collector");
+            let mut map = ProcessMap::new();
             // Keep a thread busy, so this process has processor time to show.
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let spin = {
@@ -578,7 +599,7 @@ mod imp {
                     .expect("spawn")
             };
             let pid = std::process::id();
-            let first = collector.sample(None).expect("sample");
+            let first = collector.sample(None, &mut map).expect("sample");
             let app_key = first
                 .apps
                 .iter()
@@ -586,7 +607,7 @@ mod imp {
                 .map(|a| a.key.clone())
                 .expect("this process is in an app");
             std::thread::sleep(Duration::from_millis(300));
-            let cpu = collector.sample(Some(&app_key)).expect("sample");
+            let cpu = collector.sample(Some(&app_key), &mut map).expect("sample");
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             spin.join().expect("join");
 
@@ -635,15 +656,19 @@ mod imp {
         #[test]
         fn the_period_counts_a_process_that_exits_while_paused() {
             let mut collector = AppCpuCollector::new().expect("collector");
+            let mut map = ProcessMap::new();
             let mut child = busy_child();
             let pid = child.id();
             // The first sample starts the period, with the child running.
-            collector.sample(None).expect("sample");
-            assert!(collector.period().is_some(), "two readings: a period");
+            collector.sample(None, &mut map).expect("sample");
+            assert!(
+                collector.period(&mut map).is_some(),
+                "two readings: a period"
+            );
             collector.pause();
             assert!(child.wait().expect("wait").success());
 
-            let live = collector.sample(None).expect("sample");
+            let live = collector.sample(None, &mut map).expect("sample");
             let exited = |cpu: &AppsCpu| -> Vec<ProcessCpu> {
                 find(cpu, pid)
                     .into_iter()
@@ -658,7 +683,7 @@ mod imp {
                 0.,
                 "after a pause, the time before the fresh span is not live use"
             );
-            let (period, since) = collector.period().expect("period");
+            let (period, since) = collector.period(&mut map).expect("period");
             assert!(since > 0);
             let counted = exited(&period);
             assert_eq!(counted.len(), 1, "in the period, once");
@@ -666,26 +691,30 @@ mod imp {
 
             // A new period starts after the exit: it is not counted again.
             collector.reset_period();
-            assert!(collector.period().is_none(), "one reading: no period yet");
-            let _ = collector.sample(None).expect("sample");
-            let (period, _) = collector.period().expect("period");
+            assert!(
+                collector.period(&mut map).is_none(),
+                "one reading: no period yet"
+            );
+            let _ = collector.sample(None, &mut map).expect("sample");
+            let (period, _) = collector.period(&mut map).expect("period");
             assert!(exited(&period).is_empty());
         }
 
         #[test]
         fn counts_a_process_that_exits_between_samples_from_its_handle() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            collector.sample(None).expect("sample");
+            let mut map = ProcessMap::new();
+            collector.sample(None, &mut map).expect("sample");
             let mut child = busy_child();
             let pid = child.id();
             // In this sample it runs, so the collector opens it.
-            let running = collector.sample(None).expect("sample");
+            let running = collector.sample(None, &mut map).expect("sample");
             assert!(
                 find(&running, pid).iter().any(|p| p.exit.is_none()),
                 "running child listed"
             );
             assert!(child.wait().expect("wait").success());
-            let after = collector.sample(None).expect("sample");
+            let after = collector.sample(None, &mut map).expect("sample");
             let listed = find(&after, pid);
             assert_eq!(listed.len(), 1, "listed once, as exited");
             let gone = listed[0];
@@ -707,7 +736,7 @@ mod imp {
             assert!(!app.exited);
 
             // Still listed in the next sample, adding nothing.
-            let later = collector.sample(None).expect("sample");
+            let later = collector.sample(None, &mut map).expect("sample");
             let listed = find(&later, pid);
             assert_eq!(listed.len(), 1);
             assert!(listed[0].exit.is_some());
@@ -721,7 +750,8 @@ mod imp {
         #[test]
         fn counts_processes_that_start_and_exit_between_samples_when_elevated() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            collector.sample(None).expect("sample");
+            let mut map = ProcessMap::new();
+            collector.sample(None, &mut map).expect("sample");
             let mut held = busy_child();
             let held_pid = held.id();
             let gone = busy_child();
@@ -745,7 +775,7 @@ mod imp {
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let cpu = collector.sample(None).expect("sample");
+            let cpu = collector.sample(None, &mut map).expect("sample");
             let elevated = crate::elevation::is_elevated();
             assert_eq!(cpu.exit_events, elevated);
             // Exited ones only: a running process may have taken over the PID of
@@ -795,6 +825,7 @@ mod imp {
 #[cfg(not(windows))]
 mod stub {
     use rwpi_core::app_cpu::AppsCpu;
+    use rwpi_core::process_map::ProcessMap;
 
     pub struct AppCpuCollector;
 
@@ -803,13 +834,17 @@ mod stub {
             anyhow::bail!("per-application CPU use is only available on Windows")
         }
 
-        pub fn sample(&mut self, _inspect: Option<&str>) -> anyhow::Result<AppsCpu> {
+        pub fn sample(
+            &mut self,
+            _inspect: Option<&str>,
+            _map: &mut ProcessMap,
+        ) -> anyhow::Result<AppsCpu> {
             anyhow::bail!("per-application CPU use is only available on Windows")
         }
 
         pub fn pause(&mut self) {}
 
-        pub fn period(&self) -> Option<(AppsCpu, u64)> {
+        pub fn period(&self, _map: &mut ProcessMap) -> Option<(AppsCpu, u64)> {
             None
         }
 

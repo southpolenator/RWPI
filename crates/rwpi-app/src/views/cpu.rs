@@ -1,23 +1,17 @@
 //! CPU view: utilization over time, each logical processor, speed and the
 //! processor's layout and caches.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, FontWeight, MouseMoveEvent, Pixels, Point,
-    SharedString, Task, Window,
+    div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
+    SharedString, Window,
 };
-use rwpi_collectors::{
-    cpu::{cpu_info, CpuCollector},
-    power,
-};
+use rwpi_collectors::{cpu::cpu_info, power};
 use rwpi_core::cpu::{
-    format_count, format_mhz, format_uptime, CpuHistory, CpuInfo, CpuSample, CpuUsage, CpuUsePoint,
-    Load,
+    format_count, format_mhz, format_uptime, CpuHistory, CpuInfo, CpuSample, CpuUsePoint, Load,
 };
 use rwpi_core::memory::format_bytes;
 
@@ -28,14 +22,11 @@ use crate::{
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
-    sampler::{self, SamplerControl, Schedule},
+    provider::{worker::Demand, CpuData, DataProvider, Schedule},
     settings::{Settings, UpdateSpeed},
     theme,
 };
 
-/// History kept for the charts: at one pixel per half second, enough for a chart
-/// 7200 pixels wide.
-const HISTORY_KEEP: Duration = Duration::from_secs(60 * 60);
 /// Time per pixel of the charts: the fastest update speed, so the scale stays the
 /// same whatever speed is set.
 const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
@@ -59,29 +50,23 @@ const KERNEL_COLOR: u32 = theme::SERIES[1];
 pub struct CpuView {
     /// `None` if the layout could not be read; the rest of the view still works.
     info: Option<CpuInfo>,
-    latest: Option<CpuSample>,
-    history: CpuHistory,
+    data: Entity<CpuData>,
+    /// Full samples, while the view is shown; the charts' loads are sampled anyway.
+    samples: Option<Demand>,
     scroll: ScrollState,
     /// Where the utilization chart was painted, to map the mouse to a sample.
     chart_bounds: ChartBounds,
     /// The mouse, while over the utilization chart. The sample under it is looked
     /// up on every render: new samples shift the chart under a still mouse.
     chart_mouse: Option<Point<Pixels>>,
-    /// Current sampling interval, from Settings.
-    interval: Duration,
-    /// Whether the view is shown: the sampler then takes full samples, otherwise
-    /// only the loads the charts need.
-    shown: Arc<AtomicBool>,
-    control: SamplerControl,
-    _poll: Task<()>,
 }
 
-/// One sample: the charts' loads always, the full sample while the view is shown.
-/// Timed where it is taken: the UI picks it up up to 200 ms later.
-struct Sample {
-    taken: Instant,
-    usage: CpuUsage,
-    sample: Option<CpuSample>,
+/// The provider's data a render shows.
+struct Frame {
+    history: Rc<CpuHistory>,
+    sample: Arc<CpuSample>,
+    /// Sampling interval of the charts.
+    interval: Duration,
 }
 
 impl CpuView {
@@ -89,88 +74,67 @@ impl CpuView {
         let info = cpu_info()
             .inspect_err(|e| tracing::warn!("processor information unavailable: {e:#}"))
             .ok();
-        let interval = cx.global::<Settings>().cpu_update.interval();
-        // The sampler runs as long as the app does, so the charts have the app's
-        // whole history; while the view is hidden it reads only the loads (no
-        // speeds or process counts). Hidden until `set_active`.
-        let shown = Arc::new(AtomicBool::new(false));
-        let sampler_shown = shown.clone();
-        let (rx, control) = sampler::spawn(
-            "cpu-sampler",
-            Schedule::Every(interval),
-            true,
-            CpuCollector::new,
-            move |collector| {
-                let (usage, sample) = if sampler_shown.load(Ordering::Relaxed) {
-                    let sample = collector.sample()?;
-                    (CpuUsage::from(&sample), Some(sample))
-                } else {
-                    (collector.usage()?, None)
-                };
-                Ok(Sample {
-                    taken: Instant::now(),
-                    usage,
-                    sample,
-                })
-            },
-        );
-        let poll = sampler::forward_latest(cx, rx, |view: &mut Self, s: Sample| {
-            view.history
-                .push(CpuUsePoint::new(s.usage, s.taken, view.interval));
-            if let Some(sample) = s.sample {
-                view.latest = Some(sample);
-            }
-        });
+        let data = DataProvider::global(cx).cpu.clone();
+        cx.observe(&data, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Settings>(|view, cx| {
-            let interval = cx.global::<Settings>().cpu_update.interval();
-            if interval != view.interval {
-                view.interval = interval;
-                view.control.set_schedule(Schedule::Every(interval));
+            if let Some(samples) = &view.samples {
+                samples.set_schedule(Schedule::Every(
+                    cx.global::<Settings>().cpu_update.interval(),
+                ));
             }
         })
         .detach();
         Self {
             info,
-            latest: None,
-            history: CpuHistory::new(HISTORY_KEEP),
+            data,
+            samples: None,
             scroll: ScrollState::default(),
             chart_bounds: ChartBounds::default(),
             chart_mouse: None,
-            interval,
-            shown,
-            control,
-            _poll: poll,
         }
     }
 
     /// Full samples only while the view is shown; on showing it, one at once, so
     /// the figures are not left at the last sample from before it was hidden.
-    pub fn set_active(&self, active: bool) {
-        let was = self.shown.swap(active, Ordering::Relaxed);
-        if active && !was {
-            self.control.refresh();
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active == self.samples.is_some() {
+            return;
         }
+        self.samples = active.then(|| {
+            let every = Schedule::Every(cx.global::<Settings>().cpu_update.interval());
+            self.data.read(cx).demand_samples(every)
+        });
     }
 
     /// The chart sample nearest to `position`; `None` off the chart or in a gap.
-    fn sample_at(&self, position: Point<Pixels>) -> Option<Instant> {
+    fn sample_at(&self, history: &CpuHistory, position: Point<Pixels>) -> Option<Instant> {
         let age = self.chart_bounds.age_at(position, CHART_PER_PX)?;
-        let target = self.history.points().last()?.at.checked_sub(age)?;
-        self.history.nearest(target).map(|p| p.at)
+        let target = history.points().last()?.at.checked_sub(age)?;
+        history.nearest(target).map(|p| p.at)
     }
 }
 
 impl Render for CpuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.latest {
-            Some(sample) => div()
+        let data = self.data.read(cx);
+        let frame = data.sample().map(|sample| Frame {
+            history: data.history(),
+            sample,
+            interval: data.interval(),
+        });
+        let content = match &frame {
+            Some(frame) => div()
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(summary_panel(self.info.as_ref(), sample))
-                .child(utilization_panel(self, cx))
-                .child(processors_panel(self))
-                .children(self.info.as_ref().map(|info| details_panel(info, sample)))
+                .child(summary_panel(self.info.as_ref(), &frame.sample))
+                .child(utilization_panel(self, frame, cx))
+                .child(processors_panel(self, frame))
+                .children(
+                    self.info
+                        .as_ref()
+                        .map(|info| details_panel(info, &frame.sample)),
+                )
                 .into_any_element(),
             None => div()
                 .text_color(rgb(theme::TEXT_MUTED))
@@ -291,8 +255,8 @@ fn chart_runs(
 
 /// Total utilization over the last minutes, kernel and user stacked. Hovering
 /// shows the values of the nearest sample.
-fn utilization_panel(view: &CpuView, cx: &mut Context<CpuView>) -> Div {
-    let points = view.history.points();
+fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -> Div {
+    let points = frame.history.points();
     let Some(latest) = points.last() else {
         return panel().child(heading("Utilization"));
     };
@@ -319,9 +283,9 @@ fn utilization_panel(view: &CpuView, cx: &mut Context<CpuView>) -> Div {
 
     let hovered = view
         .chart_mouse
-        .and_then(|mouse| view.sample_at(mouse))
+        .and_then(|mouse| view.sample_at(&frame.history, mouse))
         .and_then(|at| points.iter().find(|p| p.at == at));
-    let runs = chart_runs(&view.history, None, |p| p.total);
+    let runs = chart_runs(&frame.history, None, |p| p.total);
     let chart = div()
         .id("cpu-chart")
         .relative()
@@ -329,9 +293,12 @@ fn utilization_panel(view: &CpuView, cx: &mut Context<CpuView>) -> Div {
         .h(px(CHART_HEIGHT))
         .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
             // Re-render only when a different sample comes under the mouse.
-            let before = view.chart_mouse.and_then(|mouse| view.sample_at(mouse));
+            let history = view.data.read(cx).history();
+            let before = view
+                .chart_mouse
+                .and_then(|mouse| view.sample_at(&history, mouse));
             view.chart_mouse = Some(event.position);
-            if view.sample_at(event.position) != before {
+            if view.sample_at(&history, event.position) != before {
                 cx.notify();
             }
         }))
@@ -433,17 +400,15 @@ fn chart_tooltip(p: &CpuUsePoint, from_right: f32, chart_width: Option<Pixels>) 
 }
 
 /// One small chart per logical processor, numbered as in Task Manager.
-fn processors_panel(view: &CpuView) -> Div {
-    let Some(sample) = &view.latest else {
-        return panel().child(heading("Logical processors"));
-    };
+fn processors_panel(view: &CpuView, frame: &Frame) -> Div {
+    let sample = &frame.sample;
     let classes = view
         .info
         .as_ref()
         .map(CpuInfo::core_classes)
         .unwrap_or_default();
     // Enough history to fill a tile's chart, which is narrower than the tile.
-    let span = CHART_PER_PX.mul_f32(TILE_WIDTH) + view.interval;
+    let span = CHART_PER_PX.mul_f32(TILE_WIDTH) + frame.interval;
     let tiles = sample.processors.iter().enumerate().map(|(i, p)| {
         let core = view.info.as_ref().and_then(|info| info.core_of(p.id));
         let class = core.and_then(|(_, core)| {
@@ -451,7 +416,7 @@ fn processors_panel(view: &CpuView) -> Div {
                 .iter()
                 .find(|c| c.efficiency_class == core.efficiency_class)
         });
-        let runs = chart_runs(&view.history, Some(span), |point| {
+        let runs = chart_runs(&frame.history, Some(span), |point| {
             point.processors.get(i).copied().unwrap_or_default()
         });
         let mut details = vec![format!(

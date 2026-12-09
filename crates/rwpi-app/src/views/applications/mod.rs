@@ -10,24 +10,21 @@ mod summary;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, Context, Div, ElementId,
-    EventEmitter, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText, Task,
-    UnderlineStyle, Window,
+    div, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, App, Context, Div, ElementId,
+    Entity, EventEmitter, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText,
+    Task, UnderlineStyle, Window,
 };
-use rwpi_collectors::app_cpu::AppCpuCollector;
 use rwpi_collectors::elevation;
 use rwpi_collectors::power::{self, ClockTime, PowerSource};
-use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
 use rwpi_core::apps::{service_name, AppKind, Service};
-use rwpi_core::attribution::{
-    attribute, AppAttribution, Attribution, ProcessAttribution, SharedMode,
-};
+use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
 use rwpi_core::cpu_period::CpuPeriod;
+use rwpi_core::process_map::ProcessId;
 use rwpi_core::roles::MAIN_ROLE;
 
 use crate::{
@@ -40,7 +37,7 @@ use crate::{
         tooltip,
         widgets::{muted, segment, segmented, swatch},
     },
-    sampler::{self, SamplerControl, Schedule},
+    provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, Schedule},
     settings::Settings,
     theme,
 };
@@ -360,7 +357,7 @@ fn table_rows(
     Rows { rows, selected }
 }
 
-/// Data a refresh collects.
+/// Data a page shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Parts {
     memory: bool,
@@ -371,114 +368,27 @@ struct Parts {
 }
 
 impl Parts {
-    fn any(self) -> bool {
-        self.memory || self.cpu || self.period
-    }
-
-    fn or(self, other: Parts) -> Parts {
-        Parts {
-            memory: self.memory || other.memory,
-            cpu: self.cpu || other.cpu,
-            period: self.period || other.period,
-        }
+    /// Each part of the provider's data and whether it is among these.
+    fn each(self) -> [(AppPart, bool); 3] {
+        [
+            (AppPart::Cpu, self.cpu),
+            (AppPart::Period, self.period),
+            (AppPart::Memory, self.memory),
+        ]
     }
 }
 
-/// What refreshes collect, set by the view and read by the sampler before each
-/// refresh.
-#[derive(Debug, Clone, Default)]
-struct Wanted {
-    /// What the shown page needs: collected by scheduled refreshes.
-    parts: Parts,
-    /// Collected by the next refresh instead, once: data a page newly needs.
-    once: Option<Parts>,
-    /// Start the period afresh at the next refresh.
-    reset_period: bool,
-    /// The application whose threads the CPU sample describes: the one in the
-    /// CPU page's detail panel.
-    inspect: Option<String>,
-    recheck: Option<Duration>,
-    detail: ScanDetail,
-}
-
-impl Wanted {
-    fn scan_settings(&mut self, settings: &Settings) {
-        self.recheck = settings.recheck.every();
-        self.detail = settings.scan_detail();
-    }
-}
-
-/// The collectors, on the sampler thread. The memory one is made when first
-/// needed: making it enables a privilege and prepares a scan.
-struct Collectors {
-    cpu: AppCpuCollector,
-    memory: Option<WorkingSetCollector>,
-}
-
-/// One refresh: what was asked for at the time.
-struct Refresh {
-    memory: Option<Attribution>,
-    cpu: Option<AppsCpu>,
-    /// CPU use over the period, and its start (FILETIME units); `None` when not
-    /// asked for or the period has a single reading yet.
-    period: Option<(AppsCpu, u64)>,
-    /// The period was started afresh.
-    reset: bool,
-}
-
-/// Collects what `wanted` asks for: the CPU sample first (cheap; it ends the
-/// interval), then the memory scan.
-fn collect(collectors: &mut Collectors, wanted: &Mutex<Wanted>) -> anyhow::Result<Refresh> {
-    let (parts, reset, wanted) = {
-        let mut wanted = wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        let parts = wanted.once.take().unwrap_or(wanted.parts);
-        let reset = std::mem::take(&mut wanted.reset_period);
-        (parts, reset, wanted.clone())
-    };
-    let cpu = if parts.cpu || parts.period || reset {
-        Some(collectors.cpu.sample(wanted.inspect.as_deref())?)
-    } else {
-        // Not sampled for now: the next sample measures rates afresh.
-        collectors.cpu.pause();
-        None
-    };
-    if reset {
-        collectors.cpu.reset_period();
-    }
-    let period = if parts.period {
-        collectors.cpu.period()
-    } else {
-        None
-    };
-    let memory = if parts.memory {
-        let collector = match &mut collectors.memory {
-            Some(collector) => collector,
-            None => collectors.memory.insert(WorkingSetCollector::new()?),
-        };
-        collector.set_recheck_interval(wanted.recheck);
-        collector.set_detail(wanted.detail);
-        Some(attribute(&collector.scan()?))
-    } else {
-        None
-    };
-    Ok(Refresh {
-        memory,
-        cpu,
-        period,
-        reset,
-    })
-}
-
-/// The latest memory scan with lookups by application key and PID, which the
-/// Summary page joins with the CPU sample.
+/// The latest memory scan with lookups by application key and process instance,
+/// which the
+/// Summary page joins with the CPU sample. Both are grouped by the same map.
 struct MemoryData {
-    attribution: Attribution,
+    attribution: Arc<Attribution>,
     app_by_key: HashMap<String, usize>,
-    process_by_pid: HashMap<u32, usize>,
+    process_by_id: HashMap<ProcessId, usize>,
 }
 
 impl MemoryData {
-    fn new(attribution: Attribution) -> Self {
+    fn new(attribution: Arc<Attribution>) -> Self {
         Self {
             app_by_key: attribution
                 .apps
@@ -486,11 +396,19 @@ impl MemoryData {
                 .enumerate()
                 .map(|(i, app)| (app.key.clone(), i))
                 .collect(),
-            process_by_pid: attribution
+            process_by_id: attribution
                 .processes
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (p.pid, i))
+                .map(|(i, p)| {
+                    (
+                        ProcessId {
+                            pid: p.pid,
+                            create_time: p.create_time,
+                        },
+                        i,
+                    )
+                })
                 .collect(),
             attribution,
         }
@@ -500,9 +418,9 @@ impl MemoryData {
         self.app_by_key.get(key).map(|&i| &self.attribution.apps[i])
     }
 
-    fn process(&self, pid: u32) -> Option<&ProcessAttribution> {
-        self.process_by_pid
-            .get(&pid)
+    fn process(&self, id: ProcessId) -> Option<&ProcessAttribution> {
+        self.process_by_id
+            .get(&id)
             .map(|&i| &self.attribution.processes[i])
     }
 }
@@ -529,16 +447,6 @@ fn needs(shown: Option<Page>, period: Period) -> Parts {
     }
 }
 
-/// Whether data collected `age` ago (`None`: never) should be refreshed now, on
-/// `schedule`: when missing, or older than the refresh interval.
-fn stale(age: Option<Duration>, schedule: Schedule) -> bool {
-    match (age, schedule) {
-        (None, _) => true,
-        (Some(age), Schedule::Every(interval)) => age >= interval,
-        (Some(_), Schedule::Manual) => false,
-    }
-}
-
 /// What the CPU page's figures cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
@@ -548,20 +456,11 @@ enum Period {
     SinceClear,
 }
 
-/// When each part of the data was last refreshed.
-#[derive(Debug, Clone, Copy, Default)]
-struct Freshness {
-    memory: Option<Instant>,
-    cpu: Option<Instant>,
-    period: Option<Instant>,
-}
-
 pub struct ApplicationsView {
     memory: Option<MemoryData>,
-    cpu: Option<AppsCpu>,
+    cpu: Option<Arc<AppsCpu>>,
     /// CPU use since the period started, and when it started (FILETIME units).
     period_data: Option<(CpuPeriod, u64)>,
-    fresh: Freshness,
     page: Page,
     /// The page on screen; `None` while the view is hidden.
     shown: Option<Page>,
@@ -583,12 +482,12 @@ pub struct ApplicationsView {
     sorts: [Sort; 3],
     /// What the CPU page shows.
     period: Period,
-    /// The period's first reading, taken at startup, has not arrived yet.
-    awaiting_baseline: bool,
-    /// One sampler refreshes everything, on the schedule from the settings;
-    /// each refresh collects only what `wanted` asks for.
-    control: SamplerControl,
-    wanted: Arc<Mutex<Wanted>>,
+    /// Per-application data, shared through the data provider.
+    data: Entity<AppsData>,
+    /// The latest pass of `data` taken in.
+    seen: u64,
+    /// What the shown page needs, by `AppPart`, on the schedule from the settings.
+    demands: [Option<Demand>; 3],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -605,47 +504,25 @@ pub struct ApplicationsView {
     values: Values,
     /// RAM Windows can use, the base of the Summary page's RAM shares.
     usable_ram: Option<u64>,
-    _poll: Task<()>,
     _power_watch: Task<()>,
 }
 
 impl ApplicationsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let settings = cx.global::<Settings>();
         let power = power::power_source();
-        let schedule = settings.applications_schedule(power);
-        let mut wanted = Wanted {
-            // The period starts with the app: its first reading is taken now,
-            // whatever is shown.
-            once: Some(Parts {
-                cpu: true,
-                ..Parts::default()
-            }),
-            ..Wanted::default()
-        };
-        wanted.scan_settings(settings);
-        let wanted = Arc::new(Mutex::new(wanted));
-        let shared = wanted.clone();
-        let (rx, control) = sampler::spawn_pausable(
-            "applications",
-            schedule,
-            true,
-            || {
-                Ok(Collectors {
-                    cpu: AppCpuCollector::new()?,
-                    memory: None,
-                })
-            },
-            move |collectors| collect(collectors, &shared),
-            |collectors: &mut Collectors| collectors.cpu.pause(),
-        );
+        let schedule = cx.global::<Settings>().applications_schedule(power);
+        let data = DataProvider::global(cx).apps.clone();
+        cx.observe(&data, |view, _, cx| {
+            view.take_data(cx);
+            cx.notify();
+        })
+        .detach();
         // Refresh settings change the schedule; the "*" thresholds the rendering.
         cx.observe_global::<Settings>(|view, cx| {
             view.apply_settings(cx);
             cx.notify();
         })
         .detach();
-        let poll = sampler::forward_all(cx, rx, Self::receive);
         // Cheap (one system call); a change of power source can change the schedule.
         let power_watch = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(POWER_CHECK).await;
@@ -665,7 +542,6 @@ impl ApplicationsView {
             memory: None,
             cpu: None,
             period_data: None,
-            fresh: Freshness::default(),
             page: Page::Summary,
             shown: None,
             selected: None,
@@ -681,9 +557,9 @@ impl ApplicationsView {
                 Sort::by(Column::Freed),
             ],
             period: Period::LastRefresh,
-            awaiting_baseline: true,
-            control,
-            wanted,
+            data,
+            seen: 0,
+            demands: Default::default(),
             schedule,
             power,
             refreshing: false,
@@ -697,48 +573,41 @@ impl ApplicationsView {
             usable_ram: rwpi_collectors::system::usable_memory()
                 .inspect_err(|e| tracing::warn!("cannot read the usable RAM: {e:#}"))
                 .ok(),
-            _poll: poll,
             _power_watch: power_watch,
         }
     }
 
-    fn receive(&mut self, refresh: Refresh) {
-        let now = Instant::now();
-        if let Some(attribution) = refresh.memory {
-            self.memory = Some(MemoryData::new(attribution));
-            self.fresh.memory = Some(now);
+    /// Takes in the parts of the provider's data that are newer than those shown.
+    fn take_data(&mut self, cx: &App) {
+        let data = self.data.read(cx);
+        let seen = self.seen;
+        if data.seq() == seen {
+            return;
         }
-        if let Some(cpu) = refresh.cpu {
-            self.cpu = Some(cpu);
-            self.fresh.cpu = Some(now);
-        }
-        if refresh.reset {
+        if data.period_reset() > seen {
             self.period_data = None;
-            self.fresh.period = None;
         }
-        if let Some((span, since)) = refresh.period {
-            self.period_data = Some((CpuPeriod::of(&span, since), since));
-            self.fresh.period = Some(now);
+        if let Some(part) = data.cpu().filter(|p| p.seq > seen) {
+            self.cpu = Some(part.value.clone());
         }
+        if let Some(part) = data.period().filter(|p| p.seq > seen) {
+            let since = part.value.since;
+            self.period_data = Some((CpuPeriod::of(&part.value.cpu, since), since));
+        }
+        if let Some(part) = data.memory().filter(|p| p.seq > seen) {
+            self.memory = Some(MemoryData::new(part.value.clone()));
+        }
+        self.seen = data.seq();
         self.refreshing = false;
         self.updated_at = Some(power::local_time());
-        if self.awaiting_baseline {
-            self.awaiting_baseline = false;
-        }
-        // After a clear the period has one reading; its page needs a second.
-        self.update_sampling();
-    }
-
-    fn wanted(&self) -> std::sync::MutexGuard<'_, Wanted> {
-        self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies the refresh settings for the current power source.
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
-        let settings = cx.global::<Settings>();
-        self.schedule = settings.applications_schedule(self.power);
-        self.control.set_schedule(self.schedule);
-        self.wanted().scan_settings(settings);
+        self.schedule = cx.global::<Settings>().applications_schedule(self.power);
+        for demand in self.demands.iter().flatten() {
+            demand.set_schedule(self.schedule);
+        }
     }
 
     /// Shows `page`, or with `None` hides the view.
@@ -747,50 +616,37 @@ impl ApplicationsView {
         if let Some(page) = page {
             self.page = page;
         }
-        self.update_sampling();
+        self.update_demands(cx);
         cx.notify();
     }
 
-    /// Collects only what the shown page needs: the memory scan is expensive,
-    /// and any periodic wake-up costs battery. Data the page needs that is
-    /// missing, or older than the refresh interval, is refreshed at once (only
-    /// that part); nothing is sampled while the view is hidden.
-    fn update_sampling(&mut self) {
-        let parts = needs(self.shown, self.period);
-        let now = Instant::now();
-        let age = |at: Option<Instant>| at.map(|at| now.duration_since(at));
-        let due = Parts {
-            memory: parts.memory && stale(age(self.fresh.memory), self.schedule),
-            cpu: parts.cpu && stale(age(self.fresh.cpu), self.schedule),
-            period: parts.period && stale(age(self.fresh.period), self.schedule),
-        };
-        {
-            let mut wanted = self.wanted();
-            wanted.parts = parts;
-            if due.any() {
-                wanted.once = Some(wanted.once.map_or(due, |once| once.or(due)));
+    /// Demands only what the shown page needs: the memory scan is expensive, and
+    /// any periodic wake-up costs battery. The provider refreshes at once what is
+    /// missing or older than the refresh interval; nothing is demanded while the
+    /// view is hidden.
+    fn update_demands(&mut self, cx: &App) {
+        let data = self.data.read(cx);
+        for (part, needed) in needs(self.shown, self.period).each() {
+            let demand = &mut self.demands[part as usize];
+            if needed != demand.is_some() {
+                *demand = needed.then(|| data.demand(part, self.schedule));
             }
-        }
-        self.control
-            .set_active(parts.any() || self.awaiting_baseline);
-        if due.any() {
-            self.control.refresh();
         }
     }
 
     /// Refreshes what the page shows now, whatever the schedule.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refreshing = true;
-        let parts = needs(self.shown, self.period);
-        self.wanted().once = Some(parts);
-        self.control.refresh();
+        for demand in self.demands.iter().flatten() {
+            demand.refresh();
+        }
         cx.notify();
     }
 
     /// Shows CPU use since the last refresh or since the period started.
     fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
         self.period = period;
-        self.update_sampling();
+        self.update_demands(cx);
         cx.notify();
     }
 
@@ -798,44 +654,28 @@ impl ApplicationsView {
     /// reading, and the one after it gives the first figures.
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.period_data = None;
-        self.fresh.period = None;
-        {
-            let mut wanted = self.wanted();
-            wanted.reset_period = true;
-            wanted.once = Some(Parts {
-                cpu: true,
-                ..Parts::default()
-            });
-        }
-        self.control.refresh();
+        self.data.update(cx, |data, _| data.clear_period());
         cx.notify();
     }
 
     /// Selects an application the user clicked. On the CPU page it is sampled at
     /// once, so its threads are described without waiting for the next refresh.
     fn select(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.page == Page::Cpu && self.period == Period::LastRefresh && self.inspect(Some(&key))
+        if self.page == Page::Cpu
+            && self.period == Period::LastRefresh
+            && self.inspect(Some(&key), cx)
         {
-            self.wanted().once = Some(Parts {
-                cpu: true,
-                ..Parts::default()
-            });
-            self.control.refresh();
+            self.data.read(cx).request(AppPart::Cpu);
         }
         self.selected = Some(key);
         self.selection_pinned = true;
         cx.notify();
     }
 
-    /// Has the CPU sample describe the threads of `key`'s application from the
-    /// next refresh on; returns whether that changed.
-    fn inspect(&self, key: Option<&str>) -> bool {
-        let mut wanted = self.wanted();
-        let changed = wanted.inspect.as_deref() != key;
-        if changed {
-            wanted.inspect = key.map(str::to_string);
-        }
-        changed
+    /// Has CPU samples describe the threads of `key`'s application from the next
+    /// one on; returns whether that changed.
+    fn inspect(&self, key: Option<&str>, cx: &App) -> bool {
+        self.data.read(cx).inspect(key)
     }
 
     fn sort(&self) -> Sort {
@@ -1160,6 +1000,7 @@ impl Render for ApplicationsView {
             selected
                 .as_deref()
                 .filter(|_| self.page == Page::Cpu && self.period == Period::LastRefresh),
+            cx,
         );
         self.selected = selected.clone();
         // A default chosen before the page has all its data (the Summary page
@@ -1860,16 +1701,6 @@ mod tests {
         assert_eq!(needs(Some(Page::Memory), since), parts(true, false, false));
         // Hidden: nothing, whatever the period (it is a difference of readings).
         assert_eq!(needs(None, since), Parts::default());
-    }
-
-    #[test]
-    fn data_is_refreshed_when_missing_or_older_than_the_interval() {
-        let every = Schedule::Every(Duration::from_secs(15));
-        assert!(stale(None, every));
-        assert!(stale(None, Schedule::Manual));
-        assert!(!stale(Some(Duration::from_secs(14)), every));
-        assert!(stale(Some(Duration::from_secs(15)), every));
-        assert!(!stale(Some(Duration::from_secs(3600)), Schedule::Manual));
     }
 
     #[test]

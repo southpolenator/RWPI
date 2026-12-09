@@ -6,11 +6,12 @@ Windows performance monitoring app written in Rust, with a GPUI front end.
 
 | Crate | Role |
 |-------|------|
-| `rwpi-core` | Platform-independent data model: metric ids, samples, ring-buffer time-series store |
-| `rwpi-collectors` | Windows data sources (PDH counters, ToolHelp/process APIs, ETW, GPU) behind a `Collector` trait |
+| `rwpi-core` | Platform-independent data model and computations (grouping into applications, attribution, CPU use, histories) |
+| `rwpi-collectors` | Windows data sources (PDH counters, process list, working sets, ETW) |
 | `rwpi-app` | GPUI application: window, views, reusable components, theme |
 
-Data flow: `collectors` -> (channel) -> `core::Store` -> `app` views.
+Data flow: `collectors` (worker threads) -> (channel) -> data provider cache -> `app` views
+and widgets, which demand what they show; see [PROJECT.md](PROJECT.md), "Data provider".
 
 ## Build and run
 

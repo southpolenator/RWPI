@@ -1,20 +1,15 @@
 //! System memory view: where physical RAM goes, grouped into in use, cache and free.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, relative, rems, rgb, svg, App, Canvas, ClickEvent, Context,
-    Div, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful, Task, TextAlign, TextRun,
+    Div, Entity, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful, TextAlign, TextRun,
     WeakEntity, Window,
 };
-use rwpi_collectors::{memory::MemoryCollector, power};
+use rwpi_collectors::power;
 use rwpi_core::memory::{
-    format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsage,
-    MemoryUsePoint,
+    format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsePoint,
 };
 
 use crate::{
@@ -25,7 +20,7 @@ use crate::{
         tooltip,
         widgets::{heading, kv, muted, panel, swatch},
     },
-    sampler::{self, SamplerControl, Schedule},
+    provider::{worker::Demand, DataProvider, MemoryData, Schedule},
     settings::{Settings, UpdateSpeed},
     theme,
 };
@@ -34,9 +29,6 @@ use crate::{
 const TOP_APPS: usize = 8;
 /// Width of one part in a category's box (an application, a pool, …).
 const DETAIL_ITEM_WIDTH: f32 = 300.;
-/// History kept for the usage chart: at one pixel per half second, enough for a
-/// chart 7200 pixels wide.
-const HISTORY_KEEP: Duration = Duration::from_secs(60 * 60);
 /// Time per pixel of the usage chart: the fastest update speed, so the scale stays
 /// the same whatever speed is set.
 const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
@@ -51,8 +43,10 @@ const SEGMENT_LABEL_PADDING: f32 = 6.;
 const LABEL_TINT: f32 = 0.6;
 
 pub struct MemoryView {
-    latest: Option<MemorySnapshot>,
-    history: MemoryHistory,
+    data: Entity<MemoryData>,
+    /// Full snapshots, while the view is shown; the chart's counters are sampled
+    /// anyway.
+    snapshots: Option<Demand>,
     scroll: ScrollState,
     /// Whether the physical memory panel shows its legend.
     legend_expanded: bool,
@@ -63,100 +57,51 @@ pub struct MemoryView {
     /// The mouse, while over the chart. The sample under it is looked up on every
     /// render: new samples shift the chart under a still mouse.
     chart_mouse: Option<Point<Pixels>>,
-    /// Current sampling interval, from Settings.
-    interval: Duration,
-    /// Whether the view is shown: the sampler then takes full snapshots, otherwise
-    /// only the cheap counters the usage chart needs.
-    shown: Arc<AtomicBool>,
-    control: SamplerControl,
-    _poll: Task<()>,
-}
-
-/// One sample: the usage chart's counters always, the full snapshot while the view
-/// is shown. Timed where it is taken: the UI picks it up up to 200 ms later.
-struct Sample {
-    taken: Instant,
-    usage: MemoryUsage,
-    snapshot: Option<MemorySnapshot>,
 }
 
 impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let interval = cx.global::<Settings>().system_update.interval();
-        // Shown from the start: System is the first screen. The sampler runs as long
-        // as the app does, so the usage chart has the app's whole history; while the
-        // view is hidden it reads only the cheap counters (no process list).
-        let shown = Arc::new(AtomicBool::new(true));
-        let sampler_shown = shown.clone();
-        let (rx, control) = sampler::spawn(
-            "memory-sampler",
-            Schedule::Every(interval),
-            true,
-            MemoryCollector::new,
-            move |collector| {
-                let snapshot = if sampler_shown.load(Ordering::Relaxed) {
-                    Some(collector.snapshot()?)
-                } else {
-                    None
-                };
-                let usage = match &snapshot {
-                    Some(snapshot) => MemoryUsage::from(&snapshot.counters),
-                    None => collector.usage()?,
-                };
-                Ok(Sample {
-                    taken: Instant::now(),
-                    usage,
-                    snapshot,
-                })
-            },
-        );
-        let poll = sampler::forward_latest(cx, rx, |view: &mut Self, sample: Sample| {
-            view.history.push(MemoryUsePoint::new(
-                &sample.usage,
-                sample.taken,
-                view.interval,
-            ));
-            if let Some(snapshot) = sample.snapshot {
-                view.latest = Some(snapshot);
-            }
-        });
+        let data = DataProvider::global(cx).memory.clone();
+        cx.observe(&data, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Settings>(|view, cx| {
-            let interval = cx.global::<Settings>().system_update.interval();
-            if interval != view.interval {
-                view.interval = interval;
-                view.control.set_schedule(Schedule::Every(interval));
+            if let Some(snapshots) = &view.snapshots {
+                snapshots.set_schedule(Schedule::Every(
+                    cx.global::<Settings>().system_update.interval(),
+                ));
             }
         })
         .detach();
-        Self {
-            latest: None,
-            history: MemoryHistory::new(HISTORY_KEEP),
+        let mut view = Self {
+            data,
+            snapshots: None,
             scroll: ScrollState::default(),
             legend_expanded: false,
             selected: None,
             chart_bounds: ChartBounds::default(),
             chart_mouse: None,
-            interval,
-            shown,
-            control,
-            _poll: poll,
-        }
+        };
+        // Shown from the start: System is the first screen.
+        view.set_active(true, cx);
+        view
     }
 
     /// Full snapshots only while the view is shown; on showing it, one at once, so
     /// the bar is not left at the last snapshot from before it was hidden.
-    pub fn set_active(&self, active: bool) {
-        let was = self.shown.swap(active, Ordering::Relaxed);
-        if active && !was {
-            self.control.refresh();
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active == self.snapshots.is_some() {
+            return;
         }
+        self.snapshots = active.then(|| {
+            let every = Schedule::Every(cx.global::<Settings>().system_update.interval());
+            self.data.read(cx).demand_snapshots(every)
+        });
     }
 
     /// The chart sample nearest to `position`; `None` off the chart or in a gap.
-    fn sample_at(&self, position: Point<Pixels>) -> Option<Instant> {
+    fn sample_at(&self, history: &MemoryHistory, position: Point<Pixels>) -> Option<Instant> {
         let age = self.chart_bounds.age_at(position, CHART_PER_PX)?;
-        let target = self.history.points().last()?.at.checked_sub(age)?;
-        self.history.nearest(target).map(|p| p.at)
+        let target = history.points().last()?.at.checked_sub(age)?;
+        history.nearest(target).map(|p| p.at)
     }
 }
 
@@ -281,7 +226,8 @@ fn groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
 
 impl Render for MemoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.latest {
+        let snapshot = self.data.read(cx).snapshot();
+        let content = match &snapshot {
             Some(snapshot) => {
                 let toggle = legend_toggle(self.legend_expanded, cx);
                 let history = history_panel(self, cx);
@@ -414,7 +360,8 @@ fn band_entry((label, color, bytes): (&'static str, Option<u32>, u64)) -> Div {
 /// Installed RAM over the last minutes, stacked: hardware reserved, in use, cache,
 /// free. Hovering shows the values of the nearest sample.
 fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
-    let history = &view.history;
+    let history = view.data.read(cx).history();
+    let history = &*history;
     let points = history.points();
     let Some(latest) = points.last() else {
         return panel().child(heading("RAM Usage"));
@@ -465,7 +412,7 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
 
     let hovered = view
         .chart_mouse
-        .and_then(|mouse| view.sample_at(mouse))
+        .and_then(|mouse| view.sample_at(history, mouse))
         .and_then(|at| points.iter().find(|p| p.at == at));
     let chart = div()
         .id("memory-chart")
@@ -474,9 +421,12 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
         .h(px(HISTORY_HEIGHT))
         .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
             // Re-render only when a different sample comes under the mouse.
-            let before = view.chart_mouse.and_then(|mouse| view.sample_at(mouse));
+            let history = view.data.read(cx).history();
+            let before = view
+                .chart_mouse
+                .and_then(|mouse| view.sample_at(&history, mouse));
             view.chart_mouse = Some(event.position);
-            if view.sample_at(event.position) != before {
+            if view.sample_at(&history, event.position) != before {
                 cx.notify();
             }
         }))

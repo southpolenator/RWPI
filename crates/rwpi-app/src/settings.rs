@@ -10,7 +10,7 @@ use rwpi_collectors::power::PowerSource;
 use rwpi_collectors::working_set::ScanDetail;
 use rwpi_core::attribution::Noticeable;
 
-use crate::sampler::Schedule;
+use crate::provider::Schedule;
 
 const MIB: f64 = (1u64 << 20) as f64;
 

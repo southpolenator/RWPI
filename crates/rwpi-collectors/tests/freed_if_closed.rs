@@ -36,6 +36,7 @@ mod imp {
     use anyhow::{bail, ensure, Context, Result};
     use rwpi_collectors::working_set::WorkingSetCollector;
     use rwpi_core::attribution::{attribute, AppAttribution, Attribution, MemoryUse};
+    use rwpi_core::process_map::ProcessMap;
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::System::Memory::{
@@ -884,13 +885,14 @@ mod imp {
         // classification of every process found unchanged; the helpers are idle
         // (blocked reading stdin), so all of theirs must be reused.
         let mut collector = WorkingSetCollector::new()?;
+        let mut map = ProcessMap::new();
         let mut failures = 0;
         for (pass, reusing) in [
             ("full scan", false),
             ("scan reusing unchanged processes", true),
         ] {
-            let scan = collector.scan()?;
-            let attribution = attribute(&scan);
+            let scan = collector.scan(&mut map)?;
+            let attribution = attribute(&scan, map.apps());
             println!(
                 "\n== {pass}: scanned {} processes ({} reused) in {:.1} s; data size {}; \
                  exact share counts: {}",

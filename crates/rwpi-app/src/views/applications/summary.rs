@@ -10,6 +10,7 @@ use rwpi_core::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu
 use rwpi_core::apps::AppKind;
 use rwpi_core::attribution::Noticeable;
 use rwpi_core::memory::format_bytes;
+use rwpi_core::process_map::ProcessId;
 
 use super::{
     app_header, big_number, cell, exited_row, labeled_toggle, process_label, process_row,
@@ -127,7 +128,9 @@ impl Source<'_> {
     }
 
     fn process_freed(&self, process: usize) -> Option<u64> {
-        let p = self.memory?.process(self.cpu.processes[process].pid)?;
+        let p = self
+            .memory?
+            .process(instance(&self.cpu.processes[process]))?;
         Some(p.freed_if_ended())
     }
 }
@@ -290,12 +293,20 @@ fn app_ram(
         )
 }
 
+/// The process instance a CPU row describes.
+fn instance(p: &ProcessCpu) -> ProcessId {
+    ProcessId {
+        pid: p.pid,
+        create_time: p.create_time,
+    }
+}
+
 /// What ending only `p` frees, from the latest memory scan; "–" as for
 /// applications.
 fn process_ram(memory: Option<&MemoryData>, p: &ProcessCpu, units: Units) -> String {
     memory
         .filter(|_| p.exit.is_none())
-        .and_then(|m| m.process(p.pid))
+        .and_then(|m| m.process(instance(p)))
         .map_or_else(
             || UNKNOWN.to_string(),
             |p| super::memory::process_freed_as(p, |bytes| units.ram(bytes)),

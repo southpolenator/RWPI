@@ -6,7 +6,5 @@ pub mod cpu_period;
 pub mod hash;
 pub mod history;
 pub mod memory;
-pub mod metric;
+pub mod process_map;
 pub mod roles;
-pub mod sample;
-pub mod store;

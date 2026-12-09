@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::apps::{group_processes, AppKind, ProcessInfo, Service};
-use crate::roles::process_roles;
+use crate::apps::{AppKind, ProcessInfo, Service};
+use crate::process_map::AppMap;
 
 /// Cumulative counters of one process, as the system process list reports them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -304,7 +304,8 @@ fn cpu_time(c: &ProcessCounters) -> Duration {
 }
 
 /// What every process used between `previous` and `current`, `interval` apart,
-/// on `logical_processors` processors, including the processes in `exited`.
+/// on `logical_processors` processors, including the processes in `exited`,
+/// grouped into applications by `apps` (which should know every one of them).
 /// Processes and threads are matched by ID and creation time; one started in
 /// between is counted from its start.
 pub fn app_cpu(
@@ -313,6 +314,7 @@ pub fn app_cpu(
     exited: &[ExitedProcess],
     interval: Duration,
     logical_processors: usize,
+    apps: &AppMap,
 ) -> AppsCpu {
     let seconds = interval.as_secs_f64().max(1e-3);
     let capacity = seconds * TICKS_PER_SECOND * logical_processors.max(1) as f64;
@@ -327,15 +329,14 @@ pub fn app_cpu(
         .collect();
     let per_cycle = time_per_cycle(&before, current);
 
-    // Exited processes first: grouping finds parents by PID, and a running
-    // process that reused an exited one's PID must win.
+    // Exited processes first, as listed below.
     let infos: Vec<ProcessInfo> = exited
         .iter()
         .map(|e| e.info.clone())
         .chain(current.processes.iter().map(|p| p.info.clone()))
         .collect();
-    let grouping = group_processes(&infos);
-    let mut roles = process_roles(&infos, &grouping).into_iter();
+    let membership = apps.membership(&infos);
+    let mut roles = membership.roles.into_iter();
 
     let mut processes: Vec<ProcessCpu> = Vec::with_capacity(infos.len());
     for e in exited {
@@ -453,7 +454,7 @@ pub fn app_cpu(
         });
     }
 
-    let apps = grouping
+    let apps = membership
         .groups
         .into_iter()
         .map(|g| {
@@ -596,6 +597,29 @@ pub fn format_cpu_time(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::app_cpu`] grouped by a map of exactly the processes it sees.
+    fn app_cpu(
+        previous: &CpuReading,
+        current: &CpuReading,
+        exited: &[ExitedProcess],
+        interval: Duration,
+        logical_processors: usize,
+    ) -> AppsCpu {
+        let infos: Vec<ProcessInfo> = exited
+            .iter()
+            .map(|e| e.info.clone())
+            .chain(current.processes.iter().map(|p| p.info.clone()))
+            .collect();
+        super::app_cpu(
+            previous,
+            current,
+            exited,
+            interval,
+            logical_processors,
+            &AppMap::of(&infos),
+        )
+    }
 
     const SECOND: u64 = 10_000_000;
 
