@@ -15,7 +15,9 @@ crates/
   rwpi-core/            platform-independent data model
     src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
+    src/cpu.rs            CpuInfo (cores, caches), CpuSample, CpuHistory; format_mhz/uptime/count
     src/hash.rs           FastMap: fast hasher for the page maps
+    src/history.rs        History: chart time series with gaps (RAM Usage, CPU)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/metric.rs         MetricKind – identifiers of tracked metrics
@@ -30,7 +32,9 @@ crates/
     src/process.rs        system process list (NtQuerySystemInformation)
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
-    src/cpu.rs, disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
+    src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
+    src/pdh.rs            shared PDH query helpers
+    src/disk.rs, network.rs, gpu.rs, etw.rs  (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
@@ -40,7 +44,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, memory, applications; processes, disk, network are stubs); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, applications; processes, disk, network are stubs); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -86,7 +90,7 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, RAM; later CPU, Disk, …). An area
+  The toolbar has one tab per area (Overview, CPU, RAM; later Disk, …). An area
   with drill-down views shows them in a strip under the toolbar, centred under the
   area's tab (snapped inside the window near its edges). Hovering the tab of another
   area pops up that area's views in exactly the place its strip would be, so the
@@ -163,6 +167,10 @@ view and collector follows these rules (the current mechanism is described under
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
   `GetPerformanceInfo`, ~60 µs), not the process list; measured on Overview, the app
   used ~14 ms of CPU per second with it, as without.
+- Deliberate exception: the CPU view's sampler likewise keeps running while the
+  view is hidden, so its charts have the app's whole history. Hidden, it reads only
+  the per-processor loads (`CpuCollector::usage`: three PDH counter arrays, ~0.23 ms
+  of CPU), not speeds or process counts (a full sample ~1.2 ms).
 
 ## Key technical decisions
 
@@ -266,6 +274,42 @@ file query and parsing next to nothing. Opening the PDH query takes ~420 ms, so 
 first sample arrives ~0.4 s after the view opens. With the view shown at the normal
 speed the app uses ~20 ms of CPU per second against ~15 ms on Overview: ~4 ms
 sampling, ~1 ms rendering.
+
+### CPU data sources
+
+The CPU view (single page, toolbar tab "CPU") needs no elevation.
+
+| Data | Source |
+|------|--------|
+| Name | registry `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString` |
+| Sockets, cores (with efficiency class: P/E cores of hybrid CPUs), logical processors, NUMA nodes, caches | `GetLogicalProcessorInformationEx(RelationAll)` |
+| Utilization, total and per logical processor | PDH `\Processor Information(*)\% Processor Utility`, as Task Manager (work relative to nominal speed, capped at 100 %) |
+| Kernel part of it | utilization × `% Privileged Time` / `% Processor Time` of the same instance; `% Privileged Utility` does not split the utility consistently (measured 16 of 19 % against 4.7 of 10.8 % by time) |
+| Base and current speed | `Processor Frequency` (nominal) × `% Processor Performance` (uncapped, above 100 % in turbo), total and per logical processor |
+| Processes, threads, handles | `GetPerformanceInfo` |
+| Up time | `GetTickCount64` (includes time asleep) |
+
+PDH instances are named `group,number` (`_Total` and `group,_Total` are totals),
+so processors beyond 64 (several processor groups) are included. Logical
+processors are numbered 0… in (group, number) order, as in Task Manager.
+
+Rates are computed between two collections: over the time since the previous
+sample, or, when that is longer than 10 s (sampling was paused) or shorter than
+200 ms (the first sample), over a fresh 200 ms span the collector waits out once.
+PDH now and then cannot compute a rate (`PDH_CALC_NEGATIVE_DENOMINATOR`; seen in
+8 of 600 reads 50 ms apart); such a sample is measured once more over a fresh span.
+The sampler runs as long as the app does, at Settings › Refresh › CPU: update
+speed (as the System view's): full samples while the view is shown, only the
+charts' loads otherwise (see "Battery and CPU use"). `core::history::History` is
+shared with the RAM Usage chart.
+
+Context switches/s were left out: `\System\Context Switches/sec` makes PDH collect
+the whole `System` object, ~5–10 ms per sample.
+
+Cost, release build (8 logical processors): opening the PDH query ~0.54 s, once,
+on the sampler thread; `cpu_info` ~0.1 ms, once; a sample ~0.4–2.5 ms (typically
+~1 ms), loads only ~0.23 ms. With the view shown at the normal speed the app used
+~15 ms of CPU per second, as on Overview.
 
 ### Per-application attribution
 
@@ -526,8 +570,8 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), RAM › System and RAM › Applications views with live
-data. Not yet: other collectors, `Store` wiring and history charts beyond the System view's, Shared modules
+Overview (Windows version), CPU, RAM › System and RAM › Applications views with live
+data. Not yet: other collectors, `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do

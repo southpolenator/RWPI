@@ -174,6 +174,18 @@ impl SettingsDialog {
                 "Memory counters are cheap to read; the view samples only while it is \
                  shown. One pixel of its chart is half a second, the fastest speed.",
             ))
+            .child(heading("CPU: update speed"))
+            .child(row(
+                "Update every",
+                self.choices(cx, "cpu-update", settings.cpu_update, |s, v| {
+                    s.cpu_update = v
+                }),
+            ))
+            .child(muted(
+                "Processor counters are cheap to read. The charts are sampled even \
+                 while the view is hidden (about 0.2 ms each time), so they show the \
+                 app's whole history; speeds and process counts only while it is shown.",
+            ))
             .child(heading("Applications: refresh"))
             .child(muted(
                 "A scan reads every process's memory pages, which costs CPU time and \

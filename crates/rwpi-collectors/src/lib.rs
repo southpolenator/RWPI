@@ -8,6 +8,8 @@ pub mod gpu;
 mod identity;
 pub mod memory;
 pub mod network;
+#[cfg(windows)]
+mod pdh;
 pub mod power;
 pub mod process;
 pub mod system;

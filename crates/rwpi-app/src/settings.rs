@@ -23,6 +23,7 @@ const RECHECK_KEY: &str = "applications_recheck";
 const MATCHING_KEY: &str = "applications_shared_matching";
 const BREAKDOWN_KEY: &str = "applications_content_breakdown";
 const SYSTEM_UPDATE_KEY: &str = "system_update";
+const CPU_UPDATE_KEY: &str = "cpu_update";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -77,7 +78,7 @@ impl RefreshInterval {
     }
 }
 
-/// How often the System view samples, as Task Manager's update speeds.
+/// How often the System and CPU views sample, as Task Manager's update speeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSpeed {
     High,
@@ -254,6 +255,7 @@ pub struct Settings {
     pub shared_matching: SharedMatching,
     pub content_breakdown: ContentBreakdown,
     pub system_update: UpdateSpeed,
+    pub cpu_update: UpdateSpeed,
 }
 
 impl Default for Settings {
@@ -268,6 +270,7 @@ impl Default for Settings {
             shared_matching: SharedMatching::Contents,
             content_breakdown: ContentBreakdown::On,
             system_update: UpdateSpeed::Normal,
+            cpu_update: UpdateSpeed::Normal,
         }
     }
 }
@@ -337,6 +340,7 @@ impl Settings {
                 (MATCHING_KEY, _) => parse_into(&mut settings.shared_matching, value),
                 (BREAKDOWN_KEY, _) => parse_into(&mut settings.content_breakdown, value),
                 (SYSTEM_UPDATE_KEY, _) => parse_into(&mut settings.system_update, value),
+                (CPU_UPDATE_KEY, _) => parse_into(&mut settings.cpu_update, value),
                 _ => {}
             }
         }
@@ -357,7 +361,8 @@ impl Settings {
              {RECHECK_KEY} = {}\n\
              {MATCHING_KEY} = {}\n\
              {BREAKDOWN_KEY} = {}\n\
-             {SYSTEM_UPDATE_KEY} = {}\n",
+             {SYSTEM_UPDATE_KEY} = {}\n\
+             {CPU_UPDATE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -371,6 +376,7 @@ impl Settings {
             self.shared_matching.key(),
             self.content_breakdown.key(),
             self.system_update.key(),
+            self.cpu_update.key(),
         )
     }
 }
@@ -404,6 +410,7 @@ mod tests {
             shared_matching: SharedMatching::SizeOnly,
             content_breakdown: ContentBreakdown::Off,
             system_update: UpdateSpeed::High,
+            cpu_update: UpdateSpeed::Low,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {

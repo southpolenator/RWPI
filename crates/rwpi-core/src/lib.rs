@@ -1,6 +1,8 @@
 pub mod apps;
 pub mod attribution;
+pub mod cpu;
 pub mod hash;
+pub mod history;
 pub mod memory;
 pub mod metric;
 pub mod roles;

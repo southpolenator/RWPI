@@ -6,6 +6,8 @@
 //! `NtQuerySystemInformation(SystemProcessInformation)`, which needs no process handles.
 
 #[cfg(windows)]
+pub(crate) use imp::performance_info;
+#[cfg(windows)]
 pub use imp::MemoryCollector;
 #[cfg(not(windows))]
 pub use stub::MemoryCollector;
@@ -14,7 +16,7 @@ pub use stub::MemoryCollector;
 mod imp {
     use std::{ffi::c_void, mem::size_of, ptr};
 
-    use anyhow::{bail, Context};
+    use anyhow::Context;
     use rwpi_core::apps::is_kernel_process;
     use rwpi_core::memory::{
         CompressionStats, MemoryCounters, MemorySnapshot, MemoryUsage, PageFileUsage,
@@ -25,14 +27,11 @@ mod imp {
         NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
     };
     use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
-    use windows::Win32::System::Performance::{
-        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-        PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
-        PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY,
-    };
+    use windows::Win32::System::Performance::PDH_HCOUNTER;
     use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
 
+    use crate::pdh::{self, read_double, read_large};
     use crate::process::{ProcessEntry, ProcessLister, COMPRESSION_PROCESS};
 
     /// Byte-valued PDH counters, in the order they are destructured in `snapshot`.
@@ -150,7 +149,7 @@ mod imp {
     }
 
     struct PdhQuery {
-        query: PDH_HQUERY,
+        query: pdh::Query,
         bytes: [PDH_HCOUNTER; BYTE_COUNTERS.len()],
         page_reads: PDH_HCOUNTER,
         pages_written: PDH_HCOUNTER,
@@ -158,81 +157,25 @@ mod imp {
 
     impl PdhQuery {
         fn open() -> anyhow::Result<Self> {
-            let mut query = PDH_HQUERY::default();
-            // SAFETY: `query` is a valid out-pointer; a null data source means live data.
-            pdh_ok(unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) })
-                .context("PdhOpenQuery")?;
-            // From here on `Drop` closes the query (and its counters) on any error.
-            let mut this = Self {
-                query,
-                bytes: [PDH_HCOUNTER::default(); BYTE_COUNTERS.len()],
-                page_reads: PDH_HCOUNTER::default(),
-                pages_written: PDH_HCOUNTER::default(),
-            };
-            for (slot, path) in this.bytes.iter_mut().zip(BYTE_COUNTERS) {
-                *slot = add_counter(query, path)?;
+            let query = pdh::Query::open()?;
+            let mut bytes = [PDH_HCOUNTER::default(); BYTE_COUNTERS.len()];
+            for (slot, path) in bytes.iter_mut().zip(BYTE_COUNTERS) {
+                *slot = query.add(path)?;
             }
-            this.page_reads = add_counter(query, PAGE_READS)?;
-            this.pages_written = add_counter(query, PAGES_WRITTEN)?;
-            Ok(this)
+            Ok(Self {
+                bytes,
+                page_reads: query.add(PAGE_READS)?,
+                pages_written: query.add(PAGES_WRITTEN)?,
+                query,
+            })
         }
 
         fn collect(&self) -> anyhow::Result<()> {
-            // SAFETY: `self.query` is an open query handle owned by `self`.
-            pdh_ok(unsafe { PdhCollectQueryData(self.query) }).context("PdhCollectQueryData")
+            self.query.collect()
         }
     }
 
-    impl Drop for PdhQuery {
-        fn drop(&mut self) {
-            // SAFETY: `self.query` is open and not used after this point.
-            unsafe { PdhCloseQuery(self.query) };
-        }
-    }
-
-    fn add_counter(query: PDH_HQUERY, path: PCWSTR) -> anyhow::Result<PDH_HCOUNTER> {
-        let mut counter = PDH_HCOUNTER::default();
-        // SAFETY: `query` is open, `path` is a static NUL-terminated string and
-        // `counter` is a valid out-pointer.
-        pdh_ok(unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) }).with_context(
-            // SAFETY: `path` comes from `w!`, a valid NUL-terminated UTF-16 literal.
-            || format!("PdhAddEnglishCounter({})", unsafe { path.display() }),
-        )?;
-        Ok(counter)
-    }
-
-    fn pdh_ok(status: u32) -> anyhow::Result<()> {
-        if status == 0 {
-            Ok(())
-        } else {
-            bail!("PDH error {status:#010x}")
-        }
-    }
-
-    fn formatted(counter: PDH_HCOUNTER, format: PDH_FMT) -> anyhow::Result<PDH_FMT_COUNTERVALUE> {
-        let mut value = PDH_FMT_COUNTERVALUE::default();
-        // SAFETY: `counter` belongs to an open query and `value` is a valid out-pointer.
-        pdh_ok(unsafe { PdhGetFormattedCounterValue(counter, format, None, &mut value) })?;
-        if value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA {
-            bail!("PDH counter status {:#010x}", value.CStatus);
-        }
-        Ok(value)
-    }
-
-    fn read_large(counter: PDH_HCOUNTER) -> anyhow::Result<u64> {
-        let value = formatted(counter, PDH_FMT_LARGE)?;
-        // SAFETY: PDH_FMT_LARGE was requested, so `largeValue` is the initialized field.
-        Ok(unsafe { value.Anonymous.largeValue }.max(0) as u64)
-    }
-
-    /// `None` while the rate cannot be computed yet (or the counter is unavailable).
-    fn read_double(counter: PDH_HCOUNTER) -> Option<f64> {
-        let value = formatted(counter, PDH_FMT_DOUBLE).ok()?;
-        // SAFETY: PDH_FMT_DOUBLE was requested, so `doubleValue` is the initialized field.
-        Some(unsafe { value.Anonymous.doubleValue })
-    }
-
-    fn performance_info() -> anyhow::Result<PERFORMANCE_INFORMATION> {
+    pub(crate) fn performance_info() -> anyhow::Result<PERFORMANCE_INFORMATION> {
         let mut info = PERFORMANCE_INFORMATION::default();
         // SAFETY: `info` is a valid, writable PERFORMANCE_INFORMATION of the given size.
         unsafe { GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) }

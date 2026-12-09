@@ -12,7 +12,7 @@ use rwpi_collectors::elevation::{
 };
 
 use crate::{
-    assets::{Assets, MEMORY_ICON, OVERVIEW_ICON, SETTINGS_ICON},
+    assets::{Assets, CPU_ICON, MEMORY_ICON, OVERVIEW_ICON, SETTINGS_ICON},
     components::{
         toolbar::{
             admin_indicator, area_tab, icon_button, spacer, toolbar, view_strip, views_group,
@@ -25,6 +25,7 @@ use crate::{
     theme,
     views::{
         applications::{ApplicationsView, RestartElevated},
+        cpu::CpuView,
         memory::MemoryView,
         overview::OverviewView,
         settings::{Dismissed, SettingsDialog},
@@ -112,15 +113,17 @@ pub fn run(restore: Restore) -> Option<Handoff> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Area {
     Overview,
+    Cpu,
     Memory,
 }
 
 impl Area {
-    const ALL: [Area; 2] = [Area::Overview, Area::Memory];
+    const ALL: [Area; 3] = [Area::Overview, Area::Cpu, Area::Memory];
 
     fn label(self) -> &'static str {
         match self {
             Area::Overview => "Overview",
+            Area::Cpu => "CPU",
             Area::Memory => "RAM",
         }
     }
@@ -128,6 +131,7 @@ impl Area {
     fn icon(self) -> &'static str {
         match self {
             Area::Overview => OVERVIEW_ICON,
+            Area::Cpu => CPU_ICON,
             Area::Memory => MEMORY_ICON,
         }
     }
@@ -135,7 +139,7 @@ impl Area {
     /// Drill-down views; empty for areas that are a single page.
     fn screens(self) -> &'static [Screen] {
         match self {
-            Area::Overview => &[],
+            Area::Overview | Area::Cpu => &[],
             Area::Memory => &[Screen::MemorySystem, Screen::MemoryApplications],
         }
     }
@@ -143,6 +147,7 @@ impl Area {
     fn default_screen(self) -> Screen {
         match self {
             Area::Overview => Screen::Overview,
+            Area::Cpu => Screen::Cpu,
             Area::Memory => Screen::MemorySystem,
         }
     }
@@ -151,6 +156,7 @@ impl Area {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Overview,
+    Cpu,
     MemorySystem,
     MemoryApplications,
 }
@@ -159,6 +165,7 @@ impl Screen {
     fn area(self) -> Area {
         match self {
             Screen::Overview => Area::Overview,
+            Screen::Cpu => Area::Cpu,
             Screen::MemorySystem | Screen::MemoryApplications => Area::Memory,
         }
     }
@@ -166,13 +173,15 @@ impl Screen {
     fn label(self) -> &'static str {
         match self {
             Screen::Overview => "Overview",
+            Screen::Cpu => "CPU",
             Screen::MemorySystem => "System",
             Screen::MemoryApplications => "Applications",
         }
     }
 
-    const ALL: [Screen; 3] = [
+    const ALL: [Screen; 4] = [
         Screen::Overview,
+        Screen::Cpu,
         Screen::MemorySystem,
         Screen::MemoryApplications,
     ];
@@ -181,6 +190,7 @@ impl Screen {
     fn id(self) -> &'static str {
         match self {
             Screen::Overview => "overview",
+            Screen::Cpu => "cpu",
             Screen::MemorySystem => "memory-system",
             Screen::MemoryApplications => "memory-applications",
         }
@@ -203,6 +213,7 @@ struct RootView {
     menu_area: Option<Area>,
     menu_hovered: bool,
     overview: Entity<OverviewView>,
+    cpu: Entity<CpuView>,
     memory: Entity<MemoryView>,
     applications: Entity<ApplicationsView>,
     elevated: bool,
@@ -235,6 +246,7 @@ impl RootView {
             menu_area: None,
             menu_hovered: false,
             overview: cx.new(|_| OverviewView::new()),
+            cpu: cx.new(CpuView::new),
             memory: cx.new(MemoryView::new),
             applications,
             elevated: elevation::is_elevated(),
@@ -262,6 +274,7 @@ impl RootView {
         self.memory
             .read(cx)
             .set_active(screen == Screen::MemorySystem);
+        self.cpu.read(cx).set_active(screen == Screen::Cpu);
         cx.notify();
     }
 
@@ -287,6 +300,7 @@ impl RootView {
     fn active_view(&self) -> AnyElement {
         match self.screen {
             Screen::Overview => self.overview.clone().into_any_element(),
+            Screen::Cpu => self.cpu.clone().into_any_element(),
             Screen::MemorySystem => self.memory.clone().into_any_element(),
             Screen::MemoryApplications => self.applications.clone().into_any_element(),
         }
@@ -373,6 +387,7 @@ impl RootView {
                             // Stop sampling; the views go with the window.
                             this.applications.read(cx).set_active(false);
                             this.memory.read(cx).set_active(false);
+                            this.cpu.read(cx).set_active(false);
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {

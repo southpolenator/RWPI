@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::history::{History, Timed};
+
 /// System-wide memory counters, all in bytes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MemoryCounters {
@@ -323,63 +325,18 @@ impl From<&MemoryCounters> for MemoryUsage {
     }
 }
 
-/// Memory use over the last `span`, oldest first. Gaps mark time without samples.
-#[derive(Debug, Clone)]
-pub struct MemoryHistory {
-    span: Duration,
-    points: Vec<MemoryUsePoint>,
-}
-
-impl MemoryHistory {
-    pub fn new(span: Duration) -> Self {
-        Self {
-            span,
-            points: Vec::new(),
-        }
+impl Timed for MemoryUsePoint {
+    fn at(&self) -> Instant {
+        self.at
     }
 
-    pub fn span(&self) -> Duration {
-        self.span
-    }
-
-    /// Appends a point and drops those older than `span` before it, except the last
-    /// of them, so a chart of the span starts at its left edge.
-    pub fn push(&mut self, point: MemoryUsePoint) {
-        if let Some(cutoff) = point.at.checked_sub(self.span) {
-            let older = self.points.partition_point(|p| p.at < cutoff);
-            self.points.drain(..older.saturating_sub(1));
-        }
-        self.points.push(point);
-    }
-
-    pub fn points(&self) -> &[MemoryUsePoint] {
-        &self.points
-    }
-
-    /// Runs of consecutive points; a run ends where samples are further apart than
-    /// [`GAP_INTERVALS`] sampling intervals (the view was hidden, or the UI was too
-    /// busy to take them). A chart draws each run separately, so gaps stay empty.
-    pub fn runs(&self) -> impl Iterator<Item = &[MemoryUsePoint]> {
-        self.points.chunk_by(|a, b| !is_gap(a, b))
-    }
-
-    /// The point nearest to `at`, unless that is in a gap.
-    pub fn nearest(&self, at: Instant) -> Option<&MemoryUsePoint> {
-        let distance = |p: &MemoryUsePoint| {
-            p.at.saturating_duration_since(at)
-                .max(at.saturating_duration_since(p.at))
-        };
-        let nearest = self.points.iter().min_by_key(|p| distance(p))?;
-        (distance(nearest) <= nearest.interval * GAP_INTERVALS / 2).then_some(nearest)
+    fn interval(&self) -> Duration {
+        self.interval
     }
 }
 
-/// Samples further apart than this many sampling intervals leave a gap.
-pub const GAP_INTERVALS: u32 = 3;
-
-fn is_gap(a: &MemoryUsePoint, b: &MemoryUsePoint) -> bool {
-    b.at.saturating_duration_since(a.at) > a.interval.max(b.interval) * GAP_INTERVALS
-}
+/// Memory use over the last minutes, oldest first.
+pub type MemoryHistory = History<MemoryUsePoint>;
 
 /// Formats a byte count with binary units, e.g. `16.2 GB`, `412 MB`.
 pub fn format_bytes(bytes: u64) -> String {
