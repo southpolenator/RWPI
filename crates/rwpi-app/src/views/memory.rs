@@ -71,7 +71,8 @@ impl MemoryView {
             }
         })
         .detach();
-        let mut view = Self {
+        // Hidden until `RootView::show` shows it.
+        Self {
             data,
             snapshots: None,
             scroll: ScrollState::default(),
@@ -79,10 +80,7 @@ impl MemoryView {
             selected: None,
             chart_bounds: ChartBounds::default(),
             chart_mouse: None,
-        };
-        // Shown from the start: System is the first screen.
-        view.set_active(true, cx);
-        view
+        }
     }
 
     /// Full snapshots only while the view is shown; on showing it, one at once, so

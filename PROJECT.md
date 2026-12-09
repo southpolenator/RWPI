@@ -125,7 +125,8 @@ CPU tab's total load are the same readings.
   "Windows Performance Insights".
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Applications; later Disk,
-  …); RAM shows the System view. Applications has three views: Summary (RAM freed
+  …); RAM shows the System view. The app opens on Overview (an elevated restart
+  on the screen it was restarted from). Applications has three views: Summary (RAM freed
   if closed and CPU per application), CPU and Memory; the other areas are single
   pages (the strip under the toolbar costs height). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,

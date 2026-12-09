@@ -290,7 +290,7 @@ impl RootView {
         })
         .detach();
         let mut this = Self {
-            screen: Screen::Memory,
+            screen: Screen::Overview,
             last_screens: Vec::new(),
             hovered_area: None,
             menu_area: None,
@@ -304,9 +304,8 @@ impl RootView {
             settings: None,
             handoff,
         };
-        if let Some(screen) = screen {
-            this.show(screen, cx);
-        }
+        // Overview first, unless an elevated restart carries on from another screen.
+        this.show(screen.unwrap_or(Screen::Overview), cx);
         this
     }
 
