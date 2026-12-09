@@ -121,7 +121,7 @@ impl Area {
     fn label(self) -> &'static str {
         match self {
             Area::Overview => "Overview",
-            Area::Memory => "Memory",
+            Area::Memory => "RAM",
         }
     }
 

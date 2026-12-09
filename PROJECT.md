@@ -44,7 +44,7 @@ crates/
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
-    src/components/       reusable widgets (toolbar, tooltip, scrollbar, widgets: panel/tile/heading/segmented helpers; chart stub)
+    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading/segmented helpers)
 ```
 
 ## Architecture
@@ -86,7 +86,7 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, Memory; later CPU, Disk, …). An area
+  The toolbar has one tab per area (Overview, RAM; later CPU, Disk, …). An area
   with drill-down views shows them in a strip under the toolbar, centred under the
   area's tab (snapped inside the window near its edges). Hovering the tab of another
   area pops up that area's views in exactly the place its strip would be, so the
@@ -133,7 +133,8 @@ view and collector follows these rules (the current mechanism is described under
   `ReadProcessMemory`, UI Automation, walking many objects) gets a configurable
   schedule in Settings, follows the on-battery policy (manual only by default, like
   `Settings::applications_schedule`) and has a refresh button in its view. Cheap
-  counters (PDH, `SystemProcessInformation`) may sample every second while visible.
+  counters (PDH, `SystemProcessInformation`) may sample every second while visible
+  (faster only when the user picks it, like the System view's High speed).
 - **Do not redo unchanged work.** Cache results across samples, keyed by process
   instance (PID and creation time), and reuse them only when a cheap signal proves
   nothing changed (as the working-set scan does with page-fault counts and entry
@@ -197,9 +198,10 @@ No elevation is needed for the system memory view.
 
 | Data | Source |
 |------|--------|
-| Free, modified, standby (3 priority groups), pools, driver/code/cache resident | PDH `\Memory\*` counters via `PdhAddEnglishCounterW` (locale-independent names) |
+| Free, modified, standby (3 priority groups), pools, driver/code/cache resident, pages written | PDH `\Memory\*` counters via `PdhAddEnglishCounterW` (locale-independent names) |
 | Total RAM, commit | `GetPerformanceInfo`; installed RAM via `GetPhysicallyInstalledSystemMemory` |
-| Per-process private / full working set, private commit; compression store | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process |
+| Per-process private / full working set, private commit; compression store in RAM; kernel processes | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process; kernel processes as in `apps::is_kernel_process` |
+| Compression store contents (data compressed, compressed size) | `NtQuerySystemInformation(SystemStoreInformation)` (class 109), `MemCompressionInfoRequest` version 3; undocumented, layout from System Informer's phnt; works unelevated |
 | Page file size, in use, peak | `NtQuerySystemInformation(SystemPageFileInformation)` (class 18, hand-declared layout) |
 
 Private commit is memory promised to a process, not page-file use. Windows exposes no
@@ -210,7 +212,46 @@ compressed and paged-out pages.
 `MemorySnapshot::breakdown` fills categories in a fixed order, clamped so they sum
 to total RAM; "Shared & other" is the remainder (shared images, mapped files, page
 tables, driver-locked memory). Splitting it further needs per-page working-set data
-(see below).
+(see below). The System view groups the categories:
+
+- **In use**: processes (private working sets of user-mode processes), shared
+  & other, kernel & drivers (pools, drivers, kernel code and the private working
+  sets of kernel processes: System, Registry, Secure System), the active system
+  file cache (in the system working set, so in use until trimmed to standby),
+  compression store.
+- **Cache**: modified, standby.
+- **Free**.
+
+In use and cache match Task Manager's "In use" and "Cached".
+
+The bar labels each segment with the first of "type size (share)", "size (share)"
+and "size" that fits its width, measured when the segment paints. Clicking a
+segment or legend entry shows that category's box (its parts and what it holds;
+the compression store and modified list have their own panels) between the bar and
+the chart; one box at a time, clicking again hides it. The Commit panel is always
+below the chart. The RAM Usage chart stacks installed RAM: hardware reserved, in use, cache, free
+(`MemoryHistory`, `components::chart::stacked_area`). One (logical) pixel is half a
+second, the fastest update speed, whatever speed is set, so a wider window shows
+more history; an hour is kept. It holds only samples taken while the view is
+visible: a pause of more than three sampling intervals is a gap. The history is
+kept in memory, not saved. Samples are timed on the sampler thread. Hovering the
+chart marks the nearest sample and shows its time (to the millisecond) and values
+(the chart records where it was painted, `ChartBounds`; the view re-renders only when the hovered sample changes). The chart's legend repeats the
+latest values, so in a narrow window it is dropped instead of wrapped.
+
+The kernel's own memory (pools, drivers, file cache) is in no process's working
+set, so the Applications view's Kernel filter, which lists kernel processes, shows
+far less than "Kernel & drivers".
+
+The compression store's working set is the part in RAM. Windows reports the data
+compressed into the whole store and its compressed size; their ratio, applied to
+the working set, estimates the data held in RAM and the RAM saved (as Task Manager
+and System Informer do). Compressed size minus working set is the part written to
+the page file (it matched page file in use within 1 % when measured). Pages
+written comes from `Pages Output/sec` (pages, not write operations) and counts
+only writes to disk, not to the store.
+
+Cost, release build: a System sample takes ~4 ms; the store query ~3 µs.
 
 ### Per-application attribution
 
@@ -369,7 +410,8 @@ Samplers (`sampler.rs`) sleep on a condition variable until a sample is due or
 their control changes (pause, schedule, refresh request), so a paused or manual
 sampler does not wake up at all; the interval runs from the start of a sample.
 The first sample is taken as soon as a sampler is active, even when manual, so a
-view is never empty. The System view samples every second, only while visible.
+view is never empty. The System view samples only while visible, at the update
+speed set in Settings (as Task Manager: high 0.5 s, normal 1 s by default, low 4 s).
 The UI still checks each sampler's channel every 200 ms (`forward_latest`).
 
 ### Applications, services, Windows, kernel
@@ -456,6 +498,22 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), Memory › System and Memory › Applications views with live
-data. Not yet: other collectors, `Store` wiring and history charts, Shared modules
+Overview (Windows version), RAM › System and RAM › Applications views with live
+data. Not yet: other collectors, `Store` wiring and history charts beyond the System view's, Shared modules
 and per-process memory views.
+
+### To do
+
+- **RAM › Pools view**: paged and non-paged pool by pool tag, from
+  `NtQuerySystemInformation(SystemPoolTagInformation)` (class 22, as `poolmon`).
+  Open questions: whether it works unelevated; tags are 4-letter codes Windows ships
+  no descriptions for (`pooltag.txt` is in the WDK), so it needs a built-in table of
+  common tags; figures are bytes allocated, not resident, so paged-pool tags add up
+  to more than "Paged pool (resident)" and the view must say so. Reachable from the
+  System view's Kernel & drivers box.
+- **RAM › Drivers view**: loaded kernel drivers from
+  `NtQuerySystemInformation(SystemModuleInformation)` (class 11): name, path, image
+  size, with file version details as in `identity.rs`. Resident memory per driver
+  is not exposed to user mode, so sizes are image sizes and do not add up to the
+  System view's "Drivers"; the view must say so. Reachable from the Kernel & drivers
+  box.

@@ -22,6 +22,7 @@ const ON_BATTERY_KEY: &str = "applications_on_battery";
 const RECHECK_KEY: &str = "applications_recheck";
 const MATCHING_KEY: &str = "applications_shared_matching";
 const BREAKDOWN_KEY: &str = "applications_content_breakdown";
+const SYSTEM_UPDATE_KEY: &str = "system_update";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -72,6 +73,47 @@ impl RefreshInterval {
             Self::Seconds15 => Schedule::Every(Duration::from_secs(15)),
             Self::Minute => Schedule::Every(Duration::from_secs(60)),
             Self::Manual => Schedule::Manual,
+        }
+    }
+}
+
+/// How often the System view samples, as Task Manager's update speeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSpeed {
+    High,
+    Normal,
+    Low,
+}
+
+impl Choice for UpdateSpeed {
+    const ALL: &'static [Self] = &[Self::High, Self::Normal, Self::Low];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::High => "High (0.5 s)",
+            Self::Normal => "Normal (1 s)",
+            Self::Low => "Low (4 s)",
+        }
+    }
+}
+
+impl UpdateSpeed {
+    /// The shortest interval of any speed: one pixel of the System view's chart.
+    pub const FASTEST: Duration = Duration::from_millis(500);
+
+    pub fn interval(self) -> Duration {
+        match self {
+            Self::High => Self::FASTEST,
+            Self::Normal => Duration::from_secs(1),
+            Self::Low => Duration::from_secs(4),
         }
     }
 }
@@ -211,6 +253,7 @@ pub struct Settings {
     pub recheck: Recheck,
     pub shared_matching: SharedMatching,
     pub content_breakdown: ContentBreakdown,
+    pub system_update: UpdateSpeed,
 }
 
 impl Default for Settings {
@@ -224,6 +267,7 @@ impl Default for Settings {
             recheck: Recheck::Never,
             shared_matching: SharedMatching::Contents,
             content_breakdown: ContentBreakdown::On,
+            system_update: UpdateSpeed::Normal,
         }
     }
 }
@@ -292,6 +336,7 @@ impl Settings {
                 (RECHECK_KEY, _) => parse_into(&mut settings.recheck, value),
                 (MATCHING_KEY, _) => parse_into(&mut settings.shared_matching, value),
                 (BREAKDOWN_KEY, _) => parse_into(&mut settings.content_breakdown, value),
+                (SYSTEM_UPDATE_KEY, _) => parse_into(&mut settings.system_update, value),
                 _ => {}
             }
         }
@@ -311,7 +356,8 @@ impl Settings {
              {ON_BATTERY_KEY} = {}\n\
              {RECHECK_KEY} = {}\n\
              {MATCHING_KEY} = {}\n\
-             {BREAKDOWN_KEY} = {}\n",
+             {BREAKDOWN_KEY} = {}\n\
+             {SYSTEM_UPDATE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -324,6 +370,7 @@ impl Settings {
             self.recheck.key(),
             self.shared_matching.key(),
             self.content_breakdown.key(),
+            self.system_update.key(),
         )
     }
 }
@@ -356,6 +403,7 @@ mod tests {
             recheck: Recheck::TenMinutes,
             shared_matching: SharedMatching::SizeOnly,
             content_breakdown: ContentBreakdown::Off,
+            system_update: UpdateSpeed::High,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -386,6 +434,7 @@ mod tests {
         check::<Recheck>();
         check::<SharedMatching>();
         check::<ContentBreakdown>();
+        check::<UpdateSpeed>();
     }
 
     #[test]

@@ -12,10 +12,11 @@ pub use stub::MemoryCollector;
 
 #[cfg(windows)]
 mod imp {
-    use std::{mem::size_of, ptr};
+    use std::{ffi::c_void, mem::size_of, ptr};
 
     use anyhow::{bail, Context};
-    use rwpi_core::memory::{MemoryCounters, MemorySnapshot, PageFileUsage};
+    use rwpi_core::apps::is_kernel_process;
+    use rwpi_core::memory::{CompressionStats, MemoryCounters, MemorySnapshot, PageFileUsage};
     use tracing::debug;
     use windows::core::{w, PCWSTR};
     use windows::Wdk::System::SystemInformation::{
@@ -30,7 +31,7 @@ mod imp {
     use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
 
-    use crate::process::{ProcessLister, COMPRESSION_PROCESS};
+    use crate::process::{ProcessEntry, ProcessLister, COMPRESSION_PROCESS};
 
     /// Byte-valued PDH counters, in the order they are destructured in `snapshot`.
     const BYTE_COUNTERS: [PCWSTR; 10] = [
@@ -46,6 +47,8 @@ mod imp {
         w!("\\Memory\\Free & Zero Page List Bytes"),
     ];
     const PAGE_READS: PCWSTR = w!("\\Memory\\Page Reads/sec");
+    /// Pages, not write operations (`Page Writes/sec`), so the rate converts to bytes.
+    const PAGES_WRITTEN: PCWSTR = w!("\\Memory\\Pages Output/sec");
 
     pub struct MemoryCollector {
         pdh: PdhQuery,
@@ -74,13 +77,23 @@ mod imp {
 
             let perf = performance_info()?;
             let page = perf.PageSize as u64;
-            let mut processes = self.processes.list()?;
-            // The compression store is reported as a process but is system memory.
-            let compression_store = processes
-                .iter()
-                .position(|p| p.name == COMPRESSION_PROCESS)
-                .map(|i| processes.swap_remove(i).working_set)
-                .unwrap_or(0);
+            // The compression store and kernel processes are reported as processes
+            // but are system memory.
+            let mut compression_store = 0;
+            let mut processes = Vec::new();
+            let mut kernel_processes = Vec::new();
+            for ProcessEntry {
+                memory, parent_pid, ..
+            } in self.processes.entries()?
+            {
+                if !is_kernel_process(memory.pid, parent_pid, &memory.name) {
+                    processes.push(memory);
+                } else if memory.name == COMPRESSION_PROCESS {
+                    compression_store = memory.working_set;
+                } else {
+                    kernel_processes.push(memory);
+                }
+            }
 
             Ok(MemorySnapshot {
                 counters: MemoryCounters {
@@ -97,6 +110,9 @@ mod imp {
                     system_code_resident,
                     system_cache_resident,
                     compression_store,
+                    compression: compression_stats()
+                        .inspect_err(|e| debug!("compression store contents unavailable: {e:#}"))
+                        .ok(),
                     commit_total: perf.CommitTotal as u64 * page,
                     commit_limit: perf.CommitLimit as u64 * page,
                     commit_peak: perf.CommitPeak as u64 * page,
@@ -104,8 +120,11 @@ mod imp {
                         .inspect_err(|e| debug!("page file usage unavailable: {e:#}"))
                         .ok(),
                     page_reads_per_sec: read_double(self.pdh.page_reads),
+                    bytes_written_per_sec: read_double(self.pdh.pages_written)
+                        .map(|p| p * page as f64),
                 },
                 processes,
+                kernel_processes,
             })
         }
     }
@@ -114,6 +133,7 @@ mod imp {
         query: PDH_HQUERY,
         bytes: [PDH_HCOUNTER; BYTE_COUNTERS.len()],
         page_reads: PDH_HCOUNTER,
+        pages_written: PDH_HCOUNTER,
     }
 
     impl PdhQuery {
@@ -127,11 +147,13 @@ mod imp {
                 query,
                 bytes: [PDH_HCOUNTER::default(); BYTE_COUNTERS.len()],
                 page_reads: PDH_HCOUNTER::default(),
+                pages_written: PDH_HCOUNTER::default(),
             };
             for (slot, path) in this.bytes.iter_mut().zip(BYTE_COUNTERS) {
                 *slot = add_counter(query, path)?;
             }
             this.page_reads = add_counter(query, PAGE_READS)?;
+            this.pages_written = add_counter(query, PAGES_WRITTEN)?;
             Ok(this)
         }
 
@@ -259,6 +281,71 @@ mod imp {
         Ok(usage)
     }
 
+    /// `SystemStoreInformation`; not named in the public SDK headers.
+    const SYSTEM_STORE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(109);
+    const SYSTEM_STORE_INFORMATION_VERSION: u32 = 1;
+    /// Store information class `MemCompressionInfoRequest`.
+    const MEM_COMPRESSION_INFO_REQUEST: u32 = 22;
+    /// Request version since Windows 10; 24H2 also accepts version 4, which adds a
+    /// memory partition handle.
+    const COMPRESSION_INFO_VERSION: u32 = 3;
+
+    /// `SYSTEM_STORE_INFORMATION`, the envelope of a store query.
+    #[repr(C)]
+    struct StoreInformation {
+        version: u32,
+        store_information_class: u32,
+        data: *mut c_void,
+        length: u32,
+    }
+
+    /// `SM_STORE_COMPRESSION_INFORMATION_REQUEST`, version 3. Undocumented; layout as
+    /// declared by System Informer (phnt) and used by Task Manager.
+    #[repr(C)]
+    #[derive(Default)]
+    struct CompressionInformation {
+        /// Low 8 bits: version; the rest is spare.
+        version: u32,
+        _compression_pid: u32,
+        _working_set_size: u32,
+        total_data_compressed: usize,
+        total_compressed_size: usize,
+        _total_unique_data_compressed: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<CompressionInformation>() == 40);
+
+    /// Totals of the memory compression store. Works unelevated.
+    fn compression_stats() -> anyhow::Result<CompressionStats> {
+        let mut info = CompressionInformation {
+            version: COMPRESSION_INFO_VERSION,
+            ..Default::default()
+        };
+        let mut request = StoreInformation {
+            version: SYSTEM_STORE_INFORMATION_VERSION,
+            store_information_class: MEM_COMPRESSION_INFO_REQUEST,
+            data: ptr::from_mut(&mut info).cast(),
+            length: size_of::<CompressionInformation>() as u32,
+        };
+        // SAFETY: `request` is a valid SYSTEM_STORE_INFORMATION whose `data` points
+        // to `info`, writable for `length` bytes; both outlive the call.
+        unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_STORE_INFORMATION,
+                ptr::from_mut(&mut request).cast(),
+                size_of::<StoreInformation>() as u32,
+                ptr::null_mut(),
+            )
+        }
+        .ok()
+        .context("NtQuerySystemInformation(SystemStoreInformation)")?;
+        Ok(CompressionStats {
+            data_compressed: info.total_data_compressed as u64,
+            compressed_size: info.total_compressed_size as u64,
+        })
+    }
+
     fn installed_memory() -> Option<u64> {
         let mut kib = 0u64;
         // SAFETY: `kib` is a valid out-pointer.
@@ -289,6 +376,22 @@ mod imp {
                 .find(|p| p.pid == std::process::id())
                 .expect("own process listed");
             assert!(me.private_working_set > 0 && me.private_working_set <= me.working_set);
+            // System is a kernel process; neither list holds the compression store.
+            assert!(snap.kernel_processes.iter().any(|p| p.pid == 4));
+            assert!(!snap.processes.iter().any(|p| p.pid == 4));
+            assert!(!snap
+                .processes
+                .iter()
+                .chain(&snap.kernel_processes)
+                .any(|p| p.name == COMPRESSION_PROCESS));
+        }
+
+        #[test]
+        fn reads_compression_store_contents() {
+            let stats = compression_stats().expect("store information readable");
+            // Data is compressed, so the store holds less than it was given (an
+            // empty store, e.g. with compression turned off, reports zeros).
+            assert!(stats.compressed_size <= stats.data_compressed);
         }
     }
 }

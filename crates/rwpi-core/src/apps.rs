@@ -27,6 +27,12 @@ pub const SYSTEM_PID: u32 = 4;
 /// Processes without a user-mode image that the kernel creates as children of System.
 const KERNEL_PROCESSES: [&str; 3] = ["Registry", "Secure System", "Memory Compression"];
 
+/// Whether a process belongs to the kernel: System itself or a minimal process the
+/// kernel creates under it.
+pub fn is_kernel_process(pid: u32, parent_pid: u32, name: &str) -> bool {
+    pid == SYSTEM_PID || (parent_pid == SYSTEM_PID && KERNEL_PROCESSES.contains(&name))
+}
+
 /// Hosts services from many unrelated DLLs; its children are not part of them.
 const GENERIC_SERVICE_HOST: &str = "svchost.exe";
 
@@ -182,9 +188,7 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Grouping {
 }
 
 fn own_kind(p: &ProcessInfo) -> AppKind {
-    if p.pid == SYSTEM_PID
-        || (p.parent_pid == SYSTEM_PID && KERNEL_PROCESSES.contains(&p.name.as_str()))
-    {
+    if is_kernel_process(p.pid, p.parent_pid, &p.name) {
         AppKind::Kernel
     } else if !p.services.is_empty() {
         AppKind::Service

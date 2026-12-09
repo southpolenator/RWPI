@@ -89,12 +89,7 @@ mod imp {
 
     impl ProcessLister {
         /// All processes except the Idle pseudo-process, including the `Memory Compression`
-        /// store.
-        pub(crate) fn list(&mut self) -> anyhow::Result<Vec<ProcessMemory>> {
-            Ok(self.entries()?.into_iter().map(|e| e.memory).collect())
-        }
-
-        /// Like [`list`](Self::list), with process-tree information.
+        /// store, with process-tree information.
         pub(crate) fn entries(&mut self) -> anyhow::Result<Vec<ProcessEntry>> {
             let buf = &mut self.buf;
             const MAX_ATTEMPTS: usize = 8;

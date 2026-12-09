@@ -29,6 +29,18 @@ pub const SERIES: [u32; 7] = [
     0x0aac23, // green
     0x9887ef, // violet
 ];
+/// Text on a `SERIES` colour.
+pub const ON_SERIES: u32 = 0xffffff;
+
+/// `color` mixed with white: `amount` 0 keeps it, 1 gives white. Secondary text on a
+/// `SERIES` colour uses a tint of that colour.
+pub fn tint(color: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let c = ((color >> shift) & 0xff) as f32;
+        ((c + (255. - c) * amount).round() as u32).min(255) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
 
 /// Application kinds (icon tiles in the Applications view). Applications, the
 /// common case, stay neutral; the others use `SERIES` hues that stay apart under

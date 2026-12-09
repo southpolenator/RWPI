@@ -127,7 +127,9 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: refresh every 15 s, manual only on battery.".to_owned(),
+                "Defaults: System normal (1 s); Applications every 15 s, manual only on \
+                 battery."
+                    .to_owned(),
             ),
             Tab::Scanning => (
                 self.scanning_section(cx),
@@ -161,6 +163,17 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap_3()
+            .child(heading("System: update speed"))
+            .child(row(
+                "Update every",
+                self.choices(cx, "system-update", settings.system_update, |s, v| {
+                    s.system_update = v
+                }),
+            ))
+            .child(muted(
+                "Memory counters are cheap to read; the view samples only while it is \
+                 shown. One pixel of its chart is half a second, the fastest speed.",
+            ))
             .child(heading("Applications: refresh"))
             .child(muted(
                 "A scan reads every process's memory pages, which costs CPU time and \

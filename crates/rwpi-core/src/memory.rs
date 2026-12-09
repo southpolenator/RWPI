@@ -1,5 +1,7 @@
 //! System memory snapshot and its breakdown into user-facing categories.
 
+use std::time::{Duration, Instant};
+
 /// System-wide memory counters, all in bytes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MemoryCounters {
@@ -22,8 +24,10 @@ pub struct MemoryCounters {
     pub system_code_resident: u64,
     /// Active (in working set) part of the system file cache.
     pub system_cache_resident: u64,
-    /// Working set of the "Memory Compression" process.
+    /// Working set of the "Memory Compression" process: the part of the store in RAM.
     pub compression_store: u64,
+    /// Contents of the compression store; `None` when they could not be queried.
+    pub compression: Option<CompressionStats>,
     pub commit_total: u64,
     pub commit_limit: u64,
     pub commit_peak: u64,
@@ -31,6 +35,9 @@ pub struct MemoryCounters {
     pub page_file: Option<PageFileUsage>,
     /// Hard-fault read operations per second; `None` until two samples exist.
     pub page_reads_per_sec: Option<f64>,
+    /// Bytes of changed pages written to disk per second (page file and mapped
+    /// files); `None` until two samples exist.
+    pub bytes_written_per_sec: Option<f64>,
 }
 
 impl MemoryCounters {
@@ -38,13 +45,61 @@ impl MemoryCounters {
         self.standby_reserve + self.standby_normal + self.standby_core
     }
 
+    /// Resident kernel-mode memory: pools, drivers and kernel code. The system file
+    /// cache is not included; it is cached file data.
     pub fn kernel(&self) -> u64 {
         self.pool_nonpaged
             + self.pool_paged_resident
             + self.driver_resident
             + self.system_code_resident
-            + self.system_cache_resident
     }
+
+    /// Estimated data held by the part of the store in RAM, and the RAM it saves.
+    /// `None` when the store's contents are unknown or it is empty.
+    pub fn compression_in_ram(&self) -> Option<CompressionInRam> {
+        let ratio = self.compression?.ratio()?;
+        let data = (self.compression_store as f64 * ratio) as u64;
+        Some(CompressionInRam {
+            data,
+            saved: data.saturating_sub(self.compression_store),
+            ratio,
+        })
+    }
+
+    /// Compressed data of the store that is not in RAM (written to the page file).
+    /// A lower bound: free space inside resident store pages hides some of it.
+    pub fn compression_not_in_ram(&self) -> Option<u64> {
+        let stats = self.compression?;
+        Some(stats.compressed_size.saturating_sub(self.compression_store))
+    }
+}
+
+/// Totals of the memory compression store, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompressionStats {
+    /// Data in the store, uncompressed.
+    pub data_compressed: u64,
+    /// The same data compressed: what the store holds, in RAM or not.
+    pub compressed_size: u64,
+}
+
+impl CompressionStats {
+    /// Uncompressed size per compressed byte; `None` for an empty store.
+    pub fn ratio(&self) -> Option<f64> {
+        (self.compressed_size > 0 && self.data_compressed > 0)
+            .then(|| self.data_compressed as f64 / self.compressed_size as f64)
+    }
+}
+
+/// What the part of the compression store in RAM holds. Windows does not report it
+/// directly, so it is estimated with the store's overall ratio, as Task Manager does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompressionInRam {
+    /// Data held, uncompressed.
+    pub data: u64,
+    /// RAM the data would take beyond the store's working set if not compressed.
+    pub saved: u64,
+    pub ratio: f64,
 }
 
 /// All page files together, in bytes. Zero when the system has no page file.
@@ -76,28 +131,50 @@ pub struct ProcessMemory {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MemorySnapshot {
     pub counters: MemoryCounters,
-    /// All user processes, excluding the memory compression store.
+    /// User-mode processes: all processes except kernel processes and the memory
+    /// compression store.
     pub processes: Vec<ProcessMemory>,
+    /// System and the minimal processes the kernel creates (Registry, Secure System),
+    /// except the memory compression store.
+    pub kernel_processes: Vec<ProcessMemory>,
 }
 
-/// Physical memory split into disjoint categories that add up to `counters.total`.
+/// Physical memory split into disjoint categories that add up to `counters.total`,
+/// in three groups: in use, cache and free.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryBreakdown {
-    /// Private working sets of all processes.
+    /// In use: private working sets of user-mode processes.
     pub process_private: u64,
-    /// In-use memory not attributed elsewhere: shared EXE/DLL images, mapped files,
-    /// page tables, driver-locked pages.
+    /// In use, not attributed elsewhere: shared EXE/DLL images, mapped files, page
+    /// tables, driver-locked pages.
     pub shared_and_other: u64,
+    /// In use: pools, drivers, kernel code and kernel processes.
     pub kernel: u64,
+    /// In use: the resident part of the compression store.
     pub compression_store: u64,
+    /// In use: the active system file cache. It is in the system working set; only
+    /// once trimmed to standby can it be reused.
+    pub system_cache: u64,
+    /// Cache: changed pages waiting to be saved.
     pub modified: u64,
+    /// Cache: reusable at once.
     pub standby: u64,
     pub free: u64,
 }
 
 impl MemoryBreakdown {
+    /// What Task Manager calls "In use": everything but free and cached pages.
     pub fn in_use(&self) -> u64 {
-        self.process_private + self.shared_and_other + self.kernel + self.compression_store
+        self.process_private
+            + self.shared_and_other
+            + self.kernel
+            + self.system_cache
+            + self.compression_store
+    }
+
+    /// What Task Manager calls "Cached": the standby and modified lists.
+    pub fn cache(&self) -> u64 {
+        self.modified + self.standby
     }
 
     pub fn available(&self) -> u64 {
@@ -108,6 +185,13 @@ impl MemoryBreakdown {
 impl MemorySnapshot {
     pub fn process_private_total(&self) -> u64 {
         self.processes.iter().map(|p| p.private_working_set).sum()
+    }
+
+    pub fn kernel_processes_private(&self) -> u64 {
+        self.kernel_processes
+            .iter()
+            .map(|p| p.private_working_set)
+            .sum()
     }
 
     /// Splits physical memory into categories.
@@ -127,7 +211,8 @@ impl MemorySnapshot {
         let free = take(c.free);
         let standby = take(c.standby());
         let modified = take(c.modified);
-        let kernel = take(c.kernel());
+        let system_cache = take(c.system_cache_resident);
+        let kernel = take(c.kernel() + self.kernel_processes_private());
         let compression_store = take(c.compression_store);
         let process_private = take(self.process_private_total());
         MemoryBreakdown {
@@ -135,6 +220,7 @@ impl MemorySnapshot {
             shared_and_other: left,
             kernel,
             compression_store,
+            system_cache,
             modified,
             standby,
             free,
@@ -185,6 +271,94 @@ pub struct AppMemory {
     pub private_commit: u64,
 }
 
+/// How installed RAM was used at one moment: the bands of the System view's chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsePoint {
+    pub at: Instant,
+    /// The sampling interval when it was taken; a longer pause between samples is
+    /// a gap in the history.
+    pub interval: Duration,
+    /// Installed RAM that Windows cannot use (firmware, devices).
+    pub hardware_reserved: u64,
+    pub in_use: u64,
+    pub cache: u64,
+    pub free: u64,
+}
+
+impl MemoryUsePoint {
+    pub fn new(snap: &MemorySnapshot, at: Instant, interval: Duration) -> Self {
+        let c = &snap.counters;
+        let b = snap.breakdown();
+        Self {
+            at,
+            interval,
+            hardware_reserved: c.installed.map_or(0, |i| i.saturating_sub(c.total)),
+            in_use: b.in_use(),
+            cache: b.cache(),
+            free: b.free,
+        }
+    }
+}
+
+/// Memory use over the last `span`, oldest first. Samples are taken only while the
+/// System view is visible, so the history has gaps.
+#[derive(Debug, Clone)]
+pub struct MemoryHistory {
+    span: Duration,
+    points: Vec<MemoryUsePoint>,
+}
+
+impl MemoryHistory {
+    pub fn new(span: Duration) -> Self {
+        Self {
+            span,
+            points: Vec::new(),
+        }
+    }
+
+    pub fn span(&self) -> Duration {
+        self.span
+    }
+
+    /// Appends a point and drops those older than `span` before it, except the last
+    /// of them, so a chart of the span starts at its left edge.
+    pub fn push(&mut self, point: MemoryUsePoint) {
+        if let Some(cutoff) = point.at.checked_sub(self.span) {
+            let older = self.points.partition_point(|p| p.at < cutoff);
+            self.points.drain(..older.saturating_sub(1));
+        }
+        self.points.push(point);
+    }
+
+    pub fn points(&self) -> &[MemoryUsePoint] {
+        &self.points
+    }
+
+    /// Runs of consecutive points; a run ends where samples are further apart than
+    /// [`GAP_INTERVALS`] sampling intervals (the view was hidden, or the UI was too
+    /// busy to take them). A chart draws each run separately, so gaps stay empty.
+    pub fn runs(&self) -> impl Iterator<Item = &[MemoryUsePoint]> {
+        self.points.chunk_by(|a, b| !is_gap(a, b))
+    }
+
+    /// The point nearest to `at`, unless that is in a gap.
+    pub fn nearest(&self, at: Instant) -> Option<&MemoryUsePoint> {
+        let distance = |p: &MemoryUsePoint| {
+            p.at.saturating_duration_since(at)
+                .max(at.saturating_duration_since(p.at))
+        };
+        let nearest = self.points.iter().min_by_key(|p| distance(p))?;
+        (distance(nearest) <= nearest.interval * GAP_INTERVALS / 2).then_some(nearest)
+    }
+}
+
+/// Samples further apart than this many sampling intervals leave a gap.
+pub const GAP_INTERVALS: u32 = 3;
+
+fn is_gap(a: &MemoryUsePoint, b: &MemoryUsePoint) -> bool {
+    b.at.saturating_duration_since(a.at) > a.interval.max(b.interval) * GAP_INTERVALS
+}
+
 /// Formats a byte count with binary units, e.g. `16.2 GB`, `412 MB`.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -230,13 +404,14 @@ mod tests {
             standby_core: GB,
             pool_nonpaged: GB,
             pool_paged_resident: GB,
+            system_cache_resident: GB,
             compression_store: GB,
             ..Default::default()
         }
     }
 
     fn sum(b: &MemoryBreakdown) -> u64 {
-        b.in_use() + b.modified + b.available()
+        b.in_use() + b.cache() + b.free
     }
 
     #[test]
@@ -244,14 +419,18 @@ mod tests {
         let snap = MemorySnapshot {
             counters: counters(),
             processes: vec![process("a.exe", 8 * GB), process("b.exe", 2 * GB)],
+            kernel_processes: vec![process("Secure System", 100 * MB)],
         };
         let b = snap.breakdown();
         assert_eq!(b.process_private, 10 * GB);
-        assert_eq!(b.kernel, 2 * GB);
+        assert_eq!(b.kernel, 2 * GB + 100 * MB);
+        assert_eq!(b.system_cache, GB);
         assert_eq!(b.standby, 11 * GB);
+        assert_eq!(b.cache(), 12 * GB);
+        assert_eq!(b.in_use(), 32 * GB - 3 * GB - 12 * GB);
         assert_eq!(
             b.shared_and_other,
-            32 * GB - 3 * GB - GB - 11 * GB - 2 * GB - GB - 10 * GB
+            32 * GB - 3 * GB - 13 * GB - (2 * GB + 100 * MB) - GB - 10 * GB
         );
         assert_eq!(sum(&b), 32 * GB);
         assert_eq!(b.available(), 14 * GB);
@@ -262,6 +441,7 @@ mod tests {
         let snap = MemorySnapshot {
             counters: counters(),
             processes: vec![process("huge.exe", 40 * GB)],
+            ..Default::default()
         };
         let b = snap.breakdown();
         assert_eq!(b.shared_and_other, 0);
@@ -285,6 +465,7 @@ mod tests {
                 process("zed.exe", 300 * MB),
                 process("Chrome.exe", 250 * MB),
             ],
+            ..Default::default()
         };
         let apps = snap.applications();
         assert_eq!(apps.len(), 2);
@@ -292,6 +473,120 @@ mod tests {
         assert_eq!(apps[0].processes, 2);
         assert_eq!(apps[0].private_working_set, 350 * MB);
         assert_eq!(apps[1].name, "zed.exe");
+    }
+
+    #[test]
+    fn compression_estimates_data_in_ram_with_overall_ratio() {
+        let c = MemoryCounters {
+            compression_store: GB,
+            compression: Some(CompressionStats {
+                data_compressed: 6 * GB,
+                compressed_size: 2 * GB,
+            }),
+            ..Default::default()
+        };
+        let in_ram = c.compression_in_ram().expect("store has contents");
+        assert_eq!(in_ram.ratio, 3.0);
+        assert_eq!(in_ram.data, 3 * GB);
+        assert_eq!(in_ram.saved, 2 * GB);
+        assert_eq!(c.compression_not_in_ram(), Some(GB));
+    }
+
+    #[test]
+    fn empty_or_unknown_compression_store_has_no_estimate() {
+        let mut c = MemoryCounters::default();
+        assert_eq!(c.compression_in_ram(), None);
+        assert_eq!(c.compression_not_in_ram(), None);
+        c.compression = Some(CompressionStats::default());
+        assert_eq!(c.compression_in_ram(), None);
+        assert_eq!(c.compression_not_in_ram(), Some(0));
+    }
+
+    /// A point taken at `at` with a 1 s sampling interval.
+    fn use_point(at: Instant, in_use: u64) -> MemoryUsePoint {
+        MemoryUsePoint {
+            at,
+            interval: Duration::from_secs(1),
+            hardware_reserved: 0,
+            in_use,
+            cache: 0,
+            free: 0,
+        }
+    }
+
+    #[test]
+    fn use_point_splits_installed_ram() {
+        let snap = MemorySnapshot {
+            counters: MemoryCounters {
+                installed: Some(32 * GB),
+                total: 31 * GB,
+                free: 2 * GB,
+                standby_normal: 10 * GB,
+                modified: GB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let p = MemoryUsePoint::new(&snap, Instant::now(), Duration::from_secs(1));
+        assert_eq!(p.hardware_reserved, GB);
+        assert_eq!(p.cache, 11 * GB);
+        assert_eq!(p.free, 2 * GB);
+        assert_eq!(p.in_use, 18 * GB);
+        assert_eq!(p.hardware_reserved + p.in_use + p.cache + p.free, 32 * GB);
+    }
+
+    #[test]
+    fn history_keeps_its_span_and_one_older_point() {
+        let start = Instant::now();
+        let s = Duration::from_secs;
+        let mut h = MemoryHistory::new(s(10));
+        for i in 0..=20 {
+            h.push(use_point(start + s(i), i));
+        }
+        // 10..=20 are within the span; 9 stays so the chart reaches its left edge.
+        let kept: Vec<u64> = h.points().iter().map(|p| p.in_use).collect();
+        assert_eq!(kept, (9..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn history_runs_split_at_gaps() {
+        let start = Instant::now();
+        let s = Duration::from_secs;
+        let mut h = MemoryHistory::new(s(600));
+        // Up to three intervals (3 s) apart is one run.
+        for i in [0, 1, 4, 30, 31, 100] {
+            h.push(use_point(start + s(i), i));
+        }
+        // Then sampling slows to 4 s: 4 s apart is no gap.
+        for i in [104, 108] {
+            h.push(MemoryUsePoint {
+                interval: s(4),
+                ..use_point(start + s(i), i)
+            });
+        }
+        let runs: Vec<Vec<u64>> = h
+            .runs()
+            .map(|r| r.iter().map(|p| p.in_use).collect())
+            .collect();
+        assert_eq!(runs, [vec![0, 1, 4], vec![30, 31], vec![100, 104, 108]]);
+    }
+
+    #[test]
+    fn nearest_point_is_none_in_gaps() {
+        let start = Instant::now();
+        let s = Duration::from_secs;
+        let mut h = MemoryHistory::new(s(600));
+        for i in [0, 1, 2, 30] {
+            h.push(use_point(start + s(i), i));
+        }
+        let near = |ms| {
+            h.nearest(start + Duration::from_millis(ms))
+                .map(|p| p.in_use)
+        };
+        assert_eq!(near(1_400), Some(1));
+        assert_eq!(near(3_500), Some(2));
+        assert_eq!(near(15_000), None);
+        assert_eq!(near(29_000), Some(30));
     }
 
     #[test]

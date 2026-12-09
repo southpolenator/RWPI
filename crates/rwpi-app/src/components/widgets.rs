@@ -4,30 +4,6 @@ use gpui::{div, prelude::*, px, rgb, Div, ElementId, FontWeight, SharedString, S
 
 use crate::theme;
 
-pub fn tile(label: &'static str, value: String, detail: String) -> Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .p_3()
-        .rounded_lg()
-        .bg(rgb(theme::PANEL))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .child(muted(label))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(detail),
-        )
-}
-
 pub fn panel() -> Div {
     div()
         .flex()
@@ -40,11 +16,11 @@ pub fn panel() -> Div {
         .border_color(rgb(theme::BORDER))
 }
 
-pub fn heading(text: &'static str) -> Div {
+pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
