@@ -128,12 +128,18 @@ pub struct WorkingSetScan {
 }
 
 /// How shared pages are added to totals.
+///
+/// Pages shared only among one application's processes count once for the
+/// application either way; the modes differ for pages it shares with others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SharedMode {
-    /// Each sharer is charged its fair share; totals add up to system-wide use.
+    /// Each sharing process is charged its fair share, so an application with more
+    /// of the sharers takes more of a page; totals add up to system-wide use.
     #[default]
     Fair,
-    /// Each sharer is charged every shared page it has resident.
+    /// Each sharer is charged every shared page it has resident: a process every
+    /// page in its working set, an application every page any of its processes
+    /// has, once.
     Full,
 }
 
@@ -161,6 +167,10 @@ impl Shared {
 /// Resident memory of a process or application, broken down two ways: by sharing
 /// (`private_*`, `shared_with_other_apps`, `shared_within_app`, `shared_unknown`)
 /// and by content (`by_kind`).
+///
+/// An application's fair amounts are the sum of its processes'; its full amounts
+/// count each page once, however many of its processes have it (see
+/// [`SharedMode::Full`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryUse {
     /// Private pages by [`PageKind::index`].
@@ -374,9 +384,37 @@ struct Sharers {
     count: u32,
     /// Application index, or `MIXED` when more than one application uses the page.
     app: usize,
+    /// Views of the page charged so far to application `charged_app`. Processes
+    /// are charged application by application, so this counts each application's
+    /// views without a map per application.
+    charged: u32,
+    charged_app: usize,
+}
+
+impl Sharers {
+    fn first(app: usize) -> Self {
+        Self {
+            count: 1,
+            app,
+            charged: 0,
+            charged_app: NO_APP,
+        }
+    }
+
+    /// Charges one more view of the page to `app`; returns how many views of it
+    /// `app` has been charged, this one included.
+    fn charge(&mut self, app: usize) -> u32 {
+        if self.charged_app != app {
+            self.charged_app = app;
+            self.charged = 0;
+        }
+        self.charged += 1;
+        self.charged
+    }
 }
 
 const MIXED: usize = usize::MAX;
+const NO_APP: usize = usize::MAX;
 
 /// Shared amounts in pages, with fair shares kept fractional until the end.
 #[derive(Default)]
@@ -475,7 +513,7 @@ fn count_sharer<K: std::hash::Hash + Eq>(sharers: &mut FastMap<K, Sharers>, key:
                 s.app = MIXED;
             }
         })
-        .or_insert(Sharers { count: 1, app });
+        .or_insert(Sharers::first(app));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +595,52 @@ fn classify_anonymous(share_count: Option<u8>, matching: Sharers, app: usize) ->
     }
 }
 
+/// An application's shared pages, each counted once: its full amounts, in pages.
+#[derive(Default)]
+struct AppFull {
+    by_kind: [f64; PageKind::COUNT],
+    within_app: f64,
+    with_other_apps: f64,
+    unknown: f64,
+    inferred: f64,
+    estimated: f64,
+}
+
+impl AppFull {
+    fn add(&mut self, kind: PageKind, sharing: Sharing, pages: f64) {
+        self.by_kind[kind.index()] += pages;
+        match sharing {
+            Sharing::WithinApp => self.within_app += pages,
+            Sharing::WithOtherApps => self.with_other_apps += pages,
+            Sharing::Unknown => self.unknown += pages,
+        }
+    }
+
+    /// Replaces the full amounts of `usage`, which are summed over processes.
+    fn apply(&self, usage: &mut MemoryUse, page: u64) {
+        let bytes = |pages: f64| (pages * page as f64).round() as u64;
+        for (shared, &pages) in usage.shared.iter_mut().zip(&self.by_kind) {
+            shared.full = bytes(pages);
+        }
+        usage.shared_within_app.full = bytes(self.within_app);
+        usage.shared_with_other_apps.full = bytes(self.with_other_apps);
+        usage.shared_unknown.full = bytes(self.unknown);
+        usage.sharers_inferred.full = bytes(self.inferred);
+        usage.share_estimated.full = bytes(self.estimated);
+    }
+}
+
+/// What the `nth` view (from 1) of a page without a backing file adds to its
+/// application's full amount. Matching views can belong to several sections with
+/// the same contents, about views / sharers of them, and an application has at
+/// most one per view it holds; so its views add up to
+/// `min(views in app, max(1, views / sharers))`. For pages shared within the
+/// application that is what their fair shares add up to.
+fn anonymous_full(nth: u32, matching: Sharers, class: &AnonymousClass) -> f64 {
+    let sections = (f64::from(matching.count) / class.sharers).max(1.0);
+    (sections - f64::from(nth - 1)).clamp(0.0, 1.0)
+}
+
 /// Distributes every process's resident pages over processes and applications.
 pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     let page = scan.page_size;
@@ -591,7 +675,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
     }
 
     let anonymous_key = |p: &AnonymousPage| AnonymousKey::of(p, scan.share_counts_exact);
-    let anonymous_sharers = anonymous_sharers(scan, &app_of);
+    let mut anonymous_sharers = anonymous_sharers(scan, &app_of);
 
     let mut modules: Vec<ModuleUsage> = scan
         .files
@@ -607,12 +691,18 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         }
     }
 
-    // Charge every process its pages.
+    // Charge every process its pages, application by application (see
+    // `Sharers::charge`).
     let mut app_module_fair: Vec<FastMap<usize, f64>> = vec![FastMap::default(); apps.len()];
-    let mut processes = Vec::with_capacity(scan.processes.len());
+    let mut app_full: Vec<AppFull> = (0..apps.len()).map(|_| AppFull::default()).collect();
+    let mut processes = vec![ProcessAttribution::default(); scan.processes.len()];
     let mut inaccessible = 0;
-    for (i, p) in scan.processes.iter().enumerate() {
+    let mut by_app: Vec<usize> = (0..scan.processes.len()).collect();
+    by_app.sort_by_key(|&i| app_of[i]);
+    for i in by_app {
+        let p = &scan.processes[i];
         let app = app_of[i];
+        let full = &mut app_full[app];
         let mut usage = MemoryUse::default();
         let mut exclusive_pages = 0u64;
         match &p.pages {
@@ -635,16 +725,24 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                 let mut files_seen: Vec<u32> = Vec::new();
 
                 for sp in &pages.file_pages {
-                    let s = sharers[&sp.page];
+                    let s = sharers
+                        .get_mut(&sp.page)
+                        .expect("every file page was counted");
                     if s.count == 1 {
                         exclusive_pages += 1;
                     }
                     let share = 1.0 / f64::from(s.count);
                     by_kind[sp.kind.index()].add(share, 1);
-                    if s.app == app {
+                    let sharing = if s.app == app {
                         within_app.add(share, 1);
+                        Sharing::WithinApp
                     } else {
                         with_others.add(share, 1);
+                        Sharing::WithOtherApps
+                    };
+                    // A file page is the same page in every process.
+                    if s.charge(app) == 1 {
+                        full.add(sp.kind, sharing, 1.0);
                     }
                     *app_module_fair[app]
                         .entry(sp.page.file as usize)
@@ -661,7 +759,10 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
 
                 for ap in &pages.anonymous_pages {
                     let known = scan.share_counts_exact.then_some(ap.share_count);
-                    let c = classify_anonymous(known, anonymous_sharers[&anonymous_key(ap)], app);
+                    let s = anonymous_sharers
+                        .get_mut(&anonymous_key(ap))
+                        .expect("every view was counted");
+                    let c = classify_anonymous(known, *s, app);
                     if c.sharing == Sharing::WithinApp && c.sharers == 1.0 {
                         exclusive_pages += 1;
                     }
@@ -672,11 +773,15 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
                         Sharing::WithOtherApps => with_others.add(share, 1),
                         Sharing::Unknown => unknown.add(share, 1),
                     }
+                    let app_pages = anonymous_full(s.charge(app), *s, &c);
+                    full.add(PageKind::Mapped, c.sharing, app_pages);
                     if c.inferred && c.sharing != Sharing::Unknown {
                         inferred.add(share, 1);
+                        full.inferred += app_pages;
                     }
                     if c.estimated {
                         estimated.add(share, 1);
+                        full.estimated += app_pages;
                     }
                 }
                 usage.sharers_inferred = inferred.to_bytes(page);
@@ -692,7 +797,7 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
         }
         apps[app].usage.add(&usage);
         apps[app].private_commit += p.private_commit;
-        processes.push(ProcessAttribution {
+        processes[i] = ProcessAttribution {
             pid: p.info.pid,
             name: p.info.name.clone(),
             role: roles[i].take(),
@@ -702,7 +807,11 @@ pub fn attribute(scan: &WorkingSetScan) -> Attribution {
             usage,
             private_commit: p.private_commit,
             exclusive_shared: exclusive_pages * page,
-        });
+        };
+    }
+
+    for (app, full) in apps.iter_mut().zip(&app_full) {
+        full.apply(&mut app.usage, page);
     }
 
     for (app, fair) in apps.iter_mut().zip(app_module_fair) {
@@ -912,16 +1021,21 @@ mod tests {
         let chrome = &a.apps[0];
         assert_eq!(chrome.processes.len(), 2);
         assert_eq!(chrome.usage.private_total(), 10 * PAGE);
+        // Both processes have both pages, but they are two pages in either mode.
         assert_eq!(
             chrome.usage.shared_within_app,
             Shared {
                 fair: 2 * PAGE,
-                full: 4 * PAGE
+                full: 2 * PAGE
             }
         );
         assert_eq!(chrome.usage.shared_with_other_apps, Shared::default());
         assert_eq!(chrome.freed_if_closed(), 12 * PAGE);
-        assert_eq!(chrome.total(SharedMode::Full), 14 * PAGE);
+        assert_eq!(chrome.total(SharedMode::Fair), 12 * PAGE);
+        assert_eq!(chrome.total(SharedMode::Full), 12 * PAGE);
+        // Each process on its own is still charged its whole working set in full.
+        assert_eq!(a.processes[0].usage.shared_within_app.full, 2 * PAGE);
+        assert_eq!(a.processes[1].usage.shared_within_app.full, 2 * PAGE);
         assert_eq!(
             chrome.modules,
             [AppModule {
@@ -929,6 +1043,97 @@ mod tests {
                 fair: 2 * PAGE
             }]
         );
+    }
+
+    #[test]
+    fn page_shared_with_other_apps_is_split_by_process_and_charged_once_per_app() {
+        // a.exe has three of the four processes with ntdll page 0; its a.dll page is
+        // shared only among its own processes.
+        let parent = proc(1, "a.exe", 2, vec![code(0, 0), code(1, 0)]);
+        let child = child_of(proc(2, "a.exe", 1, vec![code(0, 0), code(1, 0)]), 1);
+        let grandchild = child_of(proc(3, "a.exe", 1, vec![code(0, 0)]), 2);
+        let a = attribute(&scan(vec![
+            parent,
+            child,
+            grandchild,
+            proc(4, "b.exe", 3, vec![code(0, 0)]),
+        ]));
+        let (app_a, app_b) = (app(&a, "a.exe"), app(&a, "b.exe"));
+        assert_eq!(app_a.processes.len(), 3);
+
+        // Fair: by process, so a.exe takes three quarters of the page.
+        assert_eq!(app_a.usage.shared_with_other_apps.fair, 3 * PAGE / 4);
+        assert_eq!(app_b.usage.shared_with_other_apps.fair, PAGE / 4);
+        // Full: once for each application that has it.
+        assert_eq!(app_a.usage.shared_with_other_apps.full, PAGE);
+        assert_eq!(app_b.usage.shared_with_other_apps.full, PAGE);
+        // Pages shared within a.exe count once in both modes.
+        assert_eq!(
+            app_a.usage.shared_within_app,
+            Shared {
+                fair: PAGE,
+                full: PAGE
+            }
+        );
+        assert_eq!(
+            app_a.total(SharedMode::Fair),
+            4 * PAGE + PAGE + 3 * PAGE / 4
+        );
+        assert_eq!(app_a.total(SharedMode::Full), 4 * PAGE + 2 * PAGE);
+
+        // Fair totals still add up to the distinct resident pages.
+        let fair: u64 = a
+            .apps
+            .iter()
+            .map(|x| x.usage.shared_total(SharedMode::Fair))
+            .sum();
+        assert_eq!(fair, 2 * PAGE);
+        // Freed: private and the pages shared only within the app.
+        assert_eq!(app_a.freed_if_closed(), 5 * PAGE);
+        assert_eq!(app_b.freed_if_closed(), 3 * PAGE);
+    }
+
+    #[test]
+    fn app_counts_a_page_once_when_its_processes_are_apart_in_the_scan() {
+        let a = attribute(&scan(vec![
+            with_anonymous(proc(11, "a.exe", 0, vec![code(0, 0)]), 2, 2, 3),
+            with_anonymous(proc(12, "b.exe", 0, vec![code(0, 0)]), 2, 2, 3),
+            with_anonymous(proc(13, "a.exe", 0, vec![code(0, 0)]), 2, 2, 3),
+        ]));
+        let pids: Vec<_> = a.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [11, 12, 13]);
+        for image in ["a.exe", "b.exe"] {
+            // One ntdll page and one two-page section, shared by all three.
+            assert_eq!(
+                app(&a, image).usage.shared_with_other_apps.full,
+                3 * PAGE,
+                "{image}"
+            );
+        }
+        assert_eq!(app(&a, "a.exe").usage.shared_with_other_apps.fair, 2 * PAGE);
+    }
+
+    #[test]
+    fn app_full_and_fair_amounts_shared_within_it_agree() {
+        // Four views with the same contents and two sharers each: two sections of
+        // four pages, all in one application.
+        // Instances of one program are one application.
+        let procs: Vec<_> = (11..=14)
+            .map(|pid| with_anonymous(proc(pid, "a.exe", 0, vec![code(1, pid)]), 4, 4, 2))
+            .collect();
+        let a = attribute(&scan(procs));
+        let app = &a.apps[0];
+        assert_eq!(app.processes.len(), 4);
+        // Four own a.dll pages and eight section pages.
+        assert_eq!(
+            app.usage.shared_within_app,
+            Shared {
+                fair: 12 * PAGE,
+                full: 12 * PAGE
+            }
+        );
+        assert_eq!(app.freed_if_closed(), 12 * PAGE);
+        assert_eq!(app.total(SharedMode::Full), app.total(SharedMode::Fair));
     }
 
     #[test]
@@ -975,7 +1180,7 @@ mod tests {
             app.usage.shared_within_app,
             Shared {
                 fair: 8 * PAGE,
-                full: 16 * PAGE
+                full: 8 * PAGE
             }
         );
         assert_eq!(app.freed_if_closed(), 8 * PAGE);
@@ -983,7 +1188,7 @@ mod tests {
             app.usage.sharers_inferred,
             Shared {
                 fair: 8 * PAGE,
-                full: 16 * PAGE
+                full: 8 * PAGE
             }
         );
         assert!(app.usage.sharing_uncertainty() > 0);
@@ -1020,11 +1225,12 @@ mod tests {
         let child = child_of(with_anonymous(proc(2, "a.exe", 0, vec![]), 4, 4, 3), 1);
         let a = attribute(&scan(vec![parent, child]));
         let app = &a.apps[0];
+        // Both views are of one section: four pages in full, not eight.
         assert_eq!(
             app.usage.shared_unknown,
             Shared {
                 fair: 8 * PAGE / 3,
-                full: 8 * PAGE
+                full: 4 * PAGE
             }
         );
         assert_eq!(app.freed_if_closed(), 0);
@@ -1072,14 +1278,14 @@ mod tests {
             a.apps[0].usage.shared_within_app,
             Shared {
                 fair: 2 * PAGE,
-                full: 16 * PAGE
+                full: 2 * PAGE
             }
         );
         assert!(a.apps[0].usage.fair_share_uncertainty() > 0);
 
         procs.truncate(3);
         let a = attribute(&scan(procs));
-        assert_eq!(a.apps[0].usage.shared_unknown.full, 6 * PAGE);
+        assert_eq!(a.apps[0].usage.shared_unknown.full, 2 * PAGE);
         assert_eq!(a.apps[0].freed_if_closed(), 0);
     }
 
@@ -1100,7 +1306,7 @@ mod tests {
             parent.usage.shared_within_app,
             Shared {
                 fair: 8 * PAGE,
-                full: 16 * PAGE
+                full: 8 * PAGE
             }
         );
         assert!(parent.usage.fair_share_uncertainty() > 0);
@@ -1136,11 +1342,23 @@ mod tests {
         pages.private_pages[PageKind::Jit.index()] = 2;
         pages.file_pages[1].kind = PageKind::ImageData;
         let p = with_anonymous(p, 3, 3, 3);
-        let a = attribute(&scan(vec![p, proc(2, "b.exe", 1, vec![code(0, 0)])]));
-        for p in &a.processes {
+        let mut child = with_anonymous(proc(3, "a.exe", 1, vec![code(0, 0), code(1, 3)]), 3, 3, 3);
+        child.pages.as_mut().expect("accessible").file_pages[1].kind = PageKind::ImageData;
+        let a = attribute(&scan(vec![
+            p,
+            proc(2, "b.exe", 1, vec![code(0, 0)]),
+            child_of(child, 1),
+        ]));
+        assert_eq!(app(&a, "a.exe").processes.len(), 2);
+        let usages = a
+            .processes
+            .iter()
+            .map(|p| (format!("pid {}", p.pid), &p.usage))
+            .chain(a.apps.iter().map(|x| (x.image.clone(), &x.usage)));
+        for (name, usage) in usages {
             for mode in [SharedMode::Fair, SharedMode::Full] {
-                let by_kind: u64 = PageKind::ALL.iter().map(|&k| p.usage.kind(k, mode)).sum();
-                assert_eq!(by_kind, p.usage.total(mode), "pid {} {mode:?}", p.pid);
+                let by_kind: u64 = PageKind::ALL.iter().map(|&k| usage.kind(k, mode)).sum();
+                assert_eq!(by_kind, usage.total(mode), "{name} {mode:?}");
             }
         }
     }

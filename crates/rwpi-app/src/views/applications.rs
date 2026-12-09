@@ -28,7 +28,7 @@ use crate::{
         KIND_WINDOWS_ICON, REFRESH_ICON,
     },
     components::{
-        scrollbar::{scroll_list, scroll_y, ScrollState},
+        scrollbar::{scroll_table, scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, segment, segmented, swatch},
     },
@@ -48,6 +48,12 @@ const COL_BYTES: f32 = 88.;
 const COL_SHARED: f32 = 104.;
 const COL_COMMIT: f32 = 116.;
 const COL_BAR: f32 = 120.;
+/// The name column takes the width the others leave, down to this; a narrower
+/// table scrolls horizontally.
+const NAME_MIN: f32 = 220.;
+/// Narrowest the table gets before it scrolls horizontally.
+const TABLE_MIN: f32 =
+    NAME_MIN + COL_PROCESSES + 3. * COL_BYTES + COL_SHARED + COL_COMMIT + COL_BAR;
 /// Expander in front of an application's name; process rows are indented by it.
 const EXPANDER: f32 = 16.;
 /// Kind icon tile in front of an application's name.
@@ -276,6 +282,8 @@ pub struct ApplicationsView {
     /// Wall-clock time the shown data arrived.
     updated_at: Option<ClockTime>,
     table_scroll: ScrollState,
+    /// Horizontal scroll of the table, when the window is too narrow for it.
+    table_scroll_x: ScrollState,
     detail_scroll: ScrollState,
     /// Running as administrator; changes what the "could not be read" notice says.
     elevated: bool,
@@ -347,6 +355,7 @@ impl ApplicationsView {
             refreshing: false,
             updated_at: None,
             table_scroll: ScrollState::default(),
+            table_scroll_x: ScrollState::default(),
             detail_scroll: ScrollState::default(),
             elevated: elevation::is_elevated(),
             _poll: poll,
@@ -553,7 +562,6 @@ impl ApplicationsView {
         row: usize,
         app: &AppAttribution,
         selected: &str,
-        max_total: u64,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mode = self.mode;
@@ -646,26 +654,21 @@ impl ApplicationsView {
                 ),
             ))
             .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
-            .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
-                &segments(&app.usage, mode, self.breakdown),
-                max_total,
-                px(8.),
-            )))
+            .child(
+                div()
+                    .w(px(COL_BAR))
+                    .flex_none()
+                    .px_2()
+                    .child(composition_bar(
+                        &segments(&app.usage, mode, self.breakdown),
+                        px(8.),
+                    )),
+            )
     }
 
     fn app_table(&self, a: &Attribution, selected: &str, cx: &mut Context<Self>) -> Div {
         let mode = self.mode;
         let rows = table_rows(a, self.filter, self.sort, mode, &self.expanded);
-        // Bars are relative to the largest application in the table.
-        let max_total = rows
-            .iter()
-            .filter_map(|row| match *row {
-                TableRow::App(i) => Some(a.apps[i].total(mode)),
-                TableRow::Process { .. } => None,
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
         let selected = selected.to_string();
         // Only the rows in view are built and laid out; the table is redrawn on
         // every hover change, so building all of them costs CPU time.
@@ -680,7 +683,7 @@ impl ApplicationsView {
                     .filter_map(|i| {
                         Some(match *rows.get(i)? {
                             TableRow::App(app) => this
-                                .app_row(i, a.apps.get(app)?, &selected, max_total, cx)
+                                .app_row(i, a.apps.get(app)?, &selected, cx)
                                 .into_any_element(),
                             TableRow::Process { app, process } => process_row(
                                 i,
@@ -688,7 +691,6 @@ impl ApplicationsView {
                                 &a.apps.get(app)?.image,
                                 mode,
                                 this.breakdown,
-                                max_total,
                             )
                             .into_any_element(),
                         })
@@ -752,8 +754,17 @@ impl ApplicationsView {
             .min_h(px(0.))
             .gap_0()
             .p_2()
-            .child(header)
-            .child(scroll_list(&self.table_scroll, list).flex_1())
+            .child(
+                scroll_table(
+                    "app-table-x",
+                    &self.table_scroll_x,
+                    &self.table_scroll,
+                    header,
+                    list,
+                    px(TABLE_MIN),
+                )
+                .flex_1(),
+            )
     }
 }
 
@@ -846,7 +857,6 @@ fn process_row(
     app_image: &str,
     mode: SharedMode,
     breakdown: Breakdown,
-    max_total: u64,
 ) -> Stateful<Div> {
     let limited = !p.accessible;
     // A window title says the most; the image name only when it is not the
@@ -899,11 +909,16 @@ fn process_row(
         ))
         .child(cell(COL_BYTES, at_least(p.usage.total(mode), limited)))
         .child(cell(COL_COMMIT, format_bytes(p.private_commit)))
-        .child(div().w(px(COL_BAR)).flex_none().px_2().child(stacked_bar(
-            &segments(&p.usage, mode, breakdown),
-            max_total,
-            px(6.),
-        )))
+        .child(
+            div()
+                .w(px(COL_BAR))
+                .flex_none()
+                .px_2()
+                .child(composition_bar(
+                    &segments(&p.usage, mode, breakdown),
+                    px(6.),
+                )),
+        )
 }
 
 /// Most characters of a command line shown in a tooltip.
@@ -1354,9 +1369,10 @@ fn notice(text: impl IntoElement) -> Div {
         .child(text)
 }
 
-/// The name column: takes the width the numeric columns leave over.
+/// The name column: takes the width the numeric columns leave over, at least
+/// `NAME_MIN` (the table then scrolls horizontally).
 fn name_cell() -> Div {
-    div().flex_1().min_w(px(0.)).px_2()
+    div().flex_1().min_w(px(NAME_MIN)).px_2()
 }
 
 /// An empty right-aligned numeric column.
@@ -1372,6 +1388,12 @@ fn cell(width: f32, text: impl Into<SharedString>) -> Div {
 
 fn bytes_cell(bytes: u64) -> Div {
     cell(COL_BYTES, format_bytes(bytes))
+}
+
+/// A full-width bar of what `parts` are made of, whatever their total, so rows
+/// compare by structure rather than size (the columns give the sizes).
+fn composition_bar(parts: &[Segment], height: gpui::Pixels) -> Div {
+    stacked_bar(parts, parts.iter().map(|part| part.bytes).sum(), height)
 }
 
 /// One continuous horizontal bar, segment lengths relative to `max`; only the

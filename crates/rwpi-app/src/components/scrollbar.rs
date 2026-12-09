@@ -1,4 +1,4 @@
-//! Vertical scrollbar overlay for a scrolling `div`.
+//! Scrollbar overlays for scrolling elements.
 //!
 //! GPUI has no scrollbar of its own (Zed's lives in its `ui` crate). This one is
 //! painted from the element's [`ScrollHandle`] after the scrolled element is laid
@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, rgb, Bounds, DispatchPhase, Div, ElementId, Hitbox,
-    HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle, UniformList, UniformListScrollHandle, UniformListScrollState,
+    canvas, div, fill, point, prelude::*, px, rgb, size, Along, Axis, Bounds, DispatchPhase, Div,
+    ElementId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollHandle, UniformList, UniformListScrollHandle, UniformListScrollState,
 };
 
 use crate::theme;
@@ -23,9 +23,9 @@ const MIN_THUMB: Pixels = px(24.);
 #[derive(Clone)]
 pub struct ScrollState {
     handle: ScrollHandle,
-    /// The same scroll position, for a `uniform_list` ([`scroll_list`]).
+    /// The same scroll position, for a `uniform_list` ([`scroll_table`]).
     list: UniformListScrollHandle,
-    /// While dragging: where in the thumb it was grabbed (distance from its top).
+    /// While dragging: where in the thumb it was grabbed (distance from its start).
     grab: Rc<Cell<Option<Pixels>>>,
 }
 
@@ -43,15 +43,48 @@ impl Default for ScrollState {
     }
 }
 
-/// A `uniform_list` with a scrollbar: only the visible rows are built and laid
-/// out, which matters for long tables (every hover redraws the window). Size the
-/// returned element (e.g. `flex_1()`); the list fills it.
-pub fn scroll_list(state: &ScrollState, list: UniformList) -> Div {
+/// A table: `header` above the rows of a `uniform_list`, which builds and lays
+/// out only the visible rows (that matters for long tables: every hover redraws
+/// the window). Header and rows are at least `min_width` wide and
+/// scrolled horizontally together when the table is narrower; the rows also
+/// scroll vertically. The vertical scrollbar stays at the table's right edge,
+/// beside the rows, wherever it is scrolled horizontally. Size the returned
+/// element (e.g. `flex_1()`); the table fills it.
+pub fn scroll_table(
+    id: impl Into<ElementId>,
+    x: &ScrollState,
+    y: &ScrollState,
+    header: impl IntoElement,
+    mut list: UniformList,
+    min_width: Pixels,
+) -> Div {
+    // Otherwise the list turns a horizontal wheel (Shift+wheel) into a vertical
+    // scroll, as the table does a vertical one into a horizontal scroll.
+    list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
     div()
         .relative()
+        .min_w(px(0.))
         .min_h(px(0.))
-        .child(list.size_full().track_scroll(&state.list))
-        .child(scrollbar(state))
+        .child(
+            div()
+                .id(id)
+                .size_full()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&x.handle)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(min_width)
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(list.w_full().flex_1().min_h(px(0.)).track_scroll(&y.list)),
+                ),
+        )
+        .child(scrollbar(y, Axis::Vertical))
+        .child(scrollbar(x, Axis::Horizontal))
 }
 
 /// `content` scrolled vertically, with a scrollbar. Size the returned element
@@ -68,10 +101,11 @@ pub fn scroll_y(id: impl Into<ElementId>, state: &ScrollState, content: impl Int
                 .track_scroll(&state.handle)
                 .child(content),
         )
-        .child(scrollbar(state))
+        .child(scrollbar(state, Axis::Vertical))
 }
 
-/// Thumb geometry within a track, from the current scroll state.
+/// Thumb geometry within a track, from the current scroll state; along the
+/// scroll axis (`top` is the left end for a horizontal scrollbar).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Thumb {
     top: f32,
@@ -103,27 +137,71 @@ fn offset_for(thumb: Thumb, top: f32, max_offset: f32) -> f32 {
     (top / thumb.travel).clamp(0., 1.) * max_offset
 }
 
-/// Overlay scrollbar along the right edge of its parent, which must be
-/// `relative()` and have the scrolled element (tracking `state.handle`) as an
-/// earlier child, so that element is laid out before the scrollbar is painted.
-fn scrollbar(state: &ScrollState) -> impl IntoElement {
+/// The part of `bounds` that lies within `viewport` along `axis`.
+fn track_bounds(
+    bounds: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    axis: Axis,
+) -> Option<Bounds<Pixels>> {
+    let start = viewport.origin.along(axis).max(bounds.origin.along(axis));
+    let end = (viewport.origin.along(axis) + viewport.size.along(axis))
+        .min(bounds.origin.along(axis) + bounds.size.along(axis));
+    (end > start).then(|| {
+        Bounds::new(
+            bounds.origin.apply_along(axis, |_| start),
+            bounds.size.apply_along(axis, |_| end - start),
+        )
+    })
+}
+
+/// Overlay scrollbar along the right edge of its parent (the bottom edge for
+/// `Axis::Horizontal`), which must be `relative()` and have the scrolled element
+/// (tracking `state.handle`) in an earlier child, so that element is laid out
+/// before the scrollbar. The track spans only the scrolled element's viewport
+/// along `axis`, so it leaves out a table header above the rows.
+fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
     let handle = state.handle.clone();
     let grab = state.grab.clone();
-    canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-        move |track: Bounds<Pixels>, hitbox: Hitbox, window, _| {
-            let max_offset = f32::from(handle.max_offset().y);
-            let offset = -f32::from(handle.offset().y);
-            let viewport = f32::from(handle.bounds().size.height);
-            let Some(geom) = thumb(f32::from(track.size.height), viewport, max_offset, offset)
-            else {
+    let viewport = state.handle.clone();
+    let bar = canvas(
+        move |bounds, window, _| {
+            track_bounds(bounds, viewport.bounds(), axis)
+                .map(|track| (track, window.insert_hitbox(track, HitboxBehavior::Normal)))
+        },
+        move |_, prepainted: Option<(Bounds<Pixels>, Hitbox)>, window, _| {
+            let Some((track, hitbox)) = prepainted else {
                 return;
+            };
+            let max_offset = f32::from(handle.max_offset().along(axis));
+            let offset = -f32::from(handle.offset().along(axis));
+            let viewport = f32::from(handle.bounds().size.along(axis));
+            let Some(geom) = thumb(
+                f32::from(track.size.along(axis)),
+                viewport,
+                max_offset,
+                offset,
+            ) else {
+                return;
+            };
+            // Scrolls so the thumb starts at `top`; the other axis keeps its offset.
+            let scroll_to = {
+                let handle = handle.clone();
+                move |top: f32| {
+                    let offset = -px(offset_for(geom, top, max_offset));
+                    handle.set_offset(handle.offset().apply_along(axis, |_| offset));
+                }
+            };
+            let along = move |position: Point<Pixels>| {
+                f32::from(position.along(axis) - track.origin.along(axis))
             };
 
             let dragging = grab.get().is_some();
+            // Inset across the axis only.
+            let inset = point(px(2.), px(2.)).apply_along(axis, |_| px(0.));
             let thumb_bounds = Bounds::new(
-                point(track.origin.x + px(2.), track.origin.y + px(geom.top)),
-                gpui::size(track.size.width - px(4.), px(geom.height)),
+                (track.origin + inset).apply_along(axis, |start| start + px(geom.top)),
+                (track.size - size(inset.x * 2., inset.y * 2.))
+                    .apply_along(axis, |_| px(geom.height)),
             );
             let color = if dragging || hitbox.is_hovered(window) {
                 theme::TEXT_MUTED
@@ -133,9 +211,9 @@ fn scrollbar(state: &ScrollState) -> impl IntoElement {
             window.paint_quad(fill(thumb_bounds, rgb(color)).corner_radii(px(3.)));
 
             window.on_mouse_event({
-                let handle = handle.clone();
                 let grab = grab.clone();
                 let hitbox = hitbox.clone();
+                let scroll_to = scroll_to.clone();
                 move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
                         || ev.button != MouseButton::Left
@@ -143,14 +221,13 @@ fn scrollbar(state: &ScrollState) -> impl IntoElement {
                     {
                         return;
                     }
-                    let y = f32::from(ev.position.y - track.origin.y);
-                    let in_thumb = y >= geom.top && y < geom.top + geom.height;
+                    let at = along(ev.position);
+                    let in_thumb = at >= geom.top && at < geom.top + geom.height;
                     let grabbed_at = if in_thumb {
-                        y - geom.top
+                        at - geom.top
                     } else {
                         // Jump so the thumb is centred on the click, then drag from there.
-                        let top = y - geom.height / 2.;
-                        handle.set_offset(point(px(0.), -px(offset_for(geom, top, max_offset))));
+                        scroll_to(at - geom.height / 2.);
                         geom.height / 2.
                     };
                     grab.set(Some(px(grabbed_at)));
@@ -159,7 +236,6 @@ fn scrollbar(state: &ScrollState) -> impl IntoElement {
                 }
             });
             window.on_mouse_event({
-                let handle = handle.clone();
                 let grab = grab.clone();
                 move |ev: &MouseMoveEvent, _, window, _| {
                     let Some(grabbed_at) = grab.get() else {
@@ -168,8 +244,7 @@ fn scrollbar(state: &ScrollState) -> impl IntoElement {
                     if !ev.dragging() {
                         return;
                     }
-                    let top = f32::from(ev.position.y - track.origin.y - grabbed_at);
-                    handle.set_offset(point(px(0.), -px(offset_for(geom, top, max_offset))));
+                    scroll_to(along(ev.position) - f32::from(grabbed_at));
                     window.refresh();
                 }
             });
@@ -179,12 +254,11 @@ fn scrollbar(state: &ScrollState) -> impl IntoElement {
                 }
             });
         },
-    )
-    .absolute()
-    .top_0()
-    .right_0()
-    .h_full()
-    .w(WIDTH)
+    );
+    match axis {
+        Axis::Vertical => bar.absolute().top_0().right_0().h_full().w(WIDTH),
+        Axis::Horizontal => bar.absolute().bottom_0().left_0().w_full().h(WIDTH),
+    }
 }
 
 #[cfg(test)]
@@ -218,5 +292,39 @@ mod tests {
         assert_eq!(offset_for(t, t.top, 600.), 300.);
         assert_eq!(offset_for(t, -10., 600.), 0.);
         assert_eq!(offset_for(t, 1000., 600.), 600.);
+    }
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn vertical_track_leaves_out_what_is_above_the_rows() {
+        // Canvas along the whole right edge; rows start under a 20 px header.
+        let track = track_bounds(
+            bounds(392., 0., 8., 300.),
+            bounds(-150., 20., 550., 280.),
+            Axis::Vertical,
+        );
+        assert_eq!(track, Some(bounds(392., 20., 8., 280.)));
+    }
+
+    #[test]
+    fn horizontal_track_spans_the_viewport_width() {
+        let track = track_bounds(
+            bounds(0., 292., 400., 8.),
+            bounds(0., 0., 400., 300.),
+            Axis::Horizontal,
+        );
+        assert_eq!(track, Some(bounds(0., 292., 400., 8.)));
+        // Not laid out yet: no track.
+        assert_eq!(
+            track_bounds(
+                bounds(0., 292., 400., 8.),
+                Bounds::default(),
+                Axis::Horizontal
+            ),
+            None
+        );
     }
 }

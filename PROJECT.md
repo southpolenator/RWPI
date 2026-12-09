@@ -112,8 +112,9 @@ collectors (background thread, periodic) --Sample--> channel --> core::Store -->
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
-  view) to get a draggable overlay scrollbar; long lists use `scroll_list` with a
-  `uniform_list` instead.
+  view) to get a draggable overlay scrollbar; tables use `scroll_table` with a
+  `uniform_list` instead (rows scroll vertically, header and rows together
+  horizontally once narrower than the columns need).
 
 ### Battery and CPU use
 
@@ -144,7 +145,7 @@ view and collector follows these rules (the current mechanism is described under
   and avoid one-off costs of seconds; per-application detail that needs them
   belongs in an on-demand explorer view, not in an overview.
 - **Build only what is visible.** Long lists use `uniform_list`
-  (`components::scrollbar::scroll_list`), so a redraw builds and lays out only
+  (`components::scrollbar::scroll_table`), so a redraw builds and lays out only
   the rows in view; rows then need one fixed height.
 - **Render only on change.** Re-render when data or settings change, not on a timer:
   show when data is from as a wall-clock time ("Updated 12:44:17"), not as an age
@@ -273,7 +274,15 @@ sampling, ~1 ms rendering.
 `MEM_IMAGE`/`MEM_MAPPED` regions are keyed by mapped file (`GetMappedFileNameW` on the
 allocation base) and page offset in the mapping, so sharers are counted exactly.
 `rwpi_core::attribution::attribute` then charges each sharer 1/N of a page and
-computes per-app "freed if closed" (private + pages no other app uses). The
+computes per-app "freed if closed" (private + pages no other app uses). Pages
+shared only among one app's processes count once for the app in both "Shared
+pages" modes. Pages it shares with other apps are split by process under "Split
+fairly" (an app with 3 of a page's 4 sharers takes ¾; closing it hands the page to
+the remaining sharers) and charged once per app under "Charge fully". Process rows
+keep the per-process figures: fair 1/N, full every page in the working set. To
+count each page once per app without a map per app, processes are charged app by
+app and the sharer maps note how many views the current app has had
+(`Sharers::charge`); this added ~5–10 ms to `attribute()`. The
 Applications table lists apps by it ("Freed" column) by default; clicking a column
 header sorts by that column (again: reverses the order). An app with several
 processes expands (chevron) into one row per process, sorted by the same column;
@@ -400,7 +409,12 @@ longer intervals):
 
 Browser tab reading was removed (see "Applications, services, Windows, kernel").
 
-The Applications table is a `uniform_list` (`components::scrollbar::scroll_list`):
+Each row's bar shows what the app or process consists of (by sharing or by
+content), always full width, not its size relative to other rows; the columns
+give the sizes. The Name column takes the width the fixed columns leave, down to
+220 px; a narrower table scrolls horizontally (Shift+wheel or the scrollbar).
+
+The Applications table is a `uniform_list` (`components::scrollbar::scroll_table`):
 only the visible rows are built and laid out, which matters because every hover
 change redraws the window. Moving the mouse over the table for 5 s cost ~500 ms
 of CPU with all ~215 rows built and ~70 ms afterwards. GPUI itself wakes the main
