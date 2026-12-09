@@ -140,8 +140,13 @@ CPU tab's total load are the same readings.
   the mouse leaves tab and pop-up. Clicking the tab itself
   opens the area's last shown view. Pages do not repeat the area/view name as
   a title. The CPU tab shows the total load after its label (fixed width, so the
-  tab does not move), from the CPU charts' samples (experimental: area tabs with
-  live totals may replace the Overview page). Toolbar right: a shield +
+  tab does not move), from the CPU charts' samples, and the RAM tab memory in use
+  as a share of the RAM Windows can use (as Task Manager), from the RAM Usage
+  chart's samples; each over a meter rising from the tab's underline to that share
+  of its height (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
+  unfilled share; both opaque and dark enough for `TEXT` on them on any tab
+  background) (experimental: area tabs with live totals may replace the
+  Overview page). Toolbar right: a shield +
   "Administrator" indicator, green when elevated,
   red (click to restart elevated) when not, and a gear button opening Settings.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as

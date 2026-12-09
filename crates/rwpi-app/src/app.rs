@@ -16,7 +16,7 @@ use crate::{
     components::{
         toolbar::{
             admin_indicator, area_tab, icon_button, spacer, toolbar, view_strip, views_group,
-            TAB_UNDERLINE,
+            TabFigure, TAB_UNDERLINE,
         },
         widgets::segment,
     },
@@ -272,9 +272,12 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The CPU tab shows the total load from the charts' samples.
+        // The CPU and RAM tabs show the total load and memory in use from the
+        // charts' samples.
         let cpu_data = DataProvider::global(cx).cpu.clone();
         cx.observe(&cpu_data, |_, _, cx| cx.notify()).detach();
+        let memory_data = DataProvider::global(cx).memory.clone();
+        cx.observe(&memory_data, |_, _, cx| cx.notify()).detach();
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
             &applications,
@@ -497,14 +500,29 @@ impl RootView {
         .detach();
     }
 
-    /// A live figure shown on an area's tab: the CPU tab's total load.
-    fn figure(&self, area: Area, cx: &App) -> Option<String> {
+    /// A live figure shown on an area's tab: the CPU tab's total load, the RAM
+    /// tab's memory in use.
+    fn figure(&self, area: Area, cx: &App) -> Option<TabFigure> {
         match area {
             Area::Cpu => {
                 let load = DataProvider::global(cx).cpu.read(cx).total()?;
-                Some(format!("{:.0}%", load.usage))
+                Some(TabFigure {
+                    text: format!("{:.0}%", load.usage),
+                    meter: load.usage / 100.,
+                })
             }
-            Area::Overview | Area::Memory | Area::Applications => None,
+            Area::Memory => {
+                let share = DataProvider::global(cx)
+                    .memory
+                    .read(cx)
+                    .usage()?
+                    .in_use_share();
+                Some(TabFigure {
+                    text: format!("{:.0}%", share * 100.),
+                    meter: share as f32,
+                })
+            }
+            Area::Overview | Area::Applications => None,
         }
     }
 

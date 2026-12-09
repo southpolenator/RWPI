@@ -100,6 +100,11 @@ impl MemoryData {
         self.history.clone()
     }
 
+    /// The latest usage reading (the chart's newest point).
+    pub fn usage(&self) -> Option<MemoryUsePoint> {
+        self.history.points().last().copied()
+    }
+
     /// The latest snapshot, however old.
     pub fn snapshot(&self) -> Option<Arc<MemorySnapshot>> {
         self.snapshot.clone()

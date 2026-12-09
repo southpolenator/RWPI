@@ -301,6 +301,17 @@ impl MemoryUsePoint {
             free,
         }
     }
+
+    /// In use as a share (0 to 1) of the RAM Windows can use, as Task Manager's
+    /// memory percentage. Zero when no RAM is reported.
+    pub fn in_use_share(&self) -> f64 {
+        let usable = self.in_use + self.cache + self.free;
+        if usable == 0 {
+            0.
+        } else {
+            self.in_use as f64 / usable as f64
+        }
+    }
 }
 
 /// The few counters the usage chart needs, all cheap to read (no process list), so
@@ -517,6 +528,14 @@ mod tests {
         assert_eq!(p.free, 2 * GB);
         assert_eq!(p.in_use, 18 * GB);
         assert_eq!(p.hardware_reserved + p.in_use + p.cache + p.free, 32 * GB);
+        // Of the 31 GB Windows can use, not the 32 GB installed.
+        assert!((p.in_use_share() - 18. / 31.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn in_use_share_of_no_ram_is_zero() {
+        let p = MemoryUsePoint::new(&MemoryUsage::default(), Instant::now(), Duration::ZERO);
+        assert_eq!(p.in_use_share(), 0.);
     }
 
     #[test]

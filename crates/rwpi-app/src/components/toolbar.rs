@@ -1,7 +1,7 @@
 //! The window toolbar (area tabs, elevation status), the strip with the current
 //! area's views below it, and the hover pop-up showing another area's views.
 
-use gpui::{div, prelude::*, px, rgb, svg, Div, ElementId, Pixels, Stateful};
+use gpui::{div, prelude::*, px, relative, rgb, svg, Div, ElementId, Pixels, Stateful};
 
 use crate::{assets::SHIELD_ICON, components::tooltip, theme};
 
@@ -35,6 +35,13 @@ pub fn spacer() -> Div {
 /// as the figure changes.
 const TAB_FIGURE_WIDTH: f32 = 34.;
 
+/// A live figure on an area tab, with a meter drawn behind it.
+pub struct TabFigure {
+    pub text: String,
+    /// Fill of the meter, 0 (empty) to 1 (the tab's full height).
+    pub meter: f32,
+}
+
 /// An area tab (icon + label, and a live figure such as the area's total load).
 /// `selected`: its area is shown; `open`: its menu is showing. The caller adds
 /// `on_click`/`on_hover` and the menu as a child.
@@ -42,7 +49,7 @@ pub fn area_tab(
     id: impl Into<ElementId>,
     icon: &'static str,
     label: &'static str,
-    figure: Option<String>,
+    figure: Option<TabFigure>,
     selected: bool,
     open: bool,
 ) -> Stateful<Div> {
@@ -74,12 +81,31 @@ pub fn area_tab(
             theme::TEXT_MUTED
         })))
         .child(label)
+        // The figure spans the tab's height above the underline, so the meter
+        // rises from the underline; the text is centred over it. The text is
+        // `TEXT`, not muted, to stay readable on a filled meter.
         .children(figure.map(|figure| {
             div()
-                .w(px(TAB_FIGURE_WIDTH))
-                .text_right()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(figure)
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                // A little wider than the text, so the meter frames it.
+                .w(px(TAB_FIGURE_WIDTH + 4.))
+                .px_0p5()
+                .bg(rgb(theme::TAB_METER_TRACK))
+                .text_color(rgb(theme::TEXT))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(relative(figure.meter.clamp(0., 1.)))
+                        .bg(rgb(theme::TAB_METER)),
+                )
+                .child(div().relative().child(figure.text))
         }))
 }
 

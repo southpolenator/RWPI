@@ -13,6 +13,14 @@ pub const TEXT: u32 = 0xcdd6f4;
 pub const TEXT_MUTED: u32 = 0x9399b2;
 /// Marks the active tab.
 pub const ACCENT: u32 = 0x338ced;
+/// Meter behind a tab's live figure (the CPU tab's load). Opaque, so it looks the
+/// same on every tab background, and dark enough that `TEXT` on it keeps ~5.4:1
+/// contrast.
+pub const TAB_METER: u32 = 0x2d5287;
+/// Unfilled part of a tab's meter: lighter than every tab background (toolbar,
+/// selected, hovered) so the empty share shows, darker and greyer than the fill,
+/// `TEXT` on it ~8.6:1.
+pub const TAB_METER_TRACK: u32 = 0x313244;
 /// Status: something is in a good state (e.g. running elevated).
 pub const GOOD: u32 = 0x40c463;
 /// Status: something needs attention (e.g. not running elevated).
