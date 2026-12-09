@@ -16,7 +16,9 @@ mod imp {
 
     use anyhow::{bail, Context};
     use rwpi_core::apps::is_kernel_process;
-    use rwpi_core::memory::{CompressionStats, MemoryCounters, MemorySnapshot, PageFileUsage};
+    use rwpi_core::memory::{
+        CompressionStats, MemoryCounters, MemorySnapshot, MemoryUsage, PageFileUsage,
+    };
     use tracing::debug;
     use windows::core::{w, PCWSTR};
     use windows::Wdk::System::SystemInformation::{
@@ -63,6 +65,24 @@ mod imp {
             Ok(Self {
                 pdh,
                 processes: ProcessLister::default(),
+            })
+        }
+
+        /// Just what the usage chart needs: PDH memory lists and total RAM, without
+        /// the process list that makes up most of a snapshot's cost.
+        pub fn usage(&mut self) -> anyhow::Result<MemoryUsage> {
+            self.pdh.collect()?;
+            let [.., standby_reserve, standby_normal, standby_core, modified, free] =
+                self.pdh.bytes;
+            let perf = performance_info()?;
+            Ok(MemoryUsage {
+                installed: installed_memory(),
+                total: perf.PhysicalTotal as u64 * perf.PageSize as u64,
+                free: read_large(free)?,
+                cache: read_large(standby_reserve)?
+                    + read_large(standby_normal)?
+                    + read_large(standby_core)?
+                    + read_large(modified)?,
             })
         }
 
@@ -360,8 +380,11 @@ mod imp {
         #[test]
         fn reads_live_snapshot() {
             let mut collector = MemoryCollector::new().expect("collector");
+            let usage = collector.usage().expect("usage");
             let snap = collector.snapshot().expect("snapshot");
             let c = &snap.counters;
+            assert_eq!(usage.total, c.total);
+            assert!(usage.free + usage.cache <= usage.total);
             assert!(c.total > 0);
             assert!(c.free + c.standby() + c.modified <= c.total);
             assert!(c.commit_total > 0 && c.commit_total <= c.commit_limit);
@@ -398,12 +421,16 @@ mod imp {
 
 #[cfg(not(windows))]
 mod stub {
-    use rwpi_core::memory::MemorySnapshot;
+    use rwpi_core::memory::{MemorySnapshot, MemoryUsage};
 
     pub struct MemoryCollector;
 
     impl MemoryCollector {
         pub fn new() -> anyhow::Result<Self> {
+            anyhow::bail!("memory collector is only available on Windows")
+        }
+
+        pub fn usage(&mut self) -> anyhow::Result<MemoryUsage> {
             anyhow::bail!("memory collector is only available on Windows")
         }
 

@@ -1,5 +1,9 @@
 //! System memory view: where physical RAM goes, grouped into in use, cache and free.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -9,7 +13,8 @@ use gpui::{
 };
 use rwpi_collectors::{memory::MemoryCollector, power};
 use rwpi_core::memory::{
-    format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsePoint,
+    format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsage,
+    MemoryUsePoint,
 };
 
 use crate::{
@@ -60,29 +65,60 @@ pub struct MemoryView {
     chart_mouse: Option<Point<Pixels>>,
     /// Current sampling interval, from Settings.
     interval: Duration,
+    /// Whether the view is shown: the sampler then takes full snapshots, otherwise
+    /// only the cheap counters the usage chart needs.
+    shown: Arc<AtomicBool>,
     control: SamplerControl,
     _poll: Task<()>,
+}
+
+/// One sample: the usage chart's counters always, the full snapshot while the view
+/// is shown. Timed where it is taken: the UI picks it up up to 200 ms later.
+struct Sample {
+    taken: Instant,
+    usage: MemoryUsage,
+    snapshot: Option<MemorySnapshot>,
 }
 
 impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let interval = cx.global::<Settings>().system_update.interval();
-        // Active from the start: System is the first screen shown. Samples are timed
-        // where they are taken: the UI picks them up up to 200 ms later.
+        // Shown from the start: System is the first screen. The sampler runs as long
+        // as the app does, so the usage chart has the app's whole history; while the
+        // view is hidden it reads only the cheap counters (no process list).
+        let shown = Arc::new(AtomicBool::new(true));
+        let sampler_shown = shown.clone();
         let (rx, control) = sampler::spawn(
             "memory-sampler",
             Schedule::Every(interval),
             true,
             MemoryCollector::new,
-            |collector| {
-                let snapshot = collector.snapshot()?;
-                Ok((Instant::now(), snapshot))
+            move |collector| {
+                let snapshot = if sampler_shown.load(Ordering::Relaxed) {
+                    Some(collector.snapshot()?)
+                } else {
+                    None
+                };
+                let usage = match &snapshot {
+                    Some(snapshot) => MemoryUsage::from(&snapshot.counters),
+                    None => collector.usage()?,
+                };
+                Ok(Sample {
+                    taken: Instant::now(),
+                    usage,
+                    snapshot,
+                })
             },
         );
-        let poll = sampler::forward_latest(cx, rx, |view: &mut Self, (taken, snapshot)| {
-            view.history
-                .push(MemoryUsePoint::new(&snapshot, taken, view.interval));
-            view.latest = Some(snapshot);
+        let poll = sampler::forward_latest(cx, rx, |view: &mut Self, sample: Sample| {
+            view.history.push(MemoryUsePoint::new(
+                &sample.usage,
+                sample.taken,
+                view.interval,
+            ));
+            if let Some(snapshot) = sample.snapshot {
+                view.latest = Some(snapshot);
+            }
         });
         cx.observe_global::<Settings>(|view, cx| {
             let interval = cx.global::<Settings>().system_update.interval();
@@ -101,14 +137,19 @@ impl MemoryView {
             chart_bounds: ChartBounds::default(),
             chart_mouse: None,
             interval,
+            shown,
             control,
             _poll: poll,
         }
     }
 
-    /// Samples only while the view is visible.
+    /// Full snapshots only while the view is shown; on showing it, one at once, so
+    /// the bar is not left at the last snapshot from before it was hidden.
     pub fn set_active(&self, active: bool) {
-        self.control.set_active(active);
+        let was = self.shown.swap(active, Ordering::Relaxed);
+        if active && !was {
+            self.control.refresh();
+        }
     }
 
     /// The chart sample nearest to `position`; `None` off the chart or in a gap.
@@ -854,11 +895,6 @@ fn legend_entry(cat: &Category, picker: &Picker) -> Stateful<Div> {
 /// Details of the category picked in the bar or legend, shown under the bar.
 fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64) -> Div {
     let c = &snap.counters;
-    match cat.kind {
-        Kind::Compression => return compression_panel(c),
-        Kind::Modified => return modified_panel(c),
-        _ => {}
-    }
     let items = detail_items(snap, cat.kind);
     panel()
         .child(
@@ -880,6 +916,10 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64) -> Div {
                 ))),
         )
         .child(muted(explanation(cat.kind)))
+        .when(cat.kind == Kind::Compression, |d| {
+            d.child(compression_details(c))
+        })
+        .when(cat.kind == Kind::Modified, |d| d.child(modified_details(c)))
         .when(!items.is_empty(), |d| {
             d.child(
                 div()
@@ -944,7 +984,16 @@ fn explanation(kind: Kind) -> &'static str {
             "Pages holding nothing. Windows zeroes free pages in the background before \
              handing them out."
         }
-        Kind::Compression | Kind::Modified => "",
+        Kind::Compression => {
+            "Memory trimmed from programs, compressed in RAM instead of written to \
+             disk. Its size is the working set of the Memory Compression process."
+        }
+        Kind::Modified => {
+            "Pages taken from programs that changed since they were last saved. \
+             Windows saves them (to the compression store or page file, or back to \
+             their file) and then they become standby. Until then they cannot be \
+             reused; a program that touches one gets it back without a disk read."
+        }
     }
 }
 
@@ -1003,18 +1052,17 @@ fn detail_items(snap: &MemorySnapshot, kind: Kind) -> Vec<(String, u64)> {
     }
 }
 
-fn compression_panel(c: &MemoryCounters) -> Div {
+/// What the compression store holds, under its box's header (which gives its size).
+fn compression_details(c: &MemoryCounters) -> Div {
     let color = theme::SERIES[3];
-    let panel = panel().child(heading("Compression store")).child(muted(
-        "Memory trimmed from programs, compressed in RAM instead of written to disk.",
-    ));
+    let details = div().flex().flex_col().gap_3();
     // Contents unknown or the store is empty: only its size is known.
     let (Some(stats), Some(not_in_ram), Some(in_ram)) = (
         c.compression,
         c.compression_not_in_ram(),
         c.compression_in_ram(),
     ) else {
-        return panel.child(kv("In RAM", format_bytes(c.compression_store)));
+        return details.child(muted("What the store holds could not be read."));
     };
 
     let figure = |label: &'static str, value: String, color: u32| {
@@ -1060,7 +1108,7 @@ fn compression_panel(c: &MemoryCounters) -> Div {
             .child(div().text_color(rgb(theme::TEXT)).child(right))
     };
 
-    panel
+    details
         .child(
             div()
                 .flex()
@@ -1115,20 +1163,15 @@ fn compression_panel(c: &MemoryCounters) -> Div {
         ))
 }
 
-fn modified_panel(c: &MemoryCounters) -> Div {
+/// How fast modified pages are saved, under the Modified box's header (which gives
+/// how many wait).
+fn modified_details(c: &MemoryCounters) -> Div {
     let written = c
         .bytes_written_per_sec
         .map(|b| format!("{}/s", format_bytes(b as u64)))
         .unwrap_or_else(|| "–".into());
-    panel()
-        .child(heading("Modified"))
-        .child(muted(
-            "Pages taken from programs that changed since they were last saved. Windows \
-             saves them (to the compression store or page file, or back to their file) \
-             and then they become standby. Until then they cannot be reused; a program \
-             that touches one gets it back without a disk read.",
-        ))
-        .child(kv("Waiting to be saved", format_bytes(c.modified)))
+    div()
+        .w(px(DETAIL_ITEM_WIDTH))
         .child(kv("Written to disk", written))
 }
 

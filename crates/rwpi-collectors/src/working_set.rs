@@ -75,7 +75,7 @@ mod imp {
 
     use super::ScanDetail;
     use crate::identity::IdentityResolver;
-    use crate::process::{ProcessEntry, ProcessLister, COMPRESSION_PROCESS};
+    use crate::process::{ProcessEntry, ProcessLister};
 
     /// `PSAPI_WORKING_SET_BLOCK` bit fields.
     const SHARE_COUNT_SHIFT: usize = 5;
@@ -210,8 +210,7 @@ mod imp {
 
         pub fn scan(&mut self) -> anyhow::Result<WorkingSetScan> {
             let start = Instant::now();
-            let mut entries = self.lister.entries()?;
-            entries.retain(|p| p.memory.name != COMPRESSION_PROCESS);
+            let entries = self.lister.entries()?;
             let infos = self.identity.identify(&entries);
 
             let full = match (self.last_full, self.recheck) {

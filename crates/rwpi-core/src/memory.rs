@@ -286,22 +286,44 @@ pub struct MemoryUsePoint {
 }
 
 impl MemoryUsePoint {
-    pub fn new(snap: &MemorySnapshot, at: Instant, interval: Duration) -> Self {
-        let c = &snap.counters;
-        let b = snap.breakdown();
+    pub fn new(usage: &MemoryUsage, at: Instant, interval: Duration) -> Self {
+        // Clamped as in `MemorySnapshot::breakdown`, so the bands add up to the RAM.
+        let free = usage.free.min(usage.total);
+        let cache = usage.cache.min(usage.total - free);
         Self {
             at,
             interval,
-            hardware_reserved: c.installed.map_or(0, |i| i.saturating_sub(c.total)),
-            in_use: b.in_use(),
-            cache: b.cache(),
-            free: b.free,
+            hardware_reserved: usage.installed.map_or(0, |i| i.saturating_sub(usage.total)),
+            in_use: usage.total - free - cache,
+            cache,
+            free,
         }
     }
 }
 
-/// Memory use over the last `span`, oldest first. Samples are taken only while the
-/// System view is visible, so the history has gaps.
+/// The few counters the usage chart needs, all cheap to read (no process list), so
+/// they are sampled even while the System view is hidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub installed: Option<u64>,
+    pub total: u64,
+    pub free: u64,
+    /// Standby and modified lists.
+    pub cache: u64,
+}
+
+impl From<&MemoryCounters> for MemoryUsage {
+    fn from(c: &MemoryCounters) -> Self {
+        Self {
+            installed: c.installed,
+            total: c.total,
+            free: c.free,
+            cache: c.standby() + c.modified,
+        }
+    }
+}
+
+/// Memory use over the last `span`, oldest first. Gaps mark time without samples.
 #[derive(Debug, Clone)]
 pub struct MemoryHistory {
     span: Duration,
@@ -527,7 +549,12 @@ mod tests {
             },
             ..Default::default()
         };
-        let p = MemoryUsePoint::new(&snap, Instant::now(), Duration::from_secs(1));
+        let p = MemoryUsePoint::new(
+            &MemoryUsage::from(&snap.counters),
+            Instant::now(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(p.in_use, snap.breakdown().in_use());
         assert_eq!(p.hardware_reserved, GB);
         assert_eq!(p.cache, 11 * GB);
         assert_eq!(p.free, 2 * GB);

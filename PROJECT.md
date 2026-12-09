@@ -157,6 +157,11 @@ view and collector follows these rules (the current mechanism is described under
   a policy (the power source) run at most every 30 s.
 - Known exception, to be removed: `forward_latest` checks each sampler's channel
   every 200 ms while the app runs.
+- Deliberate exception: the System view's sampler keeps running while the view is
+  hidden, so the RAM Usage chart has the app's whole history. Hidden, it reads only
+  the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
+  `GetPerformanceInfo`, ~60 µs), not the process list; measured on Overview, the app
+  used ~14 ms of CPU per second with it, as without.
 
 ## Key technical decisions
 
@@ -232,11 +237,13 @@ the chart; one box at a time, clicking again hides it. The Commit panel is alway
 below the chart. The RAM Usage chart stacks installed RAM: hardware reserved, in use, cache, free
 (`MemoryHistory`, `components::chart::stacked_area`). One (logical) pixel is half a
 second, the fastest update speed, whatever speed is set, so a wider window shows
-more history; an hour is kept. It holds only samples taken while the view is
-visible: a pause of more than three sampling intervals is a gap. The history is
+more history; an hour is kept. Its samples are taken while the app runs, also while
+the view is hidden; a pause of more than three sampling intervals (the app was too
+busy, or suspended) is a gap. The history is
 kept in memory, not saved. Samples are timed on the sampler thread. Hovering the
 chart marks the nearest sample and shows its time (to the millisecond) and values
-(the chart records where it was painted, `ChartBounds`; the view re-renders only when the hovered sample changes). The chart's legend repeats the
+(the chart records where it was painted, `ChartBounds`; the view re-renders only
+when the hovered sample changes). The chart's legend repeats the
 latest values, so in a narrow window it is dropped instead of wrapped.
 
 The kernel's own memory (pools, drivers, file cache) is in no process's working
@@ -251,7 +258,13 @@ the page file (it matched page file in use within 1 % when measured). Pages
 written comes from `Pages Output/sec` (pages, not write operations) and counts
 only writes to disk, not to the store.
 
-Cost, release build: a System sample takes ~4 ms; the store query ~3 µs.
+Cost, release build (380 processes): a System sample takes ~4.2 ms, of which ~4 ms
+is the `SystemProcessInformation` call itself (it returns every thread too, ~775 KB);
+PDH collect ~20 µs, `GetPerformanceInfo` ~40 µs, the store query ~3 µs, the page
+file query and parsing next to nothing. Opening the PDH query takes ~420 ms, so the
+first sample arrives ~0.4 s after the view opens. With the view shown at the normal
+speed the app uses ~20 ms of CPU per second against ~15 ms on Overview: ~4 ms
+sampling, ~1 ms rendering.
 
 ### Per-application attribution
 
@@ -410,7 +423,8 @@ Samplers (`sampler.rs`) sleep on a condition variable until a sample is due or
 their control changes (pause, schedule, refresh request), so a paused or manual
 sampler does not wake up at all; the interval runs from the start of a sample.
 The first sample is taken as soon as a sampler is active, even when manual, so a
-view is never empty. The System view samples only while visible, at the update
+view is never empty. The System view takes full snapshots only while visible and
+the RAM Usage chart's counters always (see "Battery and CPU use"), at the update
 speed set in Settings (as Task Manager: high 0.5 s, normal 1 s by default, low 4 s).
 The UI still checks each sampler's channel every 200 ms (`forward_latest`).
 
