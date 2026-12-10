@@ -21,6 +21,9 @@ pub struct CpuTotals {
     pub reads: f64,
     pub writes: f64,
     pub other_io: f64,
+    /// Bytes read and written by read and write operations.
+    pub read_bytes: f64,
+    pub write_bytes: f64,
 }
 
 impl CpuTotals {
@@ -45,6 +48,8 @@ impl CpuTotals {
         self.reads += usage.reads * seconds;
         self.writes += usage.writes * seconds;
         self.other_io += usage.other_io * seconds;
+        self.read_bytes += usage.read_bytes * seconds;
+        self.write_bytes += usage.write_bytes * seconds;
     }
 
     pub fn sum(&mut self, other: &CpuTotals) {
@@ -57,6 +62,8 @@ impl CpuTotals {
         self.reads += other.reads;
         self.writes += other.writes;
         self.other_io += other.other_io;
+        self.read_bytes += other.read_bytes;
+        self.write_bytes += other.write_bytes;
     }
 }
 

@@ -343,6 +343,8 @@ mod imp {
                 read_operations: io.map_or(counted.read_operations, |io| io.ReadOperationCount),
                 write_operations: io.map_or(counted.write_operations, |io| io.WriteOperationCount),
                 other_operations: io.map_or(counted.other_operations, |io| io.OtherOperationCount),
+                read_bytes: io.map_or(counted.read_bytes, |io| io.ReadTransferCount),
+                write_bytes: io.map_or(counted.write_bytes, |io| io.WriteTransferCount),
                 handles: 0,
                 threads: 0,
             },

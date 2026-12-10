@@ -2,6 +2,7 @@
 //! return structured readings from `rwpi-core`.
 
 pub mod app_cpu;
+pub mod app_disk;
 pub mod app_network;
 pub mod cpu;
 pub mod disk;

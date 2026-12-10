@@ -10,6 +10,7 @@ use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
 use rwpi_core::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
 use rwpi_core::apps::AppKind;
 use rwpi_core::attribution::Noticeable;
+use rwpi_core::disk::{format_rate, AppsDisk};
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{format_throughput, AppsNetwork};
 use rwpi_core::process_map::ProcessId;
@@ -29,6 +30,7 @@ use crate::{
 pub(super) const COL_RAM: f32 = 104.;
 pub(super) const COL_CPU: f32 = 104.;
 pub(super) const COL_NETWORK: f32 = 104.;
+pub(super) const COL_DISK: f32 = 104.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
 pub(super) const UNKNOWN: &str = "–";
@@ -129,6 +131,8 @@ struct Source<'a> {
     memory: Option<&'a MemoryData>,
     /// Only with traffic per process (elevated).
     network: Option<&'a AppsNetwork>,
+    /// Physical disk I/O per process (elevated); file I/O is used without it.
+    disk: Option<&'a AppsDisk>,
 }
 
 impl Source<'_> {
@@ -137,6 +141,16 @@ impl Source<'_> {
         self.network
             .and_then(|n| super::network::use_of(self.cpu, n, processes).throughput)
             .map_or(0., |t| t.total())
+    }
+
+    /// Disk (or file) bytes per second of application `app`.
+    fn app_io(&self, app: usize) -> f64 {
+        let a = &self.cpu.apps[app];
+        super::disk::io_rate(self.cpu, self.disk, &a.usage, &a.processes)
+    }
+
+    fn process_io(&self, p: usize) -> f64 {
+        super::disk::io_rate(self.cpu, self.disk, &self.cpu.processes[p].usage, &[p])
     }
 
     fn app_freed(&self, app: usize) -> Option<u64> {
@@ -178,6 +192,7 @@ impl TableSource for Source<'_> {
             Column::Network => self
                 .traffic(&self.cpu.apps[a].processes)
                 .total_cmp(&self.traffic(&self.cpu.apps[b].processes)),
+            Column::Disk | Column::FileIo => self.app_io(a).total_cmp(&self.app_io(b)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -189,6 +204,7 @@ impl TableSource for Source<'_> {
                 .total()
                 .total_cmp(&self.cpu.processes[b].usage.total()),
             Column::Network => self.traffic(&[a]).total_cmp(&self.traffic(&[b])),
+            Column::Disk | Column::FileIo => self.process_io(a).total_cmp(&self.process_io(b)),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
     }
@@ -204,6 +220,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         cpu: view.cpu.as_ref()?,
         memory: view.memory.as_ref(),
         network: traffic_data(view),
+        disk: view.disk.as_deref(),
     };
     Some(table_rows(
         &source,
@@ -215,7 +232,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 }
 
 /// The columns; network only where traffic per process is measured (elevated).
-pub(super) fn columns(values: Values, traffic: bool) -> Vec<ColumnSpec> {
+pub(super) fn columns(values: Values, traffic: bool, disk: bool) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
         col(Column::Processes, "Proc.", super::COL_PROCESSES),
@@ -230,7 +247,19 @@ pub(super) fn columns(values: Values, traffic: bool) -> Vec<ColumnSpec> {
             col(Column::Network, "Network", COL_NETWORK).tip(super::network::NETWORK_TOOLTIP),
         );
     }
+    columns.push(disk_column(disk, COL_DISK));
     columns
+}
+
+/// Summary's disk column: physical disk I/O where it is measured (elevated),
+/// else file I/O, which every process has.
+pub(super) fn disk_column(disk: bool, width: f32) -> ColumnSpec {
+    use super::col;
+    if disk {
+        col(Column::Disk, "Disk", width).tip(super::disk::DISK_TOOLTIP)
+    } else {
+        col(Column::FileIo, "File I/O", width).tip(super::disk::FILE_TOOLTIP)
+    }
 }
 
 /// Unelevated: that network use per application needs administrator rights
@@ -303,6 +332,14 @@ pub(super) fn row(
             format_throughput(t.unwrap_or_default().total())
         })
     };
+    let io = |usage: &rwpi_core::app_cpu::CpuUse, processes: &[usize]| {
+        format_rate(super::disk::io_rate(
+            cpu,
+            view.disk.as_deref(),
+            usage,
+            processes,
+        ))
+    };
     Some(match row {
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
@@ -312,6 +349,7 @@ pub(super) fn row(
                 ram,
                 units.cpu(app.usage.total()),
                 network(&app.processes),
+                io(&app.usage, &app.processes),
             )
             .into_any_element()
         }
@@ -323,6 +361,7 @@ pub(super) fn row(
                 process_ram(memory, p, units),
                 units.cpu(p.usage.total()),
                 network(&[process]),
+                io(&p.usage, &[process]),
             )
             .into_any_element()
         }
@@ -340,6 +379,7 @@ pub(super) fn row(
                 UNKNOWN.into(),
                 units.cpu(usage.total()),
                 network(&exited),
+                io(&usage, &exited),
             )
             .into_any_element()
         }
@@ -404,10 +444,17 @@ pub(super) fn ram_of_process(
         )
 }
 
-fn cells(row: Stateful<Div>, ram: String, cpu: String, network: Option<String>) -> Stateful<Div> {
+fn cells(
+    row: Stateful<Div>,
+    ram: String,
+    cpu: String,
+    network: Option<String>,
+    io: String,
+) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
+        .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
 }
 
 /// A link to another page, for the selected application.
@@ -483,7 +530,8 @@ pub(super) fn detail(
                     .gap_6()
                     .child(page_link("Memory details", Page::Memory, cx))
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
-                    .child(page_link("Network", Page::Network, cx)),
+                    .child(page_link("Network", Page::Network, cx))
+                    .child(page_link("Disk", Page::Disk, cx)),
             )
             .child(heading("Processes"))
             .child(small_header(

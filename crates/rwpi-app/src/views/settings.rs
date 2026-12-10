@@ -127,14 +127,14 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System, CPU and Network normal (1 s); Applications every 15 s, \
-                 manual only on battery."
+                "Defaults: System, CPU, Network and Disk normal (1 s); Applications every \
+                 15 s, manual only on battery."
                     .to_owned(),
             ),
             Tab::Scanning => (
                 self.scanning_section(cx),
                 "Defaults: never recheck, size and contents, content breakdown on, network \
-                 traffic counted always."
+                 and disk I/O counted always."
                     .to_owned(),
             ),
             Tab::Display => {
@@ -201,6 +201,19 @@ impl SettingsDialog {
                  the app's whole history; IP configuration is read again only when \
                  Windows reports a change.",
             ))
+            .child(heading("Disk: update speed"))
+            .child(row(
+                "Update every",
+                self.choices(cx, "disk-update", settings.disk_update, |s, v| {
+                    s.disk_update = v
+                }),
+            ))
+            .child(muted(
+                "Disk counters are cheap to read (about 0.2 ms each time) and are \
+                 sampled even while the view is hidden, so the charts show the app's \
+                 whole history; disk models and volumes are read once, free space with \
+                 every update while the view is shown.",
+            ))
             .child(heading("Applications: refresh"))
             .child(muted(
                 "One refresh for the Applications views: the memory scan and the CPU \
@@ -254,20 +267,19 @@ impl SettingsDialog {
                  unrelated memory of one size can count as shared. Without the content \
                  breakdown, private memory is not split into code, data and heap.",
             ))
-            .child(heading("Applications: network traffic (administrator)"))
+            .child(heading(
+                "Applications: network and disk I/O (administrator)",
+            ))
             .child(row(
-                "Count traffic",
-                self.choices(cx, "network-trace", settings.network_trace, |s, v| {
-                    s.network_trace = v
-                }),
+                "Count",
+                self.choices(cx, "traces", settings.traces, |s, v| s.traces = v),
             ))
             .child(muted(
-                "Traffic per application comes from a kernel event trace, which only \
-                 administrators can start. Windows keeps no running total of it, so \
-                 \"Since clear\" includes only what the trace counted: always, or only \
-                 while an Applications page shows it. Measured: no visible cost with \
-                 ordinary traffic, at most ~32 ms of CPU per second under a flood of \
-                 small packets.",
+                "Network traffic and physical disk I/O per application come from \
+                 kernel event traces, which only administrators can start. Windows \
+                 keeps no running total of either, so \"Since clear\" includes only what \
+                 the traces counted: always, or only while an Applications page shows \
+                 them. Their cost grows with activity; see PROJECT.md for measurements.",
             ))
     }
 

@@ -243,10 +243,8 @@ mod imp {
                 net.reset_period();
                 net.pause();
                 loopback_traffic();
-                // Grouped by a CPU sample that knows this process.
-                let reading = cpu.sample(None, &mut map).expect("sample");
-                let period = net.period(&reading).expect("period");
-                let counted = own(&period);
+                let wanted = if always { BYTES as u64 } else { 0 };
+                let counted = wait_for_counted(&mut cpu, &mut map, &mut net, wanted);
                 if always {
                     assert!(counted.sent >= BYTES as u64, "{counted:?}");
                     assert!(counted.received >= BYTES as u64, "{counted:?}");
@@ -255,14 +253,35 @@ mod imp {
                 }
                 // Counted while running again, after the pause.
                 loopback_traffic();
-                let reading = cpu.sample(None, &mut map).expect("sample");
-                let period = net.period(&reading).expect("period");
-                assert!(own(&period).sent >= BYTES as u64);
+                let counted = wait_for_counted(&mut cpu, &mut map, &mut net, BYTES as u64);
+                assert!(counted.sent >= BYTES as u64, "{counted:?}");
             }
             net.reset_period();
             let reading = cpu.sample(None, &mut map).expect("sample");
             let period = net.period(&reading).expect("period");
             assert!(own(&period).sent < BYTES as u64, "cleared");
+        }
+
+        /// This process's traffic over the period, read until at least `wanted`
+        /// was counted both ways or 5 s passed: ETW hands flushed buffers to the
+        /// consumer thread asynchronously, so bytes may come with a later reading.
+        fn wait_for_counted(
+            cpu: &mut AppCpuCollector,
+            map: &mut ProcessMap,
+            net: &mut AppNetworkCollector,
+            wanted: u64,
+        ) -> Traffic {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // Grouped by a CPU sample that knows this process.
+                let reading = cpu.sample(None, map).expect("sample");
+                let counted = own(&net.period(&reading).expect("period"));
+                let done = counted.sent >= wanted && counted.received >= wanted;
+                if done || Instant::now() > deadline {
+                    return counted;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }

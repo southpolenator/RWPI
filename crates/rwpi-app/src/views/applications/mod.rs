@@ -1,8 +1,11 @@
 //! Applications: what each application, service, Windows component and kernel
-//! group uses. Four pages share the table, kind filter, expanded rows and
-//! selection: Summary (RAM freed if closed, CPU, network), CPU, Memory and Network.
+//! group uses. Five pages share the table, kind filter, expanded rows and
+//! selection: Summary (RAM freed if closed, CPU, network, disk), CPU, Memory,
+//! Network and Disk.
 
 mod cpu;
+mod disk;
+mod disk_period;
 mod memory;
 mod network;
 mod network_period;
@@ -27,6 +30,7 @@ use rwpi_core::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
 use rwpi_core::apps::{service_name, AppKind, Service};
 use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
 use rwpi_core::cpu_period::CpuPeriod;
+use rwpi_core::disk::{AppsDisk, DiskPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::process_map::ProcessId;
 use rwpi_core::roles::MAIN_ROLE;
@@ -74,11 +78,12 @@ const RESTART_LINK: &str = "Restart as administrator";
 /// A page of the Applications view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// RAM freed if closed, CPU and (elevated) network use, side by side.
+    /// RAM freed if closed, CPU and network and disk use, side by side.
     Summary,
     Cpu,
     Memory,
     Network,
+    Disk,
 }
 
 /// Emitted when the user asks to restart elevated; `RootView` owns the restart.
@@ -122,6 +127,14 @@ enum Column {
     Udp,
     /// Bytes received and sent per second over a period.
     Average,
+    /// Physical disk bytes read and written (per second, or over a period).
+    Disk,
+    DiskRead,
+    DiskWrite,
+    /// File bytes read and written by read and write operations.
+    FileIo,
+    FileRead,
+    FileWrite,
 }
 
 /// Order of the applications table.
@@ -383,16 +396,19 @@ struct Parts {
     period: bool,
     /// Sockets and (elevated) traffic per process.
     network: bool,
+    /// Physical disk I/O per process (elevated).
+    disk: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 4] {
+    fn each(self) -> [(AppPart, bool); 5] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
             (AppPart::Memory, self.memory),
             (AppPart::Network, self.network),
+            (AppPart::Disk, self.disk),
         ]
     }
 }
@@ -446,8 +462,10 @@ impl MemoryData {
 
 /// What refreshes collect with page `shown` on screen (`None`: the view is
 /// hidden), the pages set to `period` and, with `elevated`, per-application
-/// traffic available (Summary shows network use only then: unelevated there are
-/// only sockets, and the Network page has nothing over a period).
+/// traffic and disk I/O available (Summary shows network use only then:
+/// unelevated there are
+/// only sockets, and the Network page has nothing over a period; disk pages show
+/// file I/O from the CPU sample unelevated).
 fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
     let since_clear = period == Period::SinceClear;
     match shown {
@@ -456,6 +474,7 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
             memory: true,
             cpu: !since_clear,
             network: elevated && !since_clear,
+            disk: elevated && !since_clear,
             period: since_clear,
         },
         Some(Page::Cpu) => Parts {
@@ -475,6 +494,14 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
             period: since_clear && elevated,
             ..Parts::default()
         },
+        // File I/O comes with the CPU sample (or period); physical disk I/O is
+        // attributed by that sample's threads.
+        Some(Page::Disk) => Parts {
+            cpu: !since_clear,
+            disk: elevated && !since_clear,
+            period: since_clear,
+            ..Parts::default()
+        },
         None => Parts::default(),
     }
 }
@@ -487,6 +514,8 @@ struct PeriodView {
     /// Traffic per process instance; `None` where it is not counted (not
     /// elevated, or the trace failed).
     network: Option<NetworkPeriod>,
+    /// Physical disk I/O per process instance; `None` where it is not counted.
+    disk: Option<DiskPeriod>,
 }
 
 /// What the Summary, CPU and Network pages' figures cover; one choice for all
@@ -505,6 +534,8 @@ pub struct ApplicationsView {
     cpu: Option<Arc<AppsCpu>>,
     /// Sockets and (elevated) traffic per process, grouped by `cpu` of its pass.
     network: Option<Arc<AppsNetwork>>,
+    /// Physical disk I/O per process (elevated), attributed by `cpu` of its pass.
+    disk: Option<Arc<AppsDisk>>,
     /// Use since the period started.
     period_data: Option<PeriodView>,
     page: Page,
@@ -525,7 +556,7 @@ pub struct ApplicationsView {
     mode: SharedMode,
     breakdown: Breakdown,
     /// Per page, in `Page` order.
-    sorts: [Sort; 4],
+    sorts: [Sort; 5],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -533,7 +564,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 4],
+    demands: [Option<Demand>; 5],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -589,6 +620,7 @@ impl ApplicationsView {
             memory: None,
             cpu: None,
             network: None,
+            disk: None,
             period_data: None,
             page: Page::Summary,
             shown: None,
@@ -608,6 +640,12 @@ impl ApplicationsView {
                     Column::Network
                 } else {
                     Column::Connections
+                }),
+                // Physical disk I/O, or file I/O where that is not measured.
+                Sort::by(if elevated {
+                    Column::Disk
+                } else {
+                    Column::FileIo
                 }),
             ],
             period: Period::LastRefresh,
@@ -650,7 +688,11 @@ impl ApplicationsView {
                 cpu: CpuPeriod::of(&part.value.cpu, since),
                 since,
                 network: part.value.network.clone(),
+                disk: part.value.disk.clone(),
             });
+        }
+        if let Some(part) = data.disk().filter(|p| p.seq > seen) {
+            self.disk = Some(part.value.clone());
         }
         if let Some(part) = data.network().filter(|p| p.seq > seen) {
             self.network = Some(part.value.clone());
@@ -906,6 +948,8 @@ impl ApplicationsView {
             (Page::Memory, _) => memory::row(self, i, row, cx),
             (Page::Network, false) => network::row(self, i, row, cx),
             (Page::Network, true) => network_period::row(self, i, row, cx),
+            (Page::Disk, false) => disk::row(self, i, row, cx),
+            (Page::Disk, true) => disk_period::row(self, i, row, cx),
         }
     }
 
@@ -1077,13 +1121,15 @@ impl Render for ApplicationsView {
             (Page::Memory, _) => memory::rows(self, sort, selected),
             (Page::Network, false) => network::rows(self, sort, selected),
             (Page::Network, true) => network_period::rows(self, sort, selected),
+            (Page::Disk, false) => disk::rows(self, sort, selected),
+            (Page::Disk, true) => disk_period::rows(self, sort, selected),
         };
         let Some(Rows { rows, selected }) = rows else {
             return root.child(muted(match (self.page, since_clear) {
                 (Page::Memory, _) => "Scanning the working sets of all processes…",
                 (_, true) => "Measuring use since the start…",
                 (Page::Network, false) => "Listing every process's connections…",
-                (Page::Summary | Page::Cpu, false) => "Measuring processor use…",
+                (Page::Summary | Page::Cpu | Page::Disk, false) => "Measuring processor use…",
             }));
         };
         self.inspect(
@@ -1100,7 +1146,7 @@ impl Render for ApplicationsView {
         let (status, columns, bar) = match (self.page, since_clear) {
             (Page::Summary, false) => (
                 summary::status(self, cx),
-                summary::columns(self.values, self.traffic()),
+                summary::columns(self.values, self.traffic(), self.disk.is_some()),
                 false,
             ),
             (Page::Summary, true) => (
@@ -1121,6 +1167,12 @@ impl Render for ApplicationsView {
                 network_period::columns(),
                 true,
             ),
+            (Page::Disk, false) => (disk::status(self, cx), disk::columns(self), true),
+            (Page::Disk, true) => (
+                disk_period::status(self, cx),
+                disk_period::columns(self),
+                true,
+            ),
         };
         let detail = selected.and_then(|key| match (self.page, since_clear) {
             (Page::Summary, false) => summary::detail(self, &key, cx),
@@ -1130,6 +1182,8 @@ impl Render for ApplicationsView {
             (Page::Memory, _) => memory::detail(self, &key, cx),
             (Page::Network, false) => network::detail(self, &key),
             (Page::Network, true) => network_period::detail(self, &key),
+            (Page::Disk, false) => disk::detail(self, &key),
+            (Page::Disk, true) => disk_period::detail(self, &key),
         });
         root.children(status).child(
             div()
@@ -1799,13 +1853,38 @@ mod tests {
             cpu,
             period,
             network,
+            disk: false,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;
         let summary = |elevated| needs(Some(Page::Summary), last, elevated);
         assert_eq!(summary(false), parts(true, true, false, false));
-        // Summary shows network use only where traffic is measured.
-        assert_eq!(summary(true), parts(true, true, false, true));
+        // Summary shows network and disk use per process only where measured
+        // (file I/O comes with the CPU sample).
+        assert_eq!(
+            summary(true),
+            Parts {
+                disk: true,
+                ..parts(true, true, false, true)
+            }
+        );
+        // Disk: file I/O unelevated, physical disk I/O too elevated; file I/O over
+        // a period needs no elevation.
+        assert_eq!(
+            needs(Some(Page::Disk), last, false),
+            parts(false, true, false, false)
+        );
+        assert_eq!(
+            needs(Some(Page::Disk), last, true),
+            Parts {
+                disk: true,
+                ..parts(false, true, false, false)
+            }
+        );
+        assert_eq!(
+            needs(Some(Page::Disk), since, false),
+            parts(false, false, true, false)
+        );
         assert_eq!(
             needs(Some(Page::Cpu), last, true),
             parts(false, true, false, false)

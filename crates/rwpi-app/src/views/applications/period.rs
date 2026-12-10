@@ -180,6 +180,7 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
         cpu: p,
         since,
         network: traffic,
+        ..
     }) = &view.period_data
     else {
         return Vec::new();

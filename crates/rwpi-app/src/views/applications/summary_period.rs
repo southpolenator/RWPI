@@ -9,12 +9,14 @@ use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
 use rwpi_core::app_cpu::format_share;
 use rwpi_core::apps::AppKind;
 use rwpi_core::cpu_period::{CpuPeriod, ProcessTotals};
+use rwpi_core::disk::DiskPeriod;
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{NetworkPeriod, Traffic};
 use rwpi_core::process_map::ProcessId;
 
 use super::summary::{
-    page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_NETWORK, COL_RAM, UNKNOWN,
+    disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK,
+    COL_NETWORK, COL_RAM, UNKNOWN,
 };
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
@@ -62,6 +64,8 @@ struct Source<'a> {
     memory: Option<&'a MemoryData>,
     /// Only where traffic is counted (elevated).
     network: Option<&'a NetworkPeriod>,
+    /// Physical disk I/O (elevated); file I/O is used without it.
+    disk: Option<&'a DiskPeriod>,
 }
 
 impl Source<'_> {
@@ -79,6 +83,10 @@ impl Source<'_> {
             return None;
         }
         Some(self.memory?.process(instance(p))?.freed_if_ended())
+    }
+
+    fn io(&self, processes: &[usize]) -> u64 {
+        io_bytes(self.period, self.disk, processes)
     }
 
     fn traffic(&self, processes: &[usize]) -> u64 {
@@ -106,6 +114,7 @@ impl TableSource for Source<'_> {
             Column::Processes => x.processes.len().cmp(&y.processes.len()),
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&x.processes).cmp(&self.traffic(&y.processes)),
+            Column::Disk | Column::FileIo => self.io(&x.processes).cmp(&self.io(&y.processes)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -115,8 +124,35 @@ impl TableSource for Source<'_> {
         match column {
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&[a]).cmp(&self.traffic(&[b])),
+            Column::Disk | Column::FileIo => self.io(&[a]).cmp(&self.io(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
+    }
+}
+
+/// The period's physical disk I/O, if it is counted.
+fn disk(view: &ApplicationsView) -> Option<&DiskPeriod> {
+    view.period_data.as_ref()?.disk.as_ref()
+}
+
+/// Bytes read and written by `processes` (indices into `period.processes`) over
+/// the period: physical disk I/O where counted, else file I/O.
+fn io_bytes(period: &CpuPeriod, disk: Option<&DiskPeriod>, processes: &[usize]) -> u64 {
+    match disk {
+        Some(d) => {
+            let ids: Vec<ProcessId> = processes
+                .iter()
+                .map(|&i| instance(&period.processes[i]))
+                .collect();
+            d.sum(&ids).total()
+        }
+        None => processes
+            .iter()
+            .map(|&i| {
+                let t = &period.processes[i].totals;
+                (t.read_bytes + t.write_bytes).round() as u64
+            })
+            .sum(),
     }
 }
 
@@ -130,6 +166,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         period: &view.period_data.as_ref()?.cpu,
         memory: view.memory.as_ref(),
         network: network(view),
+        disk: disk(view),
     };
     Some(table_rows(
         &source,
@@ -158,6 +195,7 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     if network(view).is_some() {
         columns.push(col(Column::Network, "Data", COL_NETWORK).tip(DATA_TOOLTIP));
     }
+    columns.push(disk_column(disk(view).is_some(), COL_DISK));
     columns
 }
 
@@ -184,10 +222,17 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     lines
 }
 
-fn cells(row: Stateful<Div>, ram: String, cpu: String, data: Option<String>) -> Stateful<Div> {
+fn cells(
+    row: Stateful<Div>,
+    ram: String,
+    cpu: String,
+    data: Option<String>,
+    io: String,
+) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(data.map(|d| cell(COL_NETWORK, d).font_weight(FontWeight::SEMIBOLD)))
+        .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
 }
 
 pub(super) fn row(
@@ -211,6 +256,7 @@ pub(super) fn row(
                 ram_of_app(memory, &a.key, a.ended(), marks, units),
                 units.cpu(period.share(a.totals.time())),
                 data(&a.processes),
+                format_bytes(io_bytes(period, disk(view), &a.processes)),
             )
             .into_any_element()
         }
@@ -222,6 +268,7 @@ pub(super) fn row(
                 ram_of_process(memory, instance(p), p.exit.is_some(), units),
                 units.cpu(period.share(p.totals.time())),
                 data(&[process]),
+                format_bytes(io_bytes(period, disk(view), &[process])),
             )
             .into_any_element()
         }
@@ -246,6 +293,7 @@ pub(super) fn row(
                 UNKNOWN.into(),
                 units.cpu(period.share(time)),
                 data(&exited),
+                format_bytes(io_bytes(period, disk(view), &exited)),
             )
             .into_any_element()
         }
@@ -322,7 +370,8 @@ pub(super) fn detail(
                     .gap_6()
                     .child(page_link("Memory details", Page::Memory, cx))
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
-                    .child(page_link("Network", Page::Network, cx)),
+                    .child(page_link("Network", Page::Network, cx))
+                    .child(page_link("Disk", Page::Disk, cx)),
             )
             .child(heading("Processes"))
             .child(small_header(

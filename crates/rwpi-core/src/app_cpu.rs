@@ -29,6 +29,10 @@ pub struct ProcessCounters {
     pub write_operations: u64,
     /// I/O that is neither read nor write: device controls, file queries, …
     pub other_operations: u64,
+    /// Bytes moved by read and write operations: files (cache hits included),
+    /// pipes and devices, not only the disk.
+    pub read_bytes: u64,
+    pub write_bytes: u64,
     pub handles: u32,
     pub threads: u32,
 }
@@ -129,6 +133,9 @@ pub struct CpuUse {
     pub reads: f64,
     pub writes: f64,
     pub other_io: f64,
+    /// Bytes read and written per second by read and write operations.
+    pub read_bytes: f64,
+    pub write_bytes: f64,
     /// At the second reading.
     pub threads: u32,
     pub handles: u32,
@@ -163,6 +170,8 @@ impl CpuUse {
         self.reads += other.reads;
         self.writes += other.writes;
         self.other_io += other.other_io;
+        self.read_bytes += other.read_bytes;
+        self.write_bytes += other.write_bytes;
         self.threads += other.threads;
         self.handles += other.handles;
         self.cpu_time += other.cpu_time;
@@ -362,6 +371,8 @@ pub fn app_cpu(
                 reads: io(now.read_operations, was.read_operations),
                 writes: io(now.write_operations, was.write_operations),
                 other_io: io(now.other_operations, was.other_operations),
+                read_bytes: io(now.read_bytes, was.read_bytes),
+                write_bytes: io(now.write_bytes, was.write_bytes),
                 cpu_time: cpu_time(&now),
                 ..Default::default()
             }
@@ -444,6 +455,8 @@ pub fn app_cpu(
                 reads: rate(now.read_operations.saturating_sub(was.read_operations)),
                 writes: rate(now.write_operations.saturating_sub(was.write_operations)),
                 other_io: rate(now.other_operations.saturating_sub(was.other_operations)),
+                read_bytes: rate(now.read_bytes.saturating_sub(was.read_bytes)),
+                write_bytes: rate(now.write_bytes.saturating_sub(was.write_bytes)),
                 threads: now.threads,
                 handles: now.handles,
                 cpu_time: cpu_time(&now),

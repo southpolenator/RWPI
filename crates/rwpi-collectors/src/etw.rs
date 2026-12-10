@@ -3,6 +3,8 @@
 //! - process start and exit events from `Microsoft-Windows-Kernel-Process`, so
 //!   processes that start and exit between two readings of the process list are
 //!   not missed ([`ProcessEvents`]);
+//! - bytes read from and written to physical disks per issuing process, from
+//!   `Microsoft-Windows-Kernel-Disk` ([`DiskEvents`]);
 //! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
 //!   ([`NetworkEvents`]).
 //!
@@ -37,7 +39,7 @@ pub(crate) enum ProcessEvent {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{NetworkEvents, ProcessEvents};
+pub(crate) use imp::{DiskEvents, NetworkEvents, ProcessEvents};
 
 #[cfg(windows)]
 mod imp {
@@ -48,6 +50,7 @@ mod imp {
     use std::thread::JoinHandle;
 
     use anyhow::{bail, Context as _};
+    use rwpi_core::disk::DiskBytes;
     use rwpi_core::network::Traffic;
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, WIN32_ERROR};
@@ -94,6 +97,21 @@ mod imp {
     /// Data received, likewise. (Event 18, "copied on behalf of user", repeats
     /// received data and is left out.)
     const NETWORK_RECEIVED: [u16; 4] = [11, 27, 43, 59];
+    /// `Microsoft-Windows-Kernel-Disk`.
+    const KERNEL_DISK: GUID = GUID::from_u128(0xc7bde69a_e1e0_4177_b6ef_283ad1525271);
+    /// The provider declares no keywords; its events (read, write, flush) carry
+    /// this one.
+    const KEYWORD_DISK_IO: u64 = 0x8000_0000_0000_0000;
+    /// "%3 bytes read from disk %1", "%3 bytes written to disk %1".
+    const DISK_READ: u16 = 10;
+    const DISK_WRITE: u16 = 11;
+    /// Fixed layout of both events (no manifest templates, as with network):
+    /// DiskNumber, IrpFlags, TransferSize, Reserved (u32 each), ByteOffset (u64),
+    /// FileObject, Irp (pointers), HighResResponseTime (u64): 48 bytes, measured.
+    /// The header names the issuing process and thread (measured: a thread's
+    /// unbuffered I/O came with its own process and thread ID; the cache
+    /// manager's write-back with System's).
+    const DISK_SIZE_OFFSET: usize = 8;
     /// Queued events kept while nobody drains them; older ones are dropped.
     const MAX_QUEUED: usize = 50_000;
     /// `INVALID_PROCESSTRACE_HANDLE`.
@@ -536,6 +554,88 @@ mod imp {
         }
     }
 
+    /// Bytes read from and written to physical disks per issuing process ID,
+    /// added up as events arrive, for [`DiskEvents::take`].
+    pub(crate) struct DiskEvents {
+        session: Session<DiskCounter>,
+    }
+
+    #[derive(Default)]
+    struct DiskCounter {
+        by_process: Mutex<HashMap<u32, DiskBytes>>,
+        /// Events counted, for measuring the session's cost.
+        events: std::sync::atomic::AtomicU64,
+    }
+
+    impl Consumer for DiskCounter {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            if record.EventHeader.ProviderId != KERNEL_DISK {
+                return;
+            }
+            let read = match record.EventHeader.EventDescriptor.Id {
+                DISK_READ => true,
+                DISK_WRITE => false,
+                _ => return,
+            };
+            if usize::from(record.UserDataLength) < DISK_SIZE_OFFSET + 4
+                || record.UserData.is_null()
+            {
+                return;
+            }
+            // SAFETY: the record's user data holds `UserDataLength` bytes (checked
+            // above to reach the size), valid for this callback.
+            let data = unsafe {
+                std::slice::from_raw_parts(record.UserData.cast::<u8>().add(DISK_SIZE_OFFSET), 4)
+            };
+            let size = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+            self.events.fetch_add(1, Ordering::Relaxed);
+            let mut by_process = self
+                .by_process
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let bytes = by_process.entry(record.EventHeader.ProcessId).or_default();
+            if read {
+                bytes.read += size;
+            } else {
+                bytes.written += size;
+            }
+        }
+    }
+
+    impl DiskEvents {
+        /// Starts a session and its consumer thread. Fails without administrator
+        /// rights.
+        pub(crate) fn start() -> anyhow::Result<Self> {
+            let providers = [Provider {
+                guid: KERNEL_DISK,
+                keywords: KEYWORD_DISK_IO,
+            }];
+            // One event per disk operation; a fast NVMe disk does tens of
+            // thousands per second under load.
+            let session = Session::start("Disk", &providers, 64, 64, DiskCounter::default())?;
+            Ok(Self { session })
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        pub(crate) fn flush(&self) {
+            self.session.flush();
+        }
+
+        /// The I/O per process ID since the previous call, and the number of events
+        /// it came from.
+        pub(crate) fn take(&self) -> (HashMap<u32, DiskBytes>, u64) {
+            let counter = &self.session.consumer;
+            let by_process = std::mem::take(
+                &mut *counter
+                    .by_process
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            (by_process, counter.events.swap(0, Ordering::Relaxed))
+        }
+    }
+
     fn started(record: &EVENT_RECORD) -> Option<ProcessEvent> {
         Some(ProcessEvent::Started {
             pid: property(record, "ProcessID")?,
@@ -736,6 +836,92 @@ mod imp {
             }
             assert!(own.sent >= (BYTES + 1000) as u64, "{own:?}");
             assert!(own.received >= (BYTES + 1000) as u64, "{own:?}");
+        }
+
+        /// Writes and reads a file without the cache, so the disk I/O is issued
+        /// by this process, and finds it charged to this process both ways. Needs
+        /// administrator rights; without them it checks only that starting fails
+        /// cleanly.
+        #[test]
+        fn counts_disk_io_by_issuing_process() {
+            use windows::core::HSTRING;
+            use windows::Win32::Storage::FileSystem::{
+                CreateFileW, ReadFile, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
+                FILE_ATTRIBUTE_TEMPORARY, FILE_BEGIN, FILE_FLAG_DELETE_ON_CLOSE,
+                FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_DATA, FILE_SHARE_NONE,
+                FILE_WRITE_DATA,
+            };
+            use windows::Win32::System::Memory::{
+                VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+            };
+
+            let events = match DiskEvents::start() {
+                Ok(events) => events,
+                Err(e) => {
+                    assert!(
+                        !crate::elevation::is_elevated(),
+                        "elevated, yet the session failed: {e:#}"
+                    );
+                    eprintln!("not elevated, skipped: {e:#}");
+                    return;
+                }
+            };
+            const BYTES: usize = 4 << 20;
+            let path = std::env::temp_dir().join(format!("rwpi-disk-{}.tmp", std::process::id()));
+            // SAFETY: plain allocation; page-aligned, as unbuffered I/O needs.
+            let buffer =
+                unsafe { VirtualAlloc(None, BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!buffer.is_null());
+            // SAFETY: the buffer is BYTES long and writable.
+            let data = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), BYTES) };
+            data.fill(5);
+            // SAFETY: valid path; no security attributes or template.
+            let file = unsafe {
+                CreateFileW(
+                    &HSTRING::from(path.as_os_str()),
+                    // Delete-on-close needs delete access; unbuffered files
+                    // refuse append access, which FILE_GENERIC_WRITE has.
+                    (FILE_READ_DATA | FILE_WRITE_DATA | DELETE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY
+                        | FILE_FLAG_NO_BUFFERING
+                        | FILE_FLAG_WRITE_THROUGH
+                        | FILE_FLAG_DELETE_ON_CLOSE,
+                    None,
+                )
+            }
+            .expect("create");
+            let mut done = 0u32;
+            // SAFETY: the handle is open; the buffer is valid for BYTES.
+            unsafe { WriteFile(file, Some(data), Some(&mut done), None) }.expect("write");
+            assert_eq!(done as usize, BYTES);
+            // SAFETY: the handle is open.
+            unsafe { SetFilePointerEx(file, 0, None, FILE_BEGIN) }.expect("seek");
+            // SAFETY: as for the write.
+            unsafe { ReadFile(file, Some(data), Some(&mut done), None) }.expect("read");
+            assert_eq!(done as usize, BYTES);
+            // SAFETY: opened above, closed once (deleting the file).
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(file) };
+            // SAFETY: allocated above, released once.
+            let _ = unsafe { VirtualFree(buffer, 0, MEM_RELEASE) };
+
+            let pid = std::process::id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut own = DiskBytes::default();
+            while (own.read < BYTES as u64 || own.written < BYTES as u64)
+                && Instant::now() < deadline
+            {
+                events.flush();
+                std::thread::sleep(Duration::from_millis(100));
+                let (by_process, _) = events.take();
+                if let Some(b) = by_process.get(&pid) {
+                    own.add(*b);
+                }
+            }
+            assert!(own.written >= BYTES as u64, "{own:?}");
+            assert!(own.read >= BYTES as u64, "{own:?}");
         }
     }
 }

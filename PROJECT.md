@@ -18,8 +18,9 @@ crates/
     src/attribution.rs    fair attribution of shared pages to processes / applications
     src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
     src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
+    src/disk.rs           physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
     src/hash.rs           FastMap: fast hasher for the page maps
-    src/history.rs        History: chart time series with gaps (RAM Usage, CPU, Network)
+    src/history.rs        History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
     src/network.rs        adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
@@ -33,25 +34,27 @@ crates/
     src/process.rs        system process list (NtQuerySystemInformation)
     src/app_cpu.rs        AppCpuCollector – per-process and per-thread CPU, thread names / start modules
     src/app_network.rs    AppNetworkCollector – sockets and (elevated) traffic per process
+    src/app_disk.rs       AppDiskCollector – (elevated) physical disk I/O per process
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
     src/pdh.rs            shared PDH query helpers
     src/exits.rs          ExitTracker – final counters of processes that exit between samples
-    src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process
+    src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process
     src/network.rs        NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
-    src/disk.rs, gpu.rs   (stubs)
+    src/disk.rs           DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
+    src/gpu.rs            (stub)
     examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, apps.rs (data entities)
+    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, apps.rs (data entities)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, applications/ with summary, cpu, memory and network pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period; processes, disk are stubs); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, network, disk, applications/ with summary, cpu, memory, network and disk pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period; processes is a stub); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -85,8 +88,9 @@ collectors (worker thread per data kind) --channel--> data entity (cache) --obse
 Views never own collectors or sampler threads. `provider::DataProvider` (a GPUI
 global, started after `Settings`) holds one entity per kind of data: `CpuData`
 (loads, full samples), `MemoryData` (usage counters, snapshots), `NetworkData`
-(throughput, full samples with adapter details) and `AppsData` (per-application
-CPU, CPU over the period, the memory scan, sockets and traffic). Each owns a worker
+(throughput, full samples with adapter details), `DiskData` (activity, full
+samples with disk descriptions and volumes) and `AppsData` (per-application CPU,
+CPU over the period, the memory scan, sockets and traffic, disk I/O). Each owns a worker
 thread with its collectors and caches the latest values (and the chart histories),
 so every consumer of a value shares one sample of it: the CPU view's chart and the
 CPU tab's total load are the same readings.
@@ -130,13 +134,13 @@ CPU tab's total load are the same readings.
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, CPU, RAM, Network, Applications;
-  later Disk, …); RAM shows the System view. The app opens on Overview (an
-  elevated restart on the screen it was restarted from). Applications has four
-  views: Summary (RAM freed if closed, CPU and, elevated, network traffic per
-  application), CPU, Memory and Network; the other areas are single
-  pages (the strip under the toolbar costs height). Summary, CPU and Network
-  share one "Period" switch (Last refresh / Since clear, with Clear), in the same
+  The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk,
+  Applications; later GPU, …); RAM shows the System view. The app opens on
+  Overview (an elevated restart on the screen it was restarted from). Applications
+  has five views: Summary (RAM freed if closed, CPU, disk I/O and, elevated,
+  network traffic per application), CPU, Memory, Network and Disk; the other areas
+  are single pages (the strip under the toolbar costs height). Summary, CPU,
+  Network and Disk share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
   Summary's RAM column is the latest scan in both). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
@@ -154,7 +158,8 @@ CPU tab's total load are the same readings.
   tab does not move), from the CPU charts' samples, and the RAM tab memory in use
   as a share of the RAM Windows can use (as Task Manager), from the RAM Usage
   chart's samples, and the Network tab the total throughput in bits per second
-  ("533K", `network::format_bits_short`) from the Network charts' samples; each
+  ("533K", `network::format_bits_short`) from the Network charts' samples, and the
+  Disk tab the busiest disk's active time, from the Disk charts' samples; each
   over a meter rising from the tab's underline to that share of its height (the
   Network tab's: the busiest physical link's share of its speed)
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
@@ -241,13 +246,22 @@ view and collector follows these rules (the current mechanism is described under
   RWPI: no visible cost with ordinary traffic, 6 ms of CPU per second at 2.6 GB/s
   of loopback TCP and 32 ms/s under 194,000 UDP datagrams per second (the worst
   case: one event per datagram), under the 50 ms/s limit set for it. Settings ›
-  Scanning › "Count traffic: Only while shown" stops it while no Applications page
+  Scanning › "Count: Only while shown" stops it while no Applications page
   shows network data or the period.
+- Deliberate exception: elevated, a second trace session counts physical disk
+  reads and writes per process as long as the app runs, for the same
+  reason (see "Disk data sources"), under the same setting. One event per disk
+  operation; measured in RWPI: ~0 ms of CPU per second with ordinary disk use,
+  4.6 ms/s under 17,000 random 4 KB operations per second, with no measurable
+  effect on the process doing them.
 - Deliberate exception: `NetworkData` demands the adapters' throughput as long as
   the app runs, so the Network charts have the app's whole history and the
   Network tab shows the throughput. It reads only the listed adapters' counters
   (`GetIfEntry2`, ~0.6 ms for two adapters); measured on Overview, the app used
   3.6 ms of CPU per second with it, as without.
+- Deliberate exception: `DiskData` likewise demands the disks' activity as long
+  as the app runs, for the Disk charts and tab: seven PDH `PhysicalDisk` counter
+  arrays, ~0.2 ms per reading.
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
@@ -493,7 +507,7 @@ time, so `AppNetworkCollector` adds up what the trace counts
 app's start, or Clear, which resets it with the CPU period). Every drain of the
 trace feeds both the last-refresh rates and the period; PIDs are resolved by the
 CPU period's processes, which include those that exited during it. With
-Settings › Scanning › "Count traffic: Always" (the default) the session runs as
+Settings › Scanning › "Count: Always" (the default) the session runs as
 long as the app does, so the period counts traffic while the pages are hidden;
 with "Only while shown" it stops (`pause`) and the period says for how much of
 it traffic was counted (`NetworkPeriod::covered`). The page then lists the
@@ -524,6 +538,63 @@ holds the session as RWPI does, with traffic from a separate process:
 Starting the session takes ~1 ms; buffers are 64 KB (~1,300 events each), up to
 64 of them; decoding is a fixed-offset read and a hash-map update per event. The
 trace counted the bytes moved exactly (sent and received, loopback included).
+
+### Disk data sources
+
+The Disk view (single page, toolbar tab "Disk") needs no elevation; Applications ›
+Disk shows file I/O unelevated and physical disk I/O elevated.
+
+| Data | Source |
+|------|--------|
+| Per physical disk: active time, read / write bytes and operations per second, average response time, queue length | PDH `\PhysicalDisk(*)\…` (`% Idle Time`, `Disk Read/Write Bytes/sec`, `Disk Reads/Writes/sec`, `Avg. Disk sec/Transfer`, `Current Disk Queue Length`); active time is 100 % − idle time, as Task Manager shows it; instances are named "<disk number> C: D:" |
+| Model, bus, removable | `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty)` on `\\.\PhysicalDrive<n>`, opened without access rights |
+| SSD or HDD | `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceSeekPenaltyProperty)` |
+| Capacity | `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` |
+| Volumes on each disk, label, file system, free space | `FindFirstVolumeW` / `GetVolumePathNamesForVolumeNameW`, `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (first extent), `GetVolumeInformationW`, `GetDiskFreeSpaceExW` |
+| File I/O per process: bytes moved by read and write operations (files with cache hits, pipes, devices) | `SystemProcessInformation`'s `ReadTransferCount` / `WriteTransferCount`, read with the CPU sample (`ProcessCounters::read_bytes`), so rates and "Since clear" totals come with it, unelevated, for every process |
+| Physical disk I/O per process (elevated) | real-time trace session (`etw.rs`, `DiskEvents`) with `Microsoft-Windows-Kernel-Disk`, keyword `0x8000000000000000` (the provider declares none; its events carry it); events 10 (read) and 11 (write), 48 bytes each (DiskNumber, IrpFlags, TransferSize, Reserved, ByteOffset, FileObject, Irp, HighResResponseTime; no issuing-thread field in this version). Without manifest templates, the size is read at offset 8. The event header names the issuing process (measured: a thread's unbuffered I/O came with its own process and thread ID, the cache manager's write-back with System's), resolved to an instance as for network traffic |
+
+Disks are described once and again when PDH's instance names change (a disk or
+volume came or went); free space is read with every full sample. Measured,
+release build, one NVMe disk: a reading of the activity ~0.2 ms, a full sample
+~0.6 ms, the first one ~200 ms (the rate span) with the descriptions.
+
+The page has three boxes, as the Network view: **Throughput** (read and write of
+all disks stacked, the scale a power of two of at least 64 KB/s,
+`disk::chart_scale`; the busiest disk's active time), **Disks (active time)** (a
+tile per disk charting its active time 0–100 %, tagged SSD or HDD), and **Disk
+details** (type and bus, capacity, current figures, and each volume's space as a
+bar). The history is kept as for the other views (`DiskHistory`). Settings ›
+Refresh › Disk: update speed.
+
+**Applications › Disk** lists the applications of the CPU sample. File I/O
+(read and write per second, from the CPU sample) is always shown; physical disk
+I/O (elevated) adds Disk, Disk read and Disk write columns and becomes what the
+bar and the sort show. I/O the kernel issues on its own (the cache manager's
+lazy writes of what applications wrote, paging) is charged to System, as the
+events name it. Over a period ("Since clear") the page shows file I/O totals
+from the CPU period (unelevated too) and, elevated, physical disk totals the trace
+counted (`disk::DiskPeriod`, with the same Always / Only while shown setting as
+network). Summary has a Disk column: physical disk I/O where measured, else file
+I/O ("File I/O"). Unelevated, the page offers the restart as administrator for
+physical disk I/O.
+
+Tested: `disk::imp::tests::samples_every_physical_disk_with_its_volumes` (live);
+`etw::imp::tests::counts_disk_io_by_issuing_process` writes and reads 4 MiB
+without the cache and requires them charged to the test's own process (elevated;
+skipped unelevated).
+
+Cost of the trace session, release build, elevated, measured in a probe that
+holds it as RWPI does, with disk I/O from a separate process doing unbuffered
+random 4 KB reads and writes on an NVMe SSD:
+
+| Disk use | CPU in RWPI | Effect on the process doing it |
+|---|---|---|
+| Ordinary background, read every 15 s / every 1 s | ~0 / ~1 ms per second | none |
+| 17,000 random 4 KB operations per second | 4.6 ms per second | none measurable (17,000 ops/s with and without) |
+
+The trace counted the bytes moved (973 MB against ~940 MB the process wrote and
+read, plus background I/O).
 
 ### Per-application attribution
 
@@ -916,7 +987,7 @@ service), **Windows** (image in the Windows directory) or **App**. Then:
 
 These rules run in one place: `rwpi_core::process_map::ProcessMap`, which the
 Applications worker (`provider::apps`) owns. Every per-application result (CPU
-use, the period, the memory scan, later disk and network) is grouped through it
+use, the period, the memory scan, network and disk) is grouped through it
 (`AppMap::membership`), never by grouping its own process list, so a process is in
 the same application on every page.
 
@@ -1000,8 +1071,8 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System), Network and Applications (Summary,
-CPU, Memory, Network) views with live data. Not yet: other collectors, `Store` wiring, Shared modules
+Overview (Windows version), CPU, RAM (System), Network, Disk and Applications (Summary,
+CPU, Memory, Network, Disk) views with live data. Not yet: GPU, `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do

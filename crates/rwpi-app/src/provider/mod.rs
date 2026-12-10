@@ -2,9 +2,9 @@
 //! and widgets that show the same data share one sample of it.
 //!
 //! Each kind of data lives in an entity ([`CpuData`], [`MemoryData`],
-//! [`NetworkData`], [`AppsData`]) that owns a worker thread and the latest values.
-//! Consumers hold a
-//! [`Demand`](worker::Demand) for what they show, with the schedule they need; the
+//! [`NetworkData`], [`DiskData`], [`AppsData`]) that owns a worker thread and the
+//! latest values. Consumers hold a [`Demand`](worker::Demand) for what they show,
+//! with the schedule they need; the
 //! worker samples a source as often as its most frequent demand asks, at once when
 //! there is no data yet (lazily), and not at all when nobody demands it. Consumers
 //! `observe` the entity and read the cached values when it changes, so data reaches
@@ -13,6 +13,7 @@
 pub mod apps;
 mod channel;
 pub mod cpu;
+pub mod disk;
 pub mod memory;
 pub mod network;
 pub mod worker;
@@ -21,6 +22,7 @@ use gpui::{App, AppContext, Entity, Global};
 
 pub use apps::AppsData;
 pub use cpu::CpuData;
+pub use disk::DiskData;
 pub use memory::MemoryData;
 pub use network::NetworkData;
 pub use worker::Schedule;
@@ -29,6 +31,7 @@ pub struct DataProvider {
     pub cpu: Entity<CpuData>,
     pub memory: Entity<MemoryData>,
     pub network: Entity<NetworkData>,
+    pub disk: Entity<DiskData>,
     pub apps: Entity<AppsData>,
 }
 
@@ -41,6 +44,7 @@ impl DataProvider {
             cpu: cx.new(CpuData::new),
             memory: cx.new(MemoryData::new),
             network: cx.new(NetworkData::new),
+            disk: cx.new(DiskData::new),
             apps: cx.new(AppsData::new),
         };
         cx.set_global(provider);

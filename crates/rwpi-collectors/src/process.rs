@@ -63,8 +63,8 @@ mod imp {
         read_operation_count: i64,
         write_operation_count: i64,
         other_operation_count: i64,
-        _read_transfer_count: i64,
-        _write_transfer_count: i64,
+        read_transfer_count: i64,
+        write_transfer_count: i64,
         _other_transfer_count: i64,
     }
 
@@ -199,6 +199,8 @@ mod imp {
                             read_operations: info.read_operation_count.max(0) as u64,
                             write_operations: info.write_operation_count.max(0) as u64,
                             other_operations: info.other_operation_count.max(0) as u64,
+                            read_bytes: info.read_transfer_count.max(0) as u64,
+                            write_bytes: info.write_transfer_count.max(0) as u64,
                             handles: info.handle_count,
                             threads: info.number_of_threads,
                         },

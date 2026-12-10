@@ -22,10 +22,13 @@ const ON_BATTERY_KEY: &str = "applications_on_battery";
 const RECHECK_KEY: &str = "applications_recheck";
 const MATCHING_KEY: &str = "applications_shared_matching";
 const BREAKDOWN_KEY: &str = "applications_content_breakdown";
-const NETWORK_TRACE_KEY: &str = "applications_network_trace";
+const TRACES_KEY: &str = "applications_traces";
+/// What `TRACES_KEY` was called when it covered network traffic only.
+const OLD_TRACES_KEY: &str = "applications_network_trace";
 const SYSTEM_UPDATE_KEY: &str = "system_update";
 const CPU_UPDATE_KEY: &str = "cpu_update";
 const NETWORK_UPDATE_KEY: &str = "network_update";
+const DISK_UPDATE_KEY: &str = "disk_update";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -238,15 +241,16 @@ impl Choice for ContentBreakdown {
     }
 }
 
-/// When the network trace (elevated) counts traffic per process: as long as the
-/// app runs, so "since clear" misses nothing, or only while a page shows it.
+/// When the network and disk traces (elevated) count traffic and disk I/O per
+/// process: as long as the app runs, so "since clear" misses nothing, or only
+/// while a page shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkTrace {
+pub enum Traces {
     Always,
     WhileShown,
 }
 
-impl Choice for NetworkTrace {
+impl Choice for Traces {
     const ALL: &'static [Self] = &[Self::Always, Self::WhileShown];
 
     fn key(self) -> &'static str {
@@ -283,10 +287,11 @@ pub struct Settings {
     pub recheck: Recheck,
     pub shared_matching: SharedMatching,
     pub content_breakdown: ContentBreakdown,
-    pub network_trace: NetworkTrace,
+    pub traces: Traces,
     pub system_update: UpdateSpeed,
     pub cpu_update: UpdateSpeed,
     pub network_update: UpdateSpeed,
+    pub disk_update: UpdateSpeed,
 }
 
 impl Default for Settings {
@@ -302,10 +307,11 @@ impl Default for Settings {
             content_breakdown: ContentBreakdown::On,
             // Measured at most 32 ms of CPU per second under a flood of 194,000
             // datagrams per second, ~0 with ordinary traffic; see PROJECT.md.
-            network_trace: NetworkTrace::Always,
+            traces: Traces::Always,
             system_update: UpdateSpeed::Normal,
             cpu_update: UpdateSpeed::Normal,
             network_update: UpdateSpeed::Normal,
+            disk_update: UpdateSpeed::Normal,
         }
     }
 }
@@ -374,10 +380,11 @@ impl Settings {
                 (RECHECK_KEY, _) => parse_into(&mut settings.recheck, value),
                 (MATCHING_KEY, _) => parse_into(&mut settings.shared_matching, value),
                 (BREAKDOWN_KEY, _) => parse_into(&mut settings.content_breakdown, value),
-                (NETWORK_TRACE_KEY, _) => parse_into(&mut settings.network_trace, value),
+                (TRACES_KEY | OLD_TRACES_KEY, _) => parse_into(&mut settings.traces, value),
                 (SYSTEM_UPDATE_KEY, _) => parse_into(&mut settings.system_update, value),
                 (CPU_UPDATE_KEY, _) => parse_into(&mut settings.cpu_update, value),
                 (NETWORK_UPDATE_KEY, _) => parse_into(&mut settings.network_update, value),
+                (DISK_UPDATE_KEY, _) => parse_into(&mut settings.disk_update, value),
                 _ => {}
             }
         }
@@ -398,10 +405,11 @@ impl Settings {
              {RECHECK_KEY} = {}\n\
              {MATCHING_KEY} = {}\n\
              {BREAKDOWN_KEY} = {}\n\
-             {NETWORK_TRACE_KEY} = {}\n\
+             {TRACES_KEY} = {}\n\
              {SYSTEM_UPDATE_KEY} = {}\n\
              {CPU_UPDATE_KEY} = {}\n\
-             {NETWORK_UPDATE_KEY} = {}\n",
+             {NETWORK_UPDATE_KEY} = {}\n\
+             {DISK_UPDATE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -414,10 +422,11 @@ impl Settings {
             self.recheck.key(),
             self.shared_matching.key(),
             self.content_breakdown.key(),
-            self.network_trace.key(),
+            self.traces.key(),
             self.system_update.key(),
             self.cpu_update.key(),
             self.network_update.key(),
+            self.disk_update.key(),
         )
     }
 }
@@ -450,10 +459,11 @@ mod tests {
             recheck: Recheck::TenMinutes,
             shared_matching: SharedMatching::SizeOnly,
             content_breakdown: ContentBreakdown::Off,
-            network_trace: NetworkTrace::WhileShown,
+            traces: Traces::WhileShown,
             system_update: UpdateSpeed::High,
             cpu_update: UpdateSpeed::Low,
             network_update: UpdateSpeed::High,
+            disk_update: UpdateSpeed::Low,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -461,6 +471,12 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&off.format()), off);
+    }
+
+    #[test]
+    fn reads_the_old_name_of_the_traces_setting() {
+        let settings = Settings::parse("applications_network_trace = shown\n");
+        assert_eq!(settings.traces, Traces::WhileShown);
     }
 
     #[test]
@@ -484,7 +500,7 @@ mod tests {
         check::<Recheck>();
         check::<SharedMatching>();
         check::<ContentBreakdown>();
-        check::<NetworkTrace>();
+        check::<Traces>();
         check::<UpdateSpeed>();
     }
 
