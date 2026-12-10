@@ -6,6 +6,7 @@ pub mod app_disk;
 pub mod app_gpu;
 pub mod app_network;
 pub mod app_npu;
+pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
 pub mod elevation;

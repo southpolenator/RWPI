@@ -14,8 +14,8 @@ use rwpi_core::network::format_bits_short;
 
 use crate::{
     assets::{
-        Assets, APPLICATIONS_ICON, CPU_ICON, DISK_ICON, GPU_ICON, MEMORY_ICON, NETWORK_ICON,
-        NPU_ICON, OVERVIEW_ICON, SETTINGS_ICON,
+        Assets, APPLICATIONS_ICON, BLUETOOTH_ICON, CPU_ICON, DISK_ICON, GPU_ICON, MEMORY_ICON,
+        NETWORK_ICON, NPU_ICON, OVERVIEW_ICON, SETTINGS_ICON,
     },
     components::{
         toolbar::{
@@ -30,6 +30,7 @@ use crate::{
     theme,
     views::{
         applications::{ApplicationsView, Page, RestartElevated, ShowPage},
+        bluetooth::BluetoothView,
         cpu::CpuView,
         disk::DiskView,
         gpu::GpuView,
@@ -129,11 +130,12 @@ enum Area {
     Disk,
     Gpu,
     Npu,
+    Bluetooth,
     Applications,
 }
 
 impl Area {
-    const ALL: [Area; 8] = [
+    const ALL: [Area; 9] = [
         Area::Overview,
         Area::Cpu,
         Area::Memory,
@@ -141,6 +143,7 @@ impl Area {
         Area::Disk,
         Area::Gpu,
         Area::Npu,
+        Area::Bluetooth,
         Area::Applications,
     ];
 
@@ -153,6 +156,7 @@ impl Area {
             Area::Disk => "Disk",
             Area::Gpu => "GPU",
             Area::Npu => "NPU",
+            Area::Bluetooth => "Bluetooth",
             Area::Applications => "Applications",
         }
     }
@@ -166,6 +170,7 @@ impl Area {
             Area::Disk => DISK_ICON,
             Area::Gpu => GPU_ICON,
             Area::Npu => NPU_ICON,
+            Area::Bluetooth => BLUETOOTH_ICON,
             Area::Applications => APPLICATIONS_ICON,
         }
     }
@@ -179,7 +184,8 @@ impl Area {
             | Area::Network
             | Area::Disk
             | Area::Gpu
-            | Area::Npu => &[],
+            | Area::Npu
+            | Area::Bluetooth => &[],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
                 Screen::ApplicationsCpu,
@@ -201,6 +207,7 @@ impl Area {
             Area::Disk => Screen::Disk,
             Area::Gpu => Screen::Gpu,
             Area::Npu => Screen::Npu,
+            Area::Bluetooth => Screen::Bluetooth,
             Area::Applications => Screen::ApplicationsSummary,
         }
     }
@@ -215,6 +222,7 @@ enum Screen {
     Disk,
     Gpu,
     Npu,
+    Bluetooth,
     ApplicationsSummary,
     ApplicationsCpu,
     ApplicationsMemory,
@@ -234,6 +242,7 @@ impl Screen {
             Screen::Disk => Area::Disk,
             Screen::Gpu => Area::Gpu,
             Screen::Npu => Area::Npu,
+            Screen::Bluetooth => Area::Bluetooth,
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
@@ -260,7 +269,8 @@ impl Screen {
             | Screen::Network
             | Screen::Disk
             | Screen::Gpu
-            | Screen::Npu => None,
+            | Screen::Npu
+            | Screen::Bluetooth => None,
         }
     }
 
@@ -285,6 +295,7 @@ impl Screen {
             Screen::Disk => "Disk",
             Screen::Gpu => "GPU",
             Screen::Npu => "NPU",
+            Screen::Bluetooth => "Bluetooth",
             Screen::ApplicationsSummary => "Summary",
             Screen::ApplicationsCpu => "CPU",
             Screen::ApplicationsMemory => "Memory",
@@ -295,7 +306,7 @@ impl Screen {
         }
     }
 
-    const ALL: [Screen; 14] = [
+    const ALL: [Screen; 15] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
@@ -303,6 +314,7 @@ impl Screen {
         Screen::Disk,
         Screen::Gpu,
         Screen::Npu,
+        Screen::Bluetooth,
         Screen::ApplicationsSummary,
         Screen::ApplicationsCpu,
         Screen::ApplicationsMemory,
@@ -322,6 +334,7 @@ impl Screen {
             Screen::Disk => "disk",
             Screen::Gpu => "gpu",
             Screen::Npu => "npu",
+            Screen::Bluetooth => "bluetooth",
             Screen::ApplicationsSummary => "applications-summary",
             Screen::ApplicationsCpu => "applications-cpu",
             Screen::ApplicationsMemory => "applications-memory",
@@ -337,11 +350,12 @@ impl Screen {
     }
 
     /// Whether the screen exists on this machine: GPU screens only with a GPU,
-    /// NPU screens only with an NPU.
+    /// NPU screens only with an NPU, Bluetooth only with a Bluetooth radio.
     fn shown(self, present: Present) -> bool {
         match self {
             Screen::Gpu | Screen::ApplicationsGpu => present.gpu,
             Screen::Npu | Screen::ApplicationsNpu => present.npu,
+            Screen::Bluetooth => present.bluetooth,
             _ => true,
         }
     }
@@ -366,6 +380,7 @@ struct RootView {
     disk: Entity<DiskView>,
     gpu: Entity<GpuView>,
     npu: Entity<NpuView>,
+    bluetooth: Entity<BluetoothView>,
     /// Optional hardware: its tabs and Applications pages are shown only where
     /// it exists.
     present: Present,
@@ -386,9 +401,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The CPU, RAM, Network, Disk, GPU and NPU tabs show the total load, memory
-        // in use, throughput, the busiest disk's active time and the busiest GPU's
-        // and NPU's utilization from the charts' samples.
+        // The CPU, RAM, Network, Disk, GPU, NPU and Bluetooth tabs show the total
+        // load, memory in use, throughput, the busiest disk's active time, the
+        // busiest GPU's and NPU's utilization and Bluetooth traffic from the
+        // charts' samples.
         let cpu_data = DataProvider::global(cx).cpu.clone();
         cx.observe(&cpu_data, |_, _, cx| cx.notify()).detach();
         let memory_data = DataProvider::global(cx).memory.clone();
@@ -401,6 +417,8 @@ impl RootView {
         cx.observe(&gpu_data, |_, _, cx| cx.notify()).detach();
         let npu_data = DataProvider::global(cx).npu.clone();
         cx.observe(&npu_data, |_, _, cx| cx.notify()).detach();
+        let bluetooth_data = DataProvider::global(cx).bluetooth.clone();
+        cx.observe(&bluetooth_data, |_, _, cx| cx.notify()).detach();
         let present = Present::of(cx);
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
@@ -426,6 +444,7 @@ impl RootView {
             disk: cx.new(DiskView::new),
             gpu: cx.new(GpuView::new),
             npu: cx.new(NpuView::new),
+            bluetooth: cx.new(BluetoothView::new),
             present,
             applications,
             elevated: elevation::is_elevated(),
@@ -492,6 +511,7 @@ impl RootView {
             Screen::Disk => self.disk.clone().into_any_element(),
             Screen::Gpu => self.gpu.clone().into_any_element(),
             Screen::Npu => self.npu.clone().into_any_element(),
+            Screen::Bluetooth => self.bluetooth.clone().into_any_element(),
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
@@ -649,7 +669,9 @@ impl RootView {
     /// A live figure shown on an area's tab: the CPU tab's total load, the RAM
     /// tab's memory in use, the Network tab's throughput (bits per second, over
     /// the busiest physical link's share of its speed), the Disk tab's busiest disk's
-    /// active time, the GPU and NPU tabs' busiest GPU's and NPU's utilization.
+    /// active time, the GPU and NPU tabs' busiest GPU's and NPU's utilization,
+    /// the Bluetooth tab's traffic (bits per second, over its share of
+    /// Bluetooth's highest data rate).
     fn figure(&self, area: Area, cx: &App) -> Option<TabFigure> {
         match area {
             Area::Cpu => {
@@ -696,6 +718,13 @@ impl RootView {
                 Some(TabFigure {
                     text: format!("{busiest:.0}%"),
                     meter: busiest / 100.,
+                })
+            }
+            Area::Bluetooth => {
+                let usage = DataProvider::global(cx).bluetooth.read(cx).usage()?;
+                Some(TabFigure {
+                    text: format_bits_short(usage.total().total() * 8.),
+                    meter: usage.air_share() as f32,
                 })
             }
             Area::Overview | Area::Applications => None,
@@ -867,10 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn gpu_and_npu_screens_exist_only_with_the_hardware() {
+    fn optional_hardware_screens_exist_only_with_the_hardware() {
         let none = Present {
             gpu: false,
             npu: false,
+            bluetooth: false,
         };
         let (areas, screens) = listed(none);
         for (area, screen) in [
@@ -880,24 +910,34 @@ mod tests {
             assert!(!areas.contains(&area));
             assert!(!screens.contains(&screen));
         }
-        assert_eq!(areas.len(), Area::ALL.len() - 2);
+        assert!(!areas.contains(&Area::Bluetooth));
+        assert_eq!(areas.len(), Area::ALL.len() - 3);
         // A restart onto a missing screen opens Overview instead.
-        assert!(Screen::from_id("gpu").is_some_and(|s| !s.shown(none)));
-        assert!(Screen::from_id("npu").is_some_and(|s| !s.shown(none)));
+        for id in ["gpu", "npu", "bluetooth"] {
+            assert!(Screen::from_id(id).is_some_and(|s| !s.shown(none)));
+        }
 
-        let gpu_only = Present {
-            gpu: true,
-            npu: false,
-        };
+        let gpu_only = Present { gpu: true, ..none };
         let (areas, screens) = listed(gpu_only);
         assert!(areas.contains(&Area::Gpu) && !areas.contains(&Area::Npu));
         assert!(screens.contains(&Screen::ApplicationsGpu));
         assert!(!screens.contains(&Screen::ApplicationsNpu));
 
-        let both = Present {
+        let bluetooth_only = Present {
+            bluetooth: true,
+            ..none
+        };
+        let (areas, screens) = listed(bluetooth_only);
+        assert!(areas.contains(&Area::Bluetooth) && !areas.contains(&Area::Gpu));
+        // Bluetooth has no Applications page: Windows counts its traffic per
+        // device, not per process.
+        assert_eq!(screens, listed(none).1);
+
+        let all = Present {
             gpu: true,
             npu: true,
+            bluetooth: true,
         };
-        assert!(Screen::ALL.iter().all(|s| s.shown(both)));
+        assert!(Screen::ALL.iter().all(|s| s.shown(all)));
     }
 }

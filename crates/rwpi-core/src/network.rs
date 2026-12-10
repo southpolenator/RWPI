@@ -99,7 +99,7 @@ impl Throughput {
         self.received + self.sent
     }
 
-    fn add(&mut self, other: Throughput) {
+    pub fn add(&mut self, other: Throughput) {
         self.received += other.received;
         self.sent += other.sent;
     }

@@ -2040,10 +2040,12 @@ mod tests {
         const NONE: Present = Present {
             gpu: false,
             npu: false,
+            bluetooth: false,
         };
         const ALL: Present = Present {
             gpu: true,
             npu: true,
+            bluetooth: true,
         };
         let parts = |memory, cpu, period, network| Parts {
             memory,
@@ -2155,6 +2157,7 @@ mod tests {
         let gpu_only = Present {
             gpu: true,
             npu: false,
+            bluetooth: false,
         };
         assert_eq!(
             needs(Some(Page::Summary), last, false, gpu_only),

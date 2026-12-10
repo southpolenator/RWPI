@@ -16,6 +16,7 @@ crates/
     src/app_cpu.rs        per-application CPU use from two process-list readings
     src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
+    src/bluetooth.rs      Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
     src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
     src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
     src/disk.rs           physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
@@ -39,6 +40,7 @@ crates/
     src/app_disk.rs       AppDiskCollector – (elevated) physical disk I/O per process
     src/app_gpu.rs        AppGpuCollector – GPU running time per engine and GPU memory per process (PDH GPU counters)
     src/app_npu.rs        AppNpuCollector – NPU running time and memory per process (PDH GPU counters)
+    src/bluetooth.rs      radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
@@ -56,13 +58,13 @@ crates/
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, apps.rs (data entities)
+    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, apps.rs (data entities)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -98,7 +100,8 @@ global, started after `Settings`) holds one entity per kind of data: `CpuData`
 (loads, full samples), `MemoryData` (usage counters, snapshots), `NetworkData`
 (throughput, full samples with adapter details), `DiskData` (activity, full
 samples with disk descriptions and volumes), `NpuData` (NPU utilization, clock
-and memory, and the NPUs' descriptions) and `AppsData` (per-application CPU,
+and memory, and the NPUs' descriptions), `BluetoothData` (traffic of the radios and
+connected devices, the radios and the Classic device list) and `AppsData` (per-application CPU,
 CPU over the period, the memory scan, sockets and traffic, disk I/O, NPU use). Each owns a worker
 thread with its collectors and caches the latest values (and the chart histories),
 so every consumer of a value shares one sample of it: the CPU view's chart and the
@@ -144,7 +147,7 @@ CPU tab's total load are the same readings.
   "Windows Performance Insights".
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
-  NPU, Applications); RAM shows the System view. The app opens on
+  NPU, Bluetooth, Applications); RAM shows the System view. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
   has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
@@ -170,9 +173,12 @@ CPU tab's total load are the same readings.
   ("533K", `network::format_bits_short`) from the Network charts' samples, and the
   Disk tab the busiest disk's active time, from the Disk charts' samples, and the
   GPU tab the busiest GPU's busiest engine and the NPU tab the busiest NPU's
-  utilization, from the GPU and NPU charts' samples; each
+  utilization, from the GPU and NPU charts' samples, and the Bluetooth tab the
+  radios' traffic in bits per second, from the Bluetooth charts' samples; each
   over a meter rising from the tab's underline to that share of its height (the
-  Network tab's: the busiest physical link's share of its speed)
+  Network tab's: the busiest physical link's share of its speed; the Bluetooth
+  tab's: the share of Classic Bluetooth's 3 Mbps air rate,
+  `bluetooth::MAX_AIR_RATE`)
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
   unfilled share; both opaque and dark enough for `TEXT` on them on any tab
   background) (experimental: area tabs with live totals may replace the
@@ -191,7 +197,8 @@ CPU tab's total load are the same readings.
 - Optional hardware and Windows features are hidden where the machine lacks
   them, not shown empty or as zeros: without a GPU or NPU, its tab, Applications
   page, Summary column (and the NPU's Applications › Memory column) and setting
-  (`Present`, `Screen::shown`, `needs`); with only integrated GPUs, dedicated
+  (`Present`, `Screen::shown`, `needs`); without a Bluetooth radio, the
+  Bluetooth tab and setting; with only integrated GPUs, dedicated
   GPU memory (always empty there); without GPU or NPU statistics, the RAM view's GPU &
   NPU category; with memory compression off (no Memory Compression process,
   `MemoryCounters::compression_enabled`), the RAM view's compression store; without
@@ -289,6 +296,13 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: `NpuData` likewise demands the NPUs' use as long as the
   app runs, for the NPU charts and tab, on a machine with an NPU (none
   otherwise): D3DKMT node and segment statistics, ~20 µs per reading.
+- Deliberate exception: `BluetoothData` likewise demands the radios' and
+  devices' traffic as long as the app runs, for the Bluetooth charts and tab, on
+  a machine with a Bluetooth radio (none otherwise): 24 PDH counter arrays and
+  the device nodes' connected state, ~1 ms per reading. The view adds no
+  demand of its own: everything it
+  shows is in that reading. Measured with headphones streaming: the app used
+  ~12.5 ms of CPU per second on Overview and ~14 ms on the Bluetooth view.
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
@@ -787,6 +801,75 @@ against 715 MB the GPU held in RAM); Applications › GPU shows them, labelled a
 overlapping. For the NPU they add up exactly
 (`graphics::imp::tests::npu_memory_per_process_adds_up_to_the_npus`).
 
+### Bluetooth data sources
+
+The Bluetooth view (single page, toolbar tab "Bluetooth") needs no elevation.
+It, the tab and Settings › Refresh › Bluetooth: update speed exist only on a
+machine with a Bluetooth radio (listed once at startup, `bluetooth::radios`).
+
+| Data | Source |
+|------|--------|
+| Radios: address, manufacturer (Bluetooth SIG company identifier), firmware (LMP subversion) | `BluetoothFindFirstRadio`, `BluetoothGetRadioInfo` (~0.4 ms, once) |
+| Radios' Bluetooth version | `IOCTL_BTH_GET_LOCAL_INFO` on the radio handle: `BTH_LOCAL_RADIO_INFO`, whose `BTH_RADIO_INFO` is packed at offset 279 (measured: the call returns 292 bytes); LMP version 13 = Bluetooth 5.4 (`bluetooth::bluetooth_version`) |
+| A connected device's Bluetooth version and chip maker | `IOCTL_BTH_GET_RADIO_INFO` with its address: the `BTH_RADIO_INFO` (13 bytes, packed: features, manufacturer, LMP subversion, LMP version) it sent in the LMP version exchange when it connected; asked again whenever the set of connected devices changes. Not connected: error 1167 |
+| Traffic per connected device: bytes read and written per second over Classic ACL (data, A2DP audio), LE ACL and SCO (voice) | PDH `\Bluetooth Device(*)\Classic ACL bytes read/sec` … `SCO bytes written/sec`; instances are named "<name> (<address in hex>)"; every paired device is listed, connected or not |
+| Which devices are connected, over Classic and over LE | configuration manager: present device nodes of the `BTHENUM` and `BTHLE` enumerators named `Dev_<address>` (`CM_Get_Device_ID_ListW`), and each one's "connected" property `{83DA6326-97A6-4088-9453-A1923F573B29}, 15` (`CM_Get_DevNode_PropertyW`; undocumented, not in the `windows` crate), every reading (~0.6 ms) |
+| A device's LE connection | PDH `\Bluetooth Device(*)\LE Connection Interval`, `LE Peripheral Latency`, `LE Connection Supervision Timeout`, `LE Subrate Factor`, `Established LE CIS Count` (LE Audio streams); interval and timeout are in link-layer units, 1.25 ms and 10 ms (`LeConnection::from_raw`) |
+| Traffic per radio, connections (Classic, LE, SCO, LE Audio streams, A2DP offload), scan duty cycles (page, inquiry, LE 1M and Coded PHY) | PDH `\Bluetooth Radio(*)\…` |
+| What a Classic device is (headphones, keyboard, phone), paired | `BluetoothFindFirstDevice` without an inquiry (the system's list, no radio time): Class of Device (`bluetooth::device_kind`); listed again whenever the set of connected devices changes. LE-only devices are not in it |
+
+A dual-mode device (the LE Audio headphones here) has two `Bluetooth Device`
+instances of one name, which are added up (link parameters: the higher). Rates
+are computed between readings as for the other charts: over a fresh 200 ms
+span the first time or after more than 10 s. The total is the radios' traffic.
+Measured with headphones streaming A2DP audio: ~33 KB/s (~270 Kbps) written over
+Classic ACL, the same in the device's and the radio's counters
+(`bluetooth::imp::tests::reads_radios_and_connected_devices` requires the
+devices to add up to the radios).
+
+**Connected devices only.** PDH keeps a `Bluetooth Device` instance for every
+paired device, connected or not, with the parameters of its last LE connection
+(a paired keyboard that was not connected still showed interval 22.5 ms, latency
+20, timeout 2.1 s). The view lists only devices whose Classic or LE device node
+is connected, and gives LE parameters (and LE Audio streams) only to devices
+connected over LE (`bluetooth::connected_links`): the headphones here were
+connected over Classic only, their LE node not. Measured, the device nodes'
+property agrees with the radio's own counts (1 Classic, 0 LE connections), which
+the live test requires. Should the device nodes be unreadable, traffic tells a
+Classic connection and the reported parameters an LE one.
+
+Windows counts nothing per process: audio reaches a device through the audio
+engine (`audiodg.exe`), whichever application plays it, and input comes from it
+through drivers, so there is no Applications page for Bluetooth.
+
+The page has four boxes, as the Network view: **Traffic** (received and sent
+stacked, in bits per second, on the network charts' scale, `network::chart_scale`),
+**Devices** (a tile per connected device with its own chart, tagged with how it
+is connected, "Classic", "LE" or "Classic + LE", and what it is), **Device
+details** (Bluetooth version, chip maker, address, traffic per kind of link it
+uses, LE connection parameters, LE Audio streams) and **Radio** (manufacturer,
+Bluetooth version, address, firmware, connections, A2DP offload, scan duty
+cycles). The history is kept as for the other views
+(`BluetoothHistory`).
+
+**Bluetooth version.** A connection does not negotiate one version: each side
+tells the other its LMP version when they connect, and they can use only
+features both support. The device details show the lower of the device's and
+the radio's (`bluetooth::connection_version`), with both when they differ
+("5.0 (device 5.0, radio 5.4)"). Measured: the headphones (Qualcomm) and the
+Intel radio are both 5.4. Checked only with a Classic connection; whether the
+call answers for an LE-only connection is not known yet (the keyboard was not
+connected).
+
+Not checked yet: whether A2DP audio offloaded to the radio (`A2dp Offload
+Connections` > 0) still shows in the byte counters, whether LE Audio streams'
+audio (isochronous, not ACL) shows anywhere, and how much HID input over LE
+(typing) moves.
+
+Cost, release build: opening the PDH query ~0.56 s, once, on the worker; a
+reading ~1 ms (2 paired devices, 1 radio): PDH ~0.15–0.4 ms, the device nodes'
+connected property ~0.6 ms.
+
 ### Per-application attribution
 
 `WorkingSetCollector` lists every process working set with `QueryWorkingSet`
@@ -1262,7 +1345,7 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU and Applications (Summary,
+Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth and Applications (Summary,
 CPU, Memory, Network, Disk, GPU, NPU) views with live data. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
@@ -1300,21 +1383,6 @@ and per-process memory views.
   Windows' energy estimation (SRUM), which is not real-time); and whether DRAM
   power can stand in for memory traffic system-wide (see the LLC-miss experiment,
   `examples/pmc_cache_misses.rs`).
-- **Bluetooth**: traffic per connected device, in the Network view or its own
-  tab (hidden without a Bluetooth radio). Sources, unelevated, PDH:
-  `\Bluetooth Device(*)\…` per paired, connected device (instances named
-  "<name> (<address>)", an LE audio device may have two): `LE ACL`, `Classic ACL`
-  and `SCO` (voice) bytes read and written per second, LE connection interval,
-  peripheral latency and supervision timeout; `\Bluetooth Radio(*)\…` per radio:
-  the same byte rates in total, ACL / SCO / LE connection counts, A2DP offload
-  connections, scan intervals and duty cycles (what the radio spends listening).
-  On the development machine (Intel radio, Bose QC Ultra headphones, MX Keys)
-  the counters exist and read 0 while idle; not yet checked with traffic
-  (streaming audio, typing). Open questions: whether A2DP audio offloaded to the
-  radio shows in the byte counters at all; whether HID input over LE is visible;
-  per-process traffic is not available (Bluetooth has no socket owner like TCP;
-  audio would come from the audio session's process); the cost of the PDH
-  reading (expected small, as the other PDH arrays).
 - **Memory read bandwidth per application**: DRAM traffic (bytes per second)
   per process and thread, next to the RAM it holds. Windows has no such counter:
   PDH `\Memory\*` and `SystemProcessInformation` count page faults and paging

@@ -128,8 +128,8 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System, CPU, Network, Disk, GPU and NPU normal (1 s); Applications \
-                 every 15 s, manual only on battery."
+                "Defaults: System, CPU, Network, Disk, GPU, NPU and Bluetooth normal (1 s); \
+                 Applications every 15 s, manual only on battery."
                     .to_owned(),
             ),
             Tab::Scanning => (
@@ -242,6 +242,20 @@ impl SettingsDialog {
                         "NPU statistics are cheap to read (microseconds each time) and are \
                          sampled even while the view is hidden, so the charts show the \
                          app's whole history.",
+                    ))
+            })
+            .when(present.bluetooth, |d| {
+                d.child(heading("Bluetooth: update speed"))
+                    .child(row(
+                        "Update every",
+                        self.choices(cx, "bluetooth-update", settings.bluetooth_update, |s, v| {
+                            s.bluetooth_update = v
+                        }),
+                    ))
+                    .child(muted(
+                        "Bluetooth counters and which devices are connected are cheap to \
+                         read (about a millisecond each time) and are sampled even while the \
+                         view is hidden, so the charts show the app's whole history.",
                     ))
             })
             .child(heading("Applications: refresh"))

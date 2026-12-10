@@ -1,5 +1,6 @@
 //! Top-level screens.
 pub mod applications;
+pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;

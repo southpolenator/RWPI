@@ -1,6 +1,7 @@
 pub mod app_cpu;
 pub mod apps;
 pub mod attribution;
+pub mod bluetooth;
 pub mod cpu;
 pub mod cpu_period;
 pub mod disk;

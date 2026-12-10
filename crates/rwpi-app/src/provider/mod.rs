@@ -2,8 +2,8 @@
 //! and widgets that show the same data share one sample of it.
 //!
 //! Each kind of data lives in an entity ([`CpuData`], [`MemoryData`],
-//! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`AppsData`]) that owns
-//! a worker thread and the latest values. Consumers hold a
+//! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`BluetoothData`],
+//! [`AppsData`]) that owns a worker thread and the latest values. Consumers hold a
 //! [`Demand`](worker::Demand) for what they show, with the schedule they need; the
 //! worker samples a source as often as its most frequent demand asks, at once when
 //! there is no data yet (lazily), and not at all when nobody demands it. Consumers
@@ -11,6 +11,7 @@
 //! every consumer from one sample, without polling.
 
 pub mod apps;
+pub mod bluetooth;
 mod channel;
 pub mod cpu;
 pub mod disk;
@@ -23,6 +24,7 @@ pub mod worker;
 use gpui::{App, AppContext, Entity, Global};
 
 pub use apps::AppsData;
+pub use bluetooth::BluetoothData;
 pub use cpu::CpuData;
 pub use disk::DiskData;
 pub use gpu::GpuData;
@@ -38,6 +40,7 @@ pub struct DataProvider {
     pub disk: Entity<DiskData>,
     pub gpu: Entity<GpuData>,
     pub npu: Entity<NpuData>,
+    pub bluetooth: Entity<BluetoothData>,
     pub apps: Entity<AppsData>,
 }
 
@@ -53,6 +56,7 @@ impl DataProvider {
             disk: cx.new(DiskData::new),
             gpu: cx.new(GpuData::new),
             npu: cx.new(NpuData::new),
+            bluetooth: cx.new(BluetoothData::new),
             apps: cx.new(AppsData::new),
         };
         cx.set_global(provider);
@@ -69,6 +73,7 @@ impl DataProvider {
 pub struct Present {
     pub gpu: bool,
     pub npu: bool,
+    pub bluetooth: bool,
 }
 
 impl Present {
@@ -77,6 +82,7 @@ impl Present {
         Self {
             gpu: provider.gpu.read(cx).present(),
             npu: provider.npu.read(cx).present(),
+            bluetooth: provider.bluetooth.read(cx).present(),
         }
     }
 }
