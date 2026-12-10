@@ -41,6 +41,7 @@ crates/
     src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process
     src/network.rs        NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
     src/disk.rs, gpu.rs   (stubs)
+    examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
@@ -1027,3 +1028,72 @@ and per-process memory views.
   an app's own threads, via sampled kernel stacks. Reachable from the CPU view's
   kernel figure. Open questions: trace overhead and size, and mapping stack
   addresses to drivers (`SystemModuleInformation`, as in the Drivers view).
+- **Power view**: power use of the system and its parts. Sources: PDH
+  `\Energy Meter(*)` (RAPL rails, unelevated; on the development machine
+  `RAPL_Package0_PKG`, `_PP0` (cores), `_PP1` (graphics), `_DRAM`, in mW, ~0.27 W
+  DRAM and ~12 W package measured), battery charge and discharge rate
+  (`GetSystemPowerStatus`, `IOCTL_BATTERY_QUERY_STATUS`), and RWPI's own share.
+  Open questions: which rails other machines (AMD, desktops, VMs) expose; whether
+  per-application energy can be estimated (from CPU time per core class, or from
+  Windows' energy estimation (SRUM), which is not real-time); and whether DRAM
+  power can stand in for memory traffic system-wide (see the LLC-miss experiment,
+  `examples/pmc_cache_misses.rs`).
+- **Memory read bandwidth per application**: DRAM traffic (bytes per second)
+  per process and thread, next to the RAM it holds. Windows has no such counter:
+  PDH `\Memory\*` and `SystemProcessInformation` count page faults and paging
+  (4 KB events), not loads and stores, and the memory controller's own counters
+  (true DRAM reads and writes) need a kernel driver and are system-wide only.
+  The one per-process source is the core's performance counters through ETW
+  (elevated), tested in `crates/rwpi-collectors/examples/pmc_cache_misses.rs`
+  (run it as administrator; it is a standalone experiment to continue from):
+  - **How.** A system-logger trace session (`EVENT_TRACE_SYSTEM_LOGGER_MODE`,
+    flags `CSWITCH | THREAD`) with `TracePmcEventListInfo` = the context switch
+    (`ThreadGuid`, opcode 36) and `TracePmcCounterListInfo` = profile sources
+    looked up by name (`TraceQueryInformation(TraceProfileSourceListInfo)`, as
+    `wpr -pmcsources` lists them: `LLCMisses` 29, `LLCReference` 28,
+    `InstructionRetired` 26, `UnhaltedCoreCycles` 25 here). Each context switch
+    carries the processor's counter values (`EVENT_HEADER_EXT_TYPE_PMC_COUNTERS`);
+    the difference from the previous switch on the same processor belongs to the
+    thread switched out (CSwitch `OldThreadId`). Thread events map threads to
+    processes. Cache-line size: `GetLogicalProcessorInformationEx(RelationCache)`
+    `LineSize` (64 B at every level here). Bytes ≈ misses × line size.
+  - **Works** on the development machine (Core Ultra 7 268V, Lunar Lake, 4 P- and
+    4 E-cores) with virtualization-based security on: 94 % of context switches
+    carried counters, none went backwards, no events lost over 10 s.
+  - **Accuracy.** Measured against workloads with known traffic (512 MiB buffer,
+    4 passes; 16 M random hops over 256 MiB), misses ÷ cache lines touched:
+
+    | Workload | P-core | E-core |
+    |---|---|---|
+    | sequential read | 0.70 | 2.74 |
+    | sequential stores | 0.95 | 2.47 |
+    | `memset` (`write_bytes`) | 1.00 | 2.40 |
+    | random pointer chase | 2.43 | 1.82 |
+    | 16 KiB L1-resident loop | ~26 k misses (noise) | ~35 k |
+
+    So it is a ranking of memory-intensive applications, not calibrated
+    bandwidth: off by 0.7–2.7× with the access pattern and core type. Likely
+    (unconfirmed) causes: hardware prefetches (lines prefetched into the LLC are
+    not demand misses; adjacent-line prefetch adds misses), and the same
+    architectural event counting a different cache level on E-cores. Windows
+    schedules background work mostly on E-cores, so background processes are
+    probably overstated. The memory-side cache (8 MB on Lunar Lake) may turn LLC
+    misses into hits short of DRAM.
+  - **Writes are not measurable per process.** A store that misses is counted
+    as a miss (read for ownership), indistinguishable from a load in
+    `LLCMisses`; the actual write to DRAM happens later, when the line is evicted,
+    which only the memory controller sees. Open question: whether Windows accepts
+    custom PMU event definitions (registry) that would split load misses from
+    RFOs (e.g. Intel `MEM_LOAD_RETIRED.L3_MISS`, `OFFCORE_REQUESTS.DEMAND_RFO`).
+  - **Cost.** ~18 k context switches per second during the experiment (with its
+    workloads), each an event with four counters; CPU cost not measured. This
+    fits an on-demand, elevated recording (the Trace explorer), not continuous
+    sampling. Only one PMC configuration can be active system-wide (conflicts
+    with VTune, WPR, some security software).
+  - **Other figures seen** (10.3 s, desktop in use): miss × 64 B for the whole
+    system ~6.7 GB/s, of which the experiment 2.6, Zed 1.15, dwm 0.64, Firefox
+    processes 0.3–0.5 GB/s each; the idle process and System together ~0.4 GB/s
+    (interrupts and DPCs count towards the thread they interrupt).
+  - **Next steps:** measure the session's CPU cost; check the counts against a
+    system-wide reference (Intel PCM, or the DRAM power rail); try other sources
+    (`CacheMisses` 10) and per-core-class correction factors; test on AMD.
