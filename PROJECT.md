@@ -1203,6 +1203,21 @@ and per-process memory views.
   Windows' energy estimation (SRUM), which is not real-time); and whether DRAM
   power can stand in for memory traffic system-wide (see the LLC-miss experiment,
   `examples/pmc_cache_misses.rs`).
+- **Bluetooth**: traffic per connected device, in the Network view or its own
+  tab (hidden without a Bluetooth radio). Sources, unelevated, PDH:
+  `\Bluetooth Device(*)\…` per paired, connected device (instances named
+  "<name> (<address>)", an LE audio device may have two): `LE ACL`, `Classic ACL`
+  and `SCO` (voice) bytes read and written per second, LE connection interval,
+  peripheral latency and supervision timeout; `\Bluetooth Radio(*)\…` per radio:
+  the same byte rates in total, ACL / SCO / LE connection counts, A2DP offload
+  connections, scan intervals and duty cycles (what the radio spends listening).
+  On the development machine (Intel radio, Bose QC Ultra headphones, MX Keys)
+  the counters exist and read 0 while idle; not yet checked with traffic
+  (streaming audio, typing). Open questions: whether A2DP audio offloaded to the
+  radio shows in the byte counters at all; whether HID input over LE is visible;
+  per-process traffic is not available (Bluetooth has no socket owner like TCP;
+  audio would come from the audio session's process); the cost of the PDH
+  reading (expected small, as the other PDH arrays).
 - **Memory read bandwidth per application**: DRAM traffic (bytes per second)
   per process and thread, next to the RAM it holds. Windows has no such counter:
   PDH `\Memory\*` and `SystemProcessInformation` count page faults and paging
