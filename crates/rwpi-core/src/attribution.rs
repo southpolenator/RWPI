@@ -193,17 +193,20 @@ pub struct MemoryUse {
     /// Shared pages whose fair share is an estimate, because the number of sharers
     /// is not known exactly.
     pub share_estimated: Shared,
-    /// RAM held for NPU work (exact, from the graphics kernel). Part of it is in
-    /// the working sets as shared memory without a file; the rest is held for
-    /// the NPU only and is in no working set.
-    pub npu: u64,
-    /// The part of `npu` estimated to be in no working set: per process, `npu`
+    /// RAM held for GPU and NPU work (from the graphics kernel: NPUs' counters, or
+    /// elevated, the fair share of resident allocations of integrated GPUs and
+    /// NPUs, whose memory is RAM). Part of it is in the working sets as shared
+    /// memory without a file; the rest is held for the device only and is in no
+    /// working set.
+    pub device: u64,
+    /// The part of `device` estimated to be in no working set: per process, `device`
     /// less its shared memory without a file, which may hold the rest. A lower
     /// bound; counted in totals and "freed if closed", which the scan alone would
     /// miss.
-    pub npu_unmapped: u64,
-    /// How much more of `npu` may be in no working set than `npu_unmapped` says.
-    pub npu_uncertain: u64,
+    pub device_unmapped: u64,
+    /// How much more of `device` may be in no working set than `device_unmapped`
+    /// says.
+    pub device_uncertain: u64,
 }
 
 impl MemoryUse {
@@ -218,7 +221,7 @@ impl MemoryUse {
     }
 
     pub fn total(&self, mode: SharedMode) -> u64 {
-        self.private_total() + self.shared_total(mode) + self.npu_unmapped
+        self.private_total() + self.shared_total(mode) + self.device_unmapped
     }
 
     /// Private plus shared pages of `kind`.
@@ -238,9 +241,9 @@ impl MemoryUse {
         self.shared_unknown.add(other.shared_unknown);
         self.sharers_inferred.add(other.sharers_inferred);
         self.share_estimated.add(other.share_estimated);
-        self.npu += other.npu;
-        self.npu_unmapped += other.npu_unmapped;
-        self.npu_uncertain += other.npu_uncertain;
+        self.device += other.device;
+        self.device_unmapped += other.device_unmapped;
+        self.device_uncertain += other.device_uncertain;
     }
 
     /// About how much "freed if closed" and the split into shared within the app,
@@ -248,7 +251,7 @@ impl MemoryUse {
     /// whose sharers are inferred or unknown, and NPU memory that may or may not
     /// be in the working sets.
     pub fn sharing_uncertainty(&self) -> u64 {
-        self.sharers_inferred.fair + self.shared_unknown.fair + self.npu_uncertain
+        self.sharers_inferred.fair + self.shared_unknown.fair + self.device_uncertain
     }
 
     /// About how much fair shared and total figures could be off: the fair share of
@@ -312,10 +315,10 @@ pub struct ProcessAttribution {
 
 impl ProcessAttribution {
     /// Resident memory released if only this process exits: its private pages, the
-    /// shared pages no other process has resident, and its NPU memory in no working
-    /// set.
+    /// shared pages no other process has resident, and its GPU and NPU memory in
+    /// no working set.
     pub fn freed_if_ended(&self) -> u64 {
-        self.usage.private_total() + self.exclusive_shared + self.usage.npu_unmapped
+        self.usage.private_total() + self.exclusive_shared + self.usage.device_unmapped
     }
 }
 
@@ -355,10 +358,10 @@ impl AppAttribution {
     }
 
     /// Resident memory released if every process of the application exits: private
-    /// pages plus shared pages no other application uses, and NPU memory in no
-    /// working set.
+    /// pages plus shared pages no other application uses, and GPU and NPU memory
+    /// in no working set.
     pub fn freed_if_closed(&self) -> u64 {
-        self.usage.private_total() + self.usage.shared_within_app.fair + self.usage.npu_unmapped
+        self.usage.private_total() + self.usage.shared_within_app.fair + self.usage.device_unmapped
     }
 
     /// Private commit that is not in the working set: never touched, trimmed to the
@@ -401,24 +404,25 @@ pub struct Attribution {
 }
 
 impl Attribution {
-    /// Adds the RAM each process holds for NPU work (`by_pid`, read right after
-    /// the scan; every scanned process is running, so a PID names it). The NPU
-    /// memory a process has mapped is among its shared memory without a file, so
+    /// Adds the RAM each process holds for GPU and NPU work (`by_pid`, read right
+    /// after the scan; every scanned process is running, so a PID names it). The
+    /// device memory a process has mapped is among its shared memory without a
+    /// file, so
     /// at most that much is already counted; the rest is in no working set and is
     /// added to its totals and what closing it frees (see
-    /// [`MemoryUse::npu_unmapped`]). Replaces figures added before.
-    pub fn add_npu_memory(&mut self, by_pid: &HashMap<u32, u64>) {
+    /// [`MemoryUse::device_unmapped`]). Replaces figures added before.
+    pub fn add_device_memory(&mut self, by_pid: &HashMap<u32, u64>) {
         for p in &mut self.processes {
-            let npu = by_pid.get(&p.pid).copied().unwrap_or(0);
+            let device = by_pid.get(&p.pid).copied().unwrap_or(0);
             // Nothing of an unreadable process's shared memory is counted.
             let maybe_mapped = if p.accessible {
-                npu.min(p.anonymous)
+                device.min(p.anonymous)
             } else {
                 0
             };
-            p.usage.npu = npu;
-            p.usage.npu_unmapped = npu - maybe_mapped;
-            p.usage.npu_uncertain = maybe_mapped;
+            p.usage.device = device;
+            p.usage.device_unmapped = device - maybe_mapped;
+            p.usage.device_uncertain = maybe_mapped;
         }
         for app in &mut self.apps {
             let sum = |f: fn(&MemoryUse) -> u64| -> u64 {
@@ -427,14 +431,14 @@ impl Attribution {
                     .map(|&i| f(&self.processes[i].usage))
                     .sum()
             };
-            let (npu, unmapped, uncertain) = (
-                sum(|u| u.npu),
-                sum(|u| u.npu_unmapped),
-                sum(|u| u.npu_uncertain),
+            let (device, unmapped, uncertain) = (
+                sum(|u| u.device),
+                sum(|u| u.device_unmapped),
+                sum(|u| u.device_uncertain),
             );
-            app.usage.npu = npu;
-            app.usage.npu_unmapped = unmapped;
-            app.usage.npu_uncertain = uncertain;
+            app.usage.device = device;
+            app.usage.device_unmapped = unmapped;
+            app.usage.device_uncertain = uncertain;
         }
     }
 }
@@ -1017,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn npu_memory_in_no_working_set_is_added_as_a_lower_bound() {
+    fn device_memory_in_no_working_set_is_added_as_a_lower_bound() {
         // A process with 10 pages of shared memory without a file (its own: share
         // count 1) and 30 pages of NPU memory: at most 10 of them are mapped.
         let mapped = with_anonymous(proc(1, "ai.exe", 2, vec![]), 10, 10, 1);
@@ -1028,14 +1032,14 @@ mod tests {
         let before = app(&a, "ai.exe").freed_if_closed();
         assert_eq!(before, 12 * PAGE);
         let by_pid: HashMap<u32, u64> = [(1, 30 * PAGE), (2, 5 * PAGE)].into();
-        a.add_npu_memory(&by_pid);
+        a.add_device_memory(&by_pid);
         // Added twice, counted once.
-        a.add_npu_memory(&by_pid);
+        a.add_device_memory(&by_pid);
 
         let ai = app(&a, "ai.exe");
-        assert_eq!(ai.usage.npu, 30 * PAGE);
-        assert_eq!(ai.usage.npu_unmapped, 20 * PAGE);
-        assert_eq!(ai.usage.npu_uncertain, 10 * PAGE);
+        assert_eq!(ai.usage.device, 30 * PAGE);
+        assert_eq!(ai.usage.device_unmapped, 20 * PAGE);
+        assert_eq!(ai.usage.device_uncertain, 10 * PAGE);
         assert_eq!(ai.freed_if_closed(), before + 20 * PAGE);
         assert_eq!(ai.total(SharedMode::Fair), 32 * PAGE);
         assert_eq!(ai.usage.sharing_uncertainty(), 10 * PAGE);
@@ -1044,8 +1048,8 @@ mod tests {
         // None of an unreadable process's shared memory is counted: all of its
         // NPU memory is added, as known.
         let other = app(&a, "other.exe");
-        assert_eq!(other.usage.npu_unmapped, 5 * PAGE);
-        assert_eq!(other.usage.npu_uncertain, 0);
+        assert_eq!(other.usage.device_unmapped, 5 * PAGE);
+        assert_eq!(other.usage.device_uncertain, 0);
         assert_eq!(other.freed_if_closed(), 9 * PAGE);
     }
 

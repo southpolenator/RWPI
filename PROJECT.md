@@ -669,7 +669,7 @@ adds up running time per engine from the running totals (`gpu::GpuPeriod`), as
 for the NPU, and shows the busiest engine's time and average share. Summary has
 a GPU column (the share, or "Avg GPU").
 
-**GPU memory split between processes (elevated; not in the app yet).** Windows'
+**GPU memory split between processes (elevated).** Windows'
 per-process counters overlap and do not say which allocations a process uses.
 The graphics kernel's event provider (`Microsoft-Windows-DxgKrnl`) does: asked
 for a capture state, it replays every allocation (`AdapterAllocation`, event 35:
@@ -689,8 +689,17 @@ lists what the provider reports; `tests/gpu_usage.rs` checks all of this against
 helper processes with known GPU use (a private 128 MiB buffer, a 128 MiB texture
 created by one process and opened by another, a busy process): unelevated,
 Windows' counters (the shared texture in full for both) and running time;
-elevated, the split (the texture ½ and ½). CPU cost of a snapshot: not measured
-yet.
+elevated, the split (the texture ½ and ½).
+
+In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
+elevated with the refresh while Applications › GPU (last refresh) is shown, and
+with every memory scan when the machine has an integrated GPU or an NPU, so one
+snapshot serves both. Applications › GPU then shows **Memory** (the fair share
+of resident allocations, which adds up to what the GPU holds in RAM) and
+**Allocated** (the fair share of all of them) instead of Windows' overlapping
+counters. Measured, release build: a snapshot takes ~0.45 s and 47–78 ms of CPU
+(125 ms the first time), about what a memory scan costs, so it follows the same
+refresh schedule and on-battery policy.
 
 Cost, release build, one integrated GPU with 15 engines: listing ~2.8 ms, once;
 a reading of all engines, memory and sensors ~0.1 ms (median, 0.5 ms max); the
@@ -744,19 +753,24 @@ a reading of the NPU's use ~19 µs (median, 40 µs max); the per-process PDH rea
 shown. Opening the PDH query takes ~0.36 s, once, on the Applications worker at
 startup.
 
-**NPU memory in Applications › Memory.** NPU memory is RAM (DXCore reports no
-dedicated memory for the Intel NPU here). The working-set scan sees only the part
+**GPU and NPU memory in Applications › Memory.** NPU memory is RAM (DXCore
+reports no dedicated memory for the Intel NPU here), and so is an integrated
+GPU's. The working-set scan sees only the part
 mapped into the owning processes, as shared memory without a file; the rest is
-held for the NPU only and is in no working set. After each scan,
+held for the device only and is in no working set. After each scan, elevated,
+the allocation snapshot gives each process's fair share of resident allocations
+of integrated GPUs and NPUs (a discrete card's memory is not RAM); unelevated,
 `graphics::DeviceMemory` reads each process's NPU memory (PDH `GPU Process
-Memory(*luid_<npu>*)\Shared Usage`, ~26 µs) and `Attribution::add_npu_memory`
-adds, per process, the NPU memory less its file-less shared memory (which may
-hold the rest) to its totals and "freed if closed" (`MemoryUse::npu_unmapped`).
+Memory(*luid_<npu>*)\Shared Usage`, ~26 µs; GPUs' counters overlap, so none for
+GPUs). `Attribution::add_device_memory` adds, per process, that memory less its
+file-less shared memory (which may hold the rest) to its totals and "freed if
+closed" (`MemoryUse::device_unmapped`).
 That is a lower bound, never a double count; the part that may or may not be
-mapped (`npu_uncertain`) joins the "*" uncertainty. An unreadable process's
-shared memory is not counted at all, so all of its NPU memory is added. The page
-has an NPU column (exact, per application and process) and an "NPU, in no working
-set" bar segment, both only with an NPU.
+mapped (`device_uncertain`) joins the "*" uncertainty. An unreadable process's
+shared memory is not counted at all, so all of its device memory is added. The
+page has a column labelled for what it counts ("GPU & NPU" elevated, "NPU"
+unelevated, none without either) and a "GPU & NPU, in no working set" bar
+segment.
 
 Measured on the development machine (`WorkloadsSessionHost`, Windows' AI
 features): elevated, the scan saw 1.4 GB shared within the app, mostly mapped

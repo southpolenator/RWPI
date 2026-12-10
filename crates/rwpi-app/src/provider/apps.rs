@@ -21,7 +21,7 @@ use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::app_cpu::AppsCpu;
 use rwpi_core::attribution::{attribute, Attribution};
 use rwpi_core::disk::{AppsDisk, DiskPeriod};
-use rwpi_core::gpu::{AppsGpu, GpuPeriod};
+use rwpi_core::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::npu::{AppsNpu, NpuPeriod};
 use rwpi_core::process_map::ProcessMap;
@@ -52,6 +52,9 @@ pub enum AppPart {
     /// GPU use per process; every such sample is a CPU sample too, whose
     /// processes it is resolved by.
     Gpu = 6,
+    /// Every GPU and NPU allocation with its users (elevated): a short event
+    /// trace, taken with the memory scan when both are due.
+    GpuMemory = 7,
 }
 
 /// Data of one part, from pass `seq`.
@@ -135,6 +138,11 @@ struct Collectors {
     /// RAM each process holds for NPU work, read after each memory scan; `None`
     /// without an NPU.
     npu_memory: Option<DeviceMemory>,
+    /// Adapters whose memory is RAM (integrated GPUs, NPUs): their allocations
+    /// count in what the memory scan cannot see.
+    ram_adapters: Vec<u64>,
+    /// The allocation trace needs administrator rights.
+    elevated: bool,
 }
 
 /// One pass: what was asked for at the time.
@@ -148,6 +156,7 @@ struct Reading {
     disk: Option<AppsDisk>,
     npu: Option<AppsNpu>,
     gpu: Option<AppsGpu>,
+    gpu_memory: Option<Vec<GpuAllocation>>,
     /// The period was started afresh.
     reset: bool,
 }
@@ -162,6 +171,7 @@ pub struct AppsData {
     disk: Option<Part<AppsDisk>>,
     npu: Option<Part<AppsNpu>>,
     gpu: Option<Part<AppsGpu>>,
+    gpu_memory: Option<Part<Vec<GpuAllocation>>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -178,9 +188,10 @@ impl AppsData {
         let (tx, rx) = channel::channel();
         let worker = worker::spawn(
             "applications",
-            7,
+            8,
             || {
                 let npus = npu::adapters();
+                let gpus = rwpi_collectors::gpu::adapters();
                 let ids: Vec<u64> = npus.iter().map(|n| n.id).collect();
                 let npu_memory = (!ids.is_empty())
                     .then(|| DeviceMemory::new(&ids))
@@ -188,6 +199,12 @@ impl AppsData {
                     .inspect_err(|e| tracing::warn!("NPU memory per process unavailable: {e:#}"))
                     .ok()
                     .flatten();
+                let ram_adapters = gpus
+                    .iter()
+                    .filter(|g| g.integrated)
+                    .map(|g| g.id)
+                    .chain(ids.iter().copied())
+                    .collect();
                 Ok(Collectors {
                     cpu: AppCpuCollector::new()?,
                     map: ProcessMap::new(),
@@ -195,8 +212,10 @@ impl AppsData {
                     network: AppNetworkCollector::new(),
                     disk: AppDiskCollector::new(),
                     npu: AppNpuCollector::new(&npus),
-                    gpu: AppGpuCollector::new(&rwpi_collectors::gpu::adapters()),
+                    gpu: AppGpuCollector::new(&gpus),
                     npu_memory,
+                    ram_adapters,
+                    elevated: rwpi_collectors::elevation::is_elevated(),
                 })
             },
             move |collectors, pass| collect(collectors, pass, &shared),
@@ -239,6 +258,7 @@ impl AppsData {
             disk: None,
             npu: None,
             gpu: None,
+            gpu_memory: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -270,6 +290,9 @@ impl AppsData {
         }
         if let Some(disk) = reading.disk {
             self.disk = Some(Part::new(disk, taken, seq));
+        }
+        if let Some(allocations) = reading.gpu_memory {
+            self.gpu_memory = Some(Part::new(allocations, taken, seq));
         }
         if let Some(gpu) = reading.gpu {
             self.gpu = Some(Part::new(gpu, taken, seq));
@@ -318,6 +341,11 @@ impl AppsData {
 
     pub fn disk(&self) -> Option<&Part<AppsDisk>> {
         self.disk.as_ref()
+    }
+
+    /// GPU and NPU allocations with their users, from the latest trace.
+    pub fn gpu_memory(&self) -> Option<&Part<Vec<GpuAllocation>>> {
+        self.gpu_memory.as_ref()
     }
 
     pub fn gpu(&self) -> Option<&Part<AppsGpu>> {
@@ -457,7 +485,27 @@ fn collect(
     } else {
         None
     };
-    let memory = if pass.due.contains(AppPart::Memory as usize) {
+    // One allocation trace serves GPU memory per application and the device
+    // memory the memory scan cannot see.
+    let wants_scan = pass.due.contains(AppPart::Memory as usize);
+    let gpu_memory = if collectors.elevated
+        && (pass.due.contains(AppPart::GpuMemory as usize)
+            || (wants_scan && !collectors.ram_adapters.is_empty()))
+    {
+        match rwpi_collectors::graphics::allocations() {
+            Ok(allocations) => {
+                pass.also.insert(AppPart::GpuMemory as usize);
+                Some(allocations)
+            }
+            Err(e) => {
+                tracing::debug!("GPU allocations: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let memory = if wants_scan {
         let collector = match &mut collectors.memory {
             Some(collector) => collector,
             None => collectors.memory.insert(WorkingSetCollector::new()?),
@@ -466,10 +514,19 @@ fn collect(
         collector.set_detail(options.detail);
         let scan = collector.scan(&mut collectors.map)?;
         let mut attribution = attribute(&scan, collectors.map.apps());
-        // NPU memory the scan cannot see: held for the NPU, in no working set.
-        if let Some(npu_memory) = &collectors.npu_memory {
+        // Device memory the scan cannot see: held for the GPU or NPU, in no working
+        // set. Exact per process from the allocation trace (elevated), else the
+        // NPUs' counters.
+        if let Some(allocations) = &gpu_memory {
+            let ram = &collectors.ram_adapters;
+            let by_pid = split(allocations, |a| a.resident && ram.contains(&a.adapter))
+                .into_iter()
+                .map(|(pid, share)| (pid, share.fair))
+                .collect();
+            attribution.add_device_memory(&by_pid);
+        } else if let Some(npu_memory) = &collectors.npu_memory {
             match npu_memory.by_pid() {
-                Ok(by_pid) => attribution.add_npu_memory(&by_pid),
+                Ok(by_pid) => attribution.add_device_memory(&by_pid),
                 Err(e) => tracing::debug!("NPU memory per process: {e:#}"),
             }
         }
@@ -486,6 +543,7 @@ fn collect(
         disk,
         npu,
         gpu,
+        gpu_memory,
         reset,
     })
 }

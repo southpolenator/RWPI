@@ -154,9 +154,13 @@ enum Column {
     GpuShared,
     /// GPU running time over a period.
     GpuTime,
+    /// GPU memory in RAM per application, shared allocations split (elevated).
+    GpuMemory,
+    /// GPU memory allocated per application, shared allocations split (elevated).
+    GpuAllocated,
     Npu,
-    /// NPU memory held.
-    NpuMemory,
+    /// GPU and NPU memory held in RAM (the Memory and NPU pages).
+    DeviceMemory,
     /// NPU running time over a period.
     NpuTime,
 }
@@ -422,15 +426,17 @@ struct Parts {
     network: bool,
     /// Physical disk I/O per process (elevated).
     disk: bool,
-    /// NPU use per process.
     /// GPU use per process.
     gpu: bool,
+    /// GPU memory per process: the allocation trace (elevated).
+    gpu_memory: bool,
+    /// NPU use per process.
     npu: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 7] {
+    fn each(self) -> [(AppPart, bool); 8] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
@@ -438,6 +444,7 @@ impl Parts {
             (AppPart::Network, self.network),
             (AppPart::Disk, self.disk),
             (AppPart::Gpu, self.gpu),
+            (AppPart::GpuMemory, self.gpu_memory),
             (AppPart::Npu, self.npu),
         ]
     }
@@ -511,6 +518,18 @@ fn gpu_engines(gpus: &[GpuInfo]) -> Vec<(String, EngineKind)> {
         .collect()
 }
 
+/// What Applications › Memory counts as GPU and NPU memory, by label: elevated,
+/// the allocation trace covers integrated GPUs (whose memory is RAM) and NPUs;
+/// unelevated, only NPUs' counters can be added up. `None` without either.
+fn device_memory_label(elevated: bool, integrated_gpu: bool, npu: bool) -> Option<&'static str> {
+    match (elevated && integrated_gpu, npu) {
+        (true, true) => Some("GPU & NPU"),
+        (true, false) => Some("GPU"),
+        (false, true) => Some("NPU"),
+        (false, false) => None,
+    }
+}
+
 /// What refreshes collect with page `shown` on screen (`None`: the view is
 /// hidden), the pages set to `period` and, with `elevated`, per-application
 /// traffic and disk I/O available (Summary shows network use only then:
@@ -527,6 +546,8 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
             network: elevated && !since_clear,
             disk: elevated && !since_clear,
             gpu: present.gpu && !since_clear,
+            // The memory scan takes an allocation trace of its own (elevated).
+            gpu_memory: false,
             npu: present.npu && !since_clear,
             period: since_clear,
         },
@@ -560,6 +581,8 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
         Some(Page::Gpu) => Parts {
             cpu: !since_clear,
             gpu: !since_clear,
+            // The allocation trace (elevated), for GPU memory per application.
+            gpu_memory: elevated && !since_clear,
             period: since_clear,
             ..Parts::default()
         },
@@ -621,6 +644,14 @@ pub struct ApplicationsView {
     /// A GPU is discrete: per-process dedicated GPU memory means something (an
     /// integrated GPU's is always empty).
     discrete_gpu: bool,
+    /// How Applications › Memory labels the GPU and NPU memory it counts ("GPU &
+    /// NPU"); `None` where it counts none.
+    device_memory: Option<&'static str>,
+    /// The GPUs' adapter LUIDs, to tell their allocations from the NPUs'.
+    gpu_ids: Vec<u64>,
+    /// GPU memory per PID from the latest allocation trace (elevated): in RAM and
+    /// allocated, shared allocations split between their users.
+    gpu_memory: Option<gpu::GpuMemoryShares>,
     /// Use since the period started.
     period_data: Option<PeriodView>,
     page: Page,
@@ -649,7 +680,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 7],
+    demands: [Option<Demand>; 8],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -678,6 +709,9 @@ impl ApplicationsView {
         let gpus = DataProvider::global(cx).gpu.read(cx).gpus();
         let gpu_engines = gpu_engines(&gpus);
         let discrete_gpu = gpus.iter().any(|g| !g.integrated);
+        let device_memory =
+            device_memory_label(elevated, gpus.iter().any(|g| g.integrated), present.npu);
+        let gpu_ids = gpus.iter().map(|g| g.id).collect();
         let data = DataProvider::global(cx).apps.clone();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
@@ -715,6 +749,9 @@ impl ApplicationsView {
             present,
             gpu_engines,
             discrete_gpu,
+            device_memory,
+            gpu_ids,
+            gpu_memory: None,
             period_data: None,
             page: Page::Summary,
             shown: None,
@@ -788,6 +825,9 @@ impl ApplicationsView {
                 gpu: part.value.gpu.clone(),
                 npu: part.value.npu.clone(),
             });
+        }
+        if let Some(part) = data.gpu_memory().filter(|p| p.seq > seen) {
+            self.gpu_memory = Some(gpu::GpuMemoryShares::of(&part.value, &self.gpu_ids));
         }
         if let Some(part) = data.gpu().filter(|p| p.seq > seen) {
             self.gpu = Some(part.value.clone());
@@ -1279,7 +1319,7 @@ impl Render for ApplicationsView {
             (Page::Cpu, true) => (period::status(self, cx), period::columns(), true),
             (Page::Memory, _) => (
                 memory::status(self, cx),
-                memory::columns(self.mode, self.present.npu),
+                memory::columns(self.mode, self.device_memory),
                 true,
             ),
             (Page::Network, false) => (
@@ -1298,7 +1338,11 @@ impl Render for ApplicationsView {
                 disk_period::columns(self),
                 true,
             ),
-            (Page::Gpu, false) => (gpu::status(self, cx), gpu::columns(self.discrete_gpu), true),
+            (Page::Gpu, false) => (
+                gpu::status(self, cx),
+                gpu::columns(self.discrete_gpu, self.gpu_memory.is_some()),
+                true,
+            ),
             (Page::Gpu, true) => (gpu_period::status(self, cx), gpu_period::columns(), true),
             (Page::Npu, false) => (npu::status(self, cx), npu::columns(), false),
             (Page::Npu, true) => (npu_period::status(self, cx), npu_period::columns(), false),
@@ -1980,6 +2024,18 @@ mod tests {
     }
 
     #[test]
+    fn device_memory_is_counted_where_it_can_be_split() {
+        // Elevated, the trace splits integrated GPUs' and NPUs' memory.
+        assert_eq!(device_memory_label(true, true, true), Some("GPU & NPU"));
+        assert_eq!(device_memory_label(true, true, false), Some("GPU"));
+        // Unelevated, only the NPUs' counters add up.
+        assert_eq!(device_memory_label(false, true, true), Some("NPU"));
+        assert_eq!(device_memory_label(false, true, false), None);
+        // A discrete GPU's memory is not RAM.
+        assert_eq!(device_memory_label(true, false, false), None);
+    }
+
+    #[test]
     fn refreshes_collect_what_the_shown_page_needs() {
         const NONE: Present = Present {
             gpu: false,
@@ -1996,6 +2052,7 @@ mod tests {
             network,
             disk: false,
             gpu: false,
+            gpu_memory: false,
             npu: false,
         };
         let last = Period::LastRefresh;
@@ -2066,6 +2123,14 @@ mod tests {
             ..parts(false, true, false, false)
         };
         assert_eq!(needs(Some(Page::Gpu), last, false, ALL), gpu);
+        // Elevated, GPU memory per application comes from an allocation trace.
+        assert_eq!(
+            needs(Some(Page::Gpu), last, true, ALL),
+            Parts {
+                gpu_memory: true,
+                ..gpu
+            }
+        );
         assert_eq!(
             needs(Some(Page::Gpu), since, false, ALL),
             parts(false, false, true, false)
