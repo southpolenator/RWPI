@@ -1,23 +1,27 @@
-//! CPU view: utilization over time, each logical processor, speed and the
-//! processor's layout and caches.
+//! CPU view: utilization and speed over time, each logical processor (grouped by
+//! socket), and each processor's layout and caches.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
-    SharedString, Window,
+    anchored, deferred, div, point, prelude::*, px, rgb, Anchor, AnyElement, Context, Div, Entity,
+    FontWeight, MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
 use rwpi_collectors::{cpu::cpu_info, power};
 use rwpi_core::cpu::{
-    format_count, format_mhz, format_uptime, CpuHistory, CpuInfo, CpuSample, CpuUsePoint, Load,
+    format_count, format_mhz, format_uptime, speed_scale, CpuHistory, CpuInfo, CpuSample,
+    CpuUsePoint, Load, MaxSpeed,
 };
 use rwpi_core::memory::format_bytes;
 
 use crate::{
     components::{
-        chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
+        chart::{
+            line_overlay, reference_lines, stacked_area, time_axis, ChartBounds, LinePoint,
+            Reference, StackedPoint, GRID_DIVISIONS,
+        },
         scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
@@ -38,6 +42,8 @@ const Y_LABEL_WIDTH: f32 = 36.;
 /// A logical processor's tile, and the height of its chart.
 const TILE_WIDTH: f32 = 176.;
 const TILE_CHART_HEIGHT: f32 = 44.;
+/// Space between a tile's chart and its hover tooltip, below it.
+const TILE_TOOLTIP_GAP: f32 = 6.;
 /// Charts take integers: loads are drawn in hundredths of a percent.
 const SCALE: f32 = 100.;
 const CHART_MAX: u64 = 100 * SCALE as u64;
@@ -46,6 +52,7 @@ const DETAIL_WIDTH: f32 = 340.;
 
 const USER_COLOR: u32 = theme::SERIES[0];
 const KERNEL_COLOR: u32 = theme::SERIES[1];
+const SPEED_COLOR: u32 = theme::SERIES[2];
 
 pub struct CpuView {
     /// `None` if the layout could not be read; the rest of the view still works.
@@ -56,9 +63,19 @@ pub struct CpuView {
     scroll: ScrollState,
     /// Where the utilization chart was painted, to map the mouse to a sample.
     chart_bounds: ChartBounds,
-    /// The mouse, while over the utilization chart. The sample under it is looked
-    /// up on every render: new samples shift the chart under a still mouse.
-    chart_mouse: Option<Point<Pixels>>,
+    /// Where each logical processor's chart was painted.
+    tile_bounds: Vec<ChartBounds>,
+    /// The chart under the mouse, and the mouse. The sample under it is looked up
+    /// on every render: new samples shift the chart under a still mouse.
+    hover: Option<(Chart, Point<Pixels>)>,
+}
+
+/// One of the view's charts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chart {
+    Total,
+    /// A logical processor's, by its position in the sample.
+    Processor(usize),
 }
 
 /// The provider's data a render shows.
@@ -67,6 +84,57 @@ struct Frame {
     sample: Arc<CpuSample>,
     /// Sampling interval of the charts.
     interval: Duration,
+    speeds: Speeds,
+}
+
+/// The speeds the utilization chart is drawn against. Speed is shown as a share
+/// of `scale` on the chart's one percentage axis, with base and maximum marked,
+/// rather than on a second axis.
+#[derive(Clone, Copy)]
+struct Speeds {
+    base: Option<f64>,
+    max: Option<MaxSpeed>,
+    /// The speed at the top of the chart.
+    scale: Option<f64>,
+}
+
+impl Speeds {
+    fn new(info: Option<&CpuInfo>, sample: &CpuSample, fastest_seen: Option<f64>) -> Self {
+        let max = MaxSpeed::new(info.and_then(|i| i.max_mhz), fastest_seen);
+        Self {
+            base: sample.base_mhz,
+            max,
+            scale: speed_scale(sample.base_mhz, max, fastest_seen),
+        }
+    }
+
+    /// `mhz` as a share of the chart's height.
+    fn fraction(&self, mhz: f64) -> Option<f32> {
+        self.scale.map(|scale| (mhz / scale) as f32)
+    }
+
+    fn references(&self) -> Vec<Reference> {
+        let max = self.max.map(|max| {
+            let label = match max {
+                MaxSpeed::Rated(mhz) => format!("Max {}", format_mhz(mhz)),
+                MaxSpeed::Seen(mhz) => format!("Highest seen {}", format_mhz(mhz)),
+            };
+            (max.mhz(), label)
+        });
+        let base = self
+            .base
+            .map(|mhz| (mhz, format!("Base {}", format_mhz(mhz))));
+        [max, base]
+            .into_iter()
+            .flatten()
+            .filter_map(|(mhz, label)| {
+                Some(Reference {
+                    value: self.fraction(mhz)?,
+                    label,
+                })
+            })
+            .collect()
+    }
 }
 
 impl CpuView {
@@ -90,7 +158,8 @@ impl CpuView {
             samples: None,
             scroll: ScrollState::default(),
             chart_bounds: ChartBounds::default(),
-            chart_mouse: None,
+            tile_bounds: Vec::new(),
+            hover: None,
         }
     }
 
@@ -106,12 +175,98 @@ impl CpuView {
         });
     }
 
-    /// The chart sample nearest to `position`; `None` off the chart or in a gap.
-    fn sample_at(&self, history: &CpuHistory, position: Point<Pixels>) -> Option<Instant> {
-        let age = self.chart_bounds.age_at(position, CHART_PER_PX)?;
-        let target = history.points().last()?.at.checked_sub(age)?;
-        history.nearest(target).map(|p| p.at)
+    fn bounds(&self, chart: Chart) -> Option<&ChartBounds> {
+        match chart {
+            Chart::Total => Some(&self.chart_bounds),
+            Chart::Processor(i) => self.tile_bounds.get(i),
+        }
     }
+
+    /// The hovered chart and the sample under the mouse; `None` off the charts or
+    /// in a gap.
+    fn hovered(&self, history: &CpuHistory) -> Option<(Chart, Instant)> {
+        let (chart, mouse) = self.hover?;
+        let age = self.bounds(chart)?.age_at(mouse, CHART_PER_PX)?;
+        let target = history.points().last()?.at.checked_sub(age)?;
+        history.nearest(target).map(|p| (chart, p.at))
+    }
+
+    /// The sample hovered in `chart`.
+    fn hovered_point<'a>(&self, chart: Chart, history: &'a CpuHistory) -> Option<&'a CpuUsePoint> {
+        let (hovered, at) = self.hovered(history)?;
+        (hovered == chart)
+            .then(|| history.points().iter().find(|p| p.at == at))
+            .flatten()
+    }
+}
+
+/// Tracks the mouse over `chart`'s element, re-rendering only when a different
+/// sample comes under it.
+fn track_hover(
+    element: gpui::Stateful<Div>,
+    chart: Chart,
+    cx: &mut Context<CpuView>,
+) -> gpui::Stateful<Div> {
+    element
+        .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+            let history = view.data.read(cx).history();
+            let before = view.hovered(&history);
+            view.hover = Some((chart, event.position));
+            if view.hovered(&history) != before {
+                cx.notify();
+            }
+        }))
+        .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+            // Leaving one chart may be reported after entering the next.
+            if !*hovered && view.hover.is_some_and(|(c, _)| c == chart) {
+                view.hover = None;
+                cx.notify();
+            }
+        }))
+}
+
+/// A vertical line marking the hovered sample, `from_right` pixels from the
+/// chart's right edge.
+fn marker(from_right: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(from_right))
+        .w(px(1.))
+        .bg(rgb(theme::TEXT))
+}
+
+/// How far `p` is drawn from the right edge of a chart ending at `latest`.
+fn from_right(p: &CpuUsePoint, latest: Instant) -> f32 {
+    latest.saturating_duration_since(p.at).as_secs_f32() / CHART_PER_PX.as_secs_f32()
+}
+
+/// The frame of a hover tooltip: the sample's time over `entries`.
+fn tooltip_box(p: &CpuUsePoint, title: Option<String>, entries: Vec<Div>) -> Div {
+    let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(p.at));
+    let heading = match title {
+        Some(title) => format!("{title} · {}", time.with_millis()),
+        None => time.with_millis(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .bg(rgb(theme::PANEL))
+        .child(
+            div()
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(heading),
+        )
+        .children(entries)
 }
 
 impl Render for CpuView {
@@ -119,6 +274,7 @@ impl Render for CpuView {
         let data = self.data.read(cx);
         let frame = data.sample().map(|sample| Frame {
             history: data.history(),
+            speeds: Speeds::new(self.info.as_ref(), &sample, data.fastest_mhz()),
             sample,
             interval: data.interval(),
         });
@@ -127,13 +283,12 @@ impl Render for CpuView {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(summary_panel(self.info.as_ref(), &frame.sample))
                 .child(utilization_panel(self, frame, cx))
-                .child(processors_panel(self, frame))
+                .child(processors_panel(self, frame, cx))
                 .children(
                     self.info
                         .as_ref()
-                        .map(|info| details_panel(info, &frame.sample)),
+                        .map(|info| details_panel(info, &frame.sample, frame.speeds)),
                 )
                 .into_any_element(),
             None => div()
@@ -165,24 +320,19 @@ fn stat(label: &'static str, value: String) -> Div {
     )
 }
 
-/// The processor's name and the current key figures.
-fn summary_panel(info: Option<&CpuInfo>, s: &CpuSample) -> Div {
-    let name = info
-        .and_then(|i| i.name.clone())
-        .unwrap_or_else(|| "Processor".into());
-    panel().child(heading(name)).child(
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_x_10()
-            .gap_y_3()
-            .child(stat("Utilization", percent(s.total.usage)))
-            .children(s.mhz.map(|mhz| stat("Speed", format_mhz(mhz))))
-            .child(stat("Processes", format_count(s.processes.into())))
-            .child(stat("Threads", format_count(s.threads.into())))
-            .child(stat("Handles", format_count(s.handles.into())))
-            .child(stat("Up time", format_uptime(s.uptime))),
-    )
+/// The current key figures.
+fn stats(s: &CpuSample) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x_10()
+        .gap_y_3()
+        .child(stat("Utilization", percent(s.total.usage)))
+        .children(s.mhz.map(|mhz| stat("Speed", format_mhz(mhz))))
+        .child(stat("Processes", format_count(s.processes.into())))
+        .child(stat("Threads", format_count(s.threads.into())))
+        .child(stat("Handles", format_count(s.handles.into())))
+        .child(stat("Up time", format_uptime(s.uptime)))
 }
 
 /// Bands of the utilization charts, bottom up: label, colour and value.
@@ -200,31 +350,76 @@ fn chart_values(load: Load) -> [u64; 2] {
 
 const COLORS: [Option<u32>; 2] = [Some(KERNEL_COLOR), Some(USER_COLOR)];
 
-/// A band's swatch, label and value, aligned on the text's baseline.
-fn band_entry(label: &'static str, color: Option<u32>, value: f32) -> Div {
+/// A series' swatch, label and value, aligned on the text's baseline.
+fn legend_entry(label: &'static str, key: Option<Div>, value: String) -> Div {
     div()
         .flex()
         .items_baseline()
         .gap_2()
         .whitespace_nowrap()
         .text_xs()
-        .children(color.map(|c| swatch(c).self_center()))
+        .children(key.map(|key| key.self_center()))
         .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(percent(value)),
-        )
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
 }
 
-/// The legend entries of a load: user and kernel as in the chart, then the total.
-fn load_entries(load: Load) -> Vec<Div> {
+/// The key of a line series: a short stroke of its colour.
+fn line_swatch(color: u32) -> Div {
+    div().w(px(12.)).h(px(2.)).flex_none().bg(rgb(color))
+}
+
+/// The legend entries of a chart point: user and kernel as in the chart, then the
+/// speed; with `total`, the total load first.
+fn point_entries(load: Load, mhz: Option<f64>, total: bool) -> Vec<Div> {
     let [kernel, user] = bands(load);
-    vec![
-        band_entry("Total", None, load.usage),
-        band_entry(user.0, Some(user.1), user.2),
-        band_entry(kernel.0, Some(kernel.1), kernel.2),
-    ]
+    let mut entries = Vec::new();
+    if total {
+        entries.push(legend_entry("Total", None, percent(load.usage)));
+    }
+    entries.push(legend_entry(user.0, Some(swatch(user.1)), percent(user.2)));
+    entries.push(legend_entry(
+        kernel.0,
+        Some(swatch(kernel.1)),
+        percent(kernel.2),
+    ));
+    entries.extend(
+        mhz.map(|mhz| legend_entry("Speed", Some(line_swatch(SPEED_COLOR)), format_mhz(mhz))),
+    );
+    entries
+}
+
+/// A speed line's runs: the history's points with a speed, ending no more than
+/// `span` before the newest sample (`None`: all of them), as shares of the chart's
+/// height; `mhz` picks the speed.
+fn speed_runs(
+    history: &CpuHistory,
+    speeds: Speeds,
+    span: Option<Duration>,
+    mhz: impl Fn(&CpuUsePoint) -> Option<f64>,
+) -> Vec<Vec<LinePoint>> {
+    let Some(latest) = history.points().last().map(|p| p.at) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    for run in history.runs() {
+        // A point without a speed breaks the line as a gap does.
+        let mut line = Vec::new();
+        for p in run {
+            let age = latest.saturating_duration_since(p.at);
+            if span.is_some_and(|span| age > span) {
+                continue;
+            }
+            match mhz(p).and_then(|mhz| speeds.fraction(mhz)) {
+                Some(value) => line.push(LinePoint { age, value }),
+                None if !line.is_empty() => runs.push(std::mem::take(&mut line)),
+                None => {}
+            }
+        }
+        if !line.is_empty() {
+            runs.push(line);
+        }
+    }
+    runs
 }
 
 /// Stacked points of the history's runs, ending no more than `span` before the
@@ -253,12 +448,15 @@ fn chart_runs(
         .collect()
 }
 
-/// Total utilization over the last minutes, kernel and user stacked. Hovering
-/// shows the values of the nearest sample.
+/// The key figures, and total utilization over the last minutes, kernel and user
+/// stacked, with the average speed as a line against the base and maximum speed.
+/// Hovering shows the values of the nearest sample.
 fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -> Div {
     let points = frame.history.points();
     let Some(latest) = points.last() else {
-        return panel().child(heading("Utilization"));
+        return panel()
+            .child(heading("Utilization"))
+            .child(stats(&frame.sample));
     };
 
     // One label per grid line, centred on it.
@@ -281,32 +479,20 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
                 .child(percent(fraction * 100.))
         }));
 
-    let hovered = view
-        .chart_mouse
-        .and_then(|mouse| view.sample_at(&frame.history, mouse))
-        .and_then(|at| points.iter().find(|p| p.at == at));
+    let hovered = view.hovered_point(Chart::Total, &frame.history);
     let runs = chart_runs(&frame.history, None, |p| p.total);
     let chart = div()
         .id("cpu-chart")
         .relative()
         .w_full()
-        .h(px(CHART_HEIGHT))
-        .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-            // Re-render only when a different sample comes under the mouse.
-            let history = view.data.read(cx).history();
-            let before = view
-                .chart_mouse
-                .and_then(|mouse| view.sample_at(&history, mouse));
-            view.chart_mouse = Some(event.position);
-            if view.sample_at(&history, event.position) != before {
-                cx.notify();
-            }
-        }))
-        .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-            if !*hovered && view.chart_mouse.take().is_some() {
-                cx.notify();
-            }
-        }))
+        .h(px(CHART_HEIGHT));
+    let chart = track_hover(chart, Chart::Total, cx)
+        // Base and max speed in the background, the speed line on top.
+        .child(
+            reference_lines(frame.speeds.references())
+                .absolute()
+                .inset_0(),
+        )
         .child(
             stacked_area(
                 runs,
@@ -317,20 +503,23 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
             )
             .size_full(),
         )
+        .child(
+            line_overlay(
+                speed_runs(&frame.history, frame.speeds, None, |p| p.mhz),
+                SPEED_COLOR,
+                theme::PANEL,
+                CHART_PER_PX,
+            )
+            .absolute()
+            .inset_0(),
+        )
         .when_some(hovered, |chart, p| {
-            let age = latest.at.saturating_duration_since(p.at);
-            let from_right = age.as_secs_f32() / CHART_PER_PX.as_secs_f32();
-            chart
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(from_right))
-                        .w(px(1.))
-                        .bg(rgb(theme::TEXT)),
-                )
-                .child(chart_tooltip(p, from_right, view.chart_bounds.width()))
+            let from_right = from_right(p, latest.at);
+            chart.child(marker(from_right)).child(chart_tooltip(
+                p,
+                from_right,
+                view.chart_bounds.width(),
+            ))
         });
 
     panel()
@@ -352,9 +541,10 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
                         .flex_none()
                         .items_baseline()
                         .gap_x_6()
-                        .children(load_entries(latest.total)),
+                        .children(point_entries(latest.total, latest.mhz, false)),
                 ),
         )
+        .child(stats(&frame.sample))
         .child(
             div().flex().gap_2().child(y_labels).child(
                 div()
@@ -373,52 +563,47 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
 /// chart's right edge: on the left, unless the chart is known to have more room on
 /// the right.
 fn chart_tooltip(p: &CpuUsePoint, from_right: f32, chart_width: Option<Pixels>) -> Div {
-    let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(p.at));
-    let tooltip = div()
+    let tooltip = tooltip_box(p, None, point_entries(p.total, p.mhz, true))
         .absolute()
-        .top_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::PANEL))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(time.with_millis()),
-        )
-        .children(load_entries(p.total));
+        .top_1();
     match chart_width.map(f32::from) {
         Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
         _ => tooltip.right(px(from_right)).mr_2(),
     }
 }
 
-/// One small chart per logical processor, numbered as in Task Manager.
-fn processors_panel(view: &CpuView, frame: &Frame) -> Div {
+/// One small chart per logical processor, in Task Manager's order, grouped by
+/// socket when there are several. Hovering a chart shows that processor's values
+/// at the nearest sample.
+fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>) -> Div {
     let sample = &frame.sample;
-    let classes = view
-        .info
-        .as_ref()
-        .map(CpuInfo::core_classes)
-        .unwrap_or_default();
+    view.tile_bounds
+        .resize_with(sample.processors.len(), ChartBounds::default);
+    let info = view.info.as_ref();
+    let classes = info.map(CpuInfo::core_classes).unwrap_or_default();
     // Enough history to fill a tile's chart, which is narrower than the tile.
     let span = CHART_PER_PX.mul_f32(TILE_WIDTH) + frame.interval;
-    let tiles = sample.processors.iter().enumerate().map(|(i, p)| {
-        let core = view.info.as_ref().and_then(|info| info.core_of(p.id));
+    let latest = frame.history.points().last().map(|p| p.at);
+    let sockets = info.map_or(0, |info| info.sockets.len());
+    let mut groups: Vec<Vec<Div>> = (0..sockets.max(1)).map(|_| Vec::new()).collect();
+    for (i, p) in sample.processors.iter().enumerate() {
+        let core = info.and_then(|info| info.core_of(p.id));
         let class = core.and_then(|(_, core)| {
             classes
                 .iter()
                 .find(|c| c.efficiency_class == core.efficiency_class)
         });
         let runs = chart_runs(&frame.history, Some(span), |point| {
-            point.processors.get(i).copied().unwrap_or_default()
+            point.processors.get(i).map(|p| p.load).unwrap_or_default()
         });
+        let label = match core {
+            Some((index, core)) if core.logical.len() > 1 => {
+                let thread = core.logical.iter().position(|id| *id == p.id).unwrap_or(0);
+                format!("Core {index}, thread {thread}")
+            }
+            Some((index, _)) => format!("Core {index}"),
+            None => format!("CPU {i}"),
+        };
         let mut details = vec![format!(
             "Logical processor {i} (group {}, number {})",
             p.id.group, p.id.number
@@ -434,31 +619,133 @@ fn processors_panel(view: &CpuView, frame: &Frame) -> Div {
             percent(p.load.user()),
             percent(p.load.kernel)
         ));
-        processor_tile(i, p.load, p.mhz, class.map(|c| c.short), runs)
-            .tooltip(tooltip::text(details.join("\n")))
-    });
+
+        let bounds = view.tile_bounds[i].clone();
+        let hovered = view
+            .hovered_point(Chart::Processor(i), &frame.history)
+            .zip(latest);
+        let chart = div()
+            .id(("cpu-tile-chart", i))
+            .relative()
+            .w_full()
+            .h(px(TILE_CHART_HEIGHT))
+            .child(stacked_area(runs, COLORS, CHART_MAX, CHART_PER_PX, bounds.clone()).size_full())
+            // On the utilization chart's speed scale, so tiles compare with it and
+            // with each other; base and max are marked only there.
+            .child(
+                line_overlay(
+                    speed_runs(&frame.history, frame.speeds, Some(span), |point| {
+                        point.processors.get(i)?.mhz.map(f64::from)
+                    }),
+                    SPEED_COLOR,
+                    theme::CHROME,
+                    CHART_PER_PX,
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let chart = track_hover(chart, Chart::Processor(i), cx).when_some(
+            hovered,
+            |chart, (point, latest)| {
+                let from_right = from_right(point, latest);
+                let processor = point.processors.get(i).copied().unwrap_or_default();
+                let entries = point_entries(processor.load, processor.mhz.map(f64::from), true);
+                chart.child(marker(from_right)).children(tile_tooltip(
+                    tooltip_box(point, Some(label.clone()), entries),
+                    &bounds,
+                    from_right,
+                ))
+            },
+        );
+        let tile = processor_tile(
+            i,
+            label,
+            p.load,
+            p.mhz,
+            class.map(|c| c.tag),
+            chart,
+            details.join("\n"),
+        );
+        // `groups` has one group per socket, and at least one.
+        let last = groups.len() - 1;
+        let socket = info.and_then(|info| info.socket_of(p.id)).unwrap_or(0);
+        groups[socket.min(last)].push(tile);
+    }
+    let several = groups.len() > 1;
     panel()
-        .child(heading("Logical processors"))
-        .child(div().flex().flex_wrap().gap_2().children(tiles))
+        .child(heading("Logical processors (cores)"))
+        .children(groups.into_iter().enumerate().map(|(socket, tiles)| {
+            let name = info
+                .and_then(|info| info.sockets.get(socket))
+                .and_then(|s| s.name.clone());
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(several, |group| {
+                    group.child(socket_label(socket, name.as_deref()))
+                })
+                .when(socket > 0, separated)
+                .child(div().flex().flex_wrap().gap_2().children(tiles))
+        }))
 }
 
+/// A tile chart's hover tooltip, centred under the marker `from_right` pixels from
+/// the chart's right edge. Deferred, so it draws over the neighbouring tiles, and
+/// kept inside the window; `None` until the chart has been painted.
+fn tile_tooltip(content: Div, bounds: &ChartBounds, from_right: f32) -> Option<AnyElement> {
+    let painted = bounds.bounds()?;
+    let at = point(
+        painted.right() - px(from_right),
+        painted.bottom() + px(TILE_TOOLTIP_GAP),
+    );
+    Some(
+        deferred(
+            anchored()
+                .position(at)
+                .anchor(Anchor::TopCenter)
+                .snap_to_window_with_margin(px(8.))
+                .child(content),
+        )
+        .with_priority(1)
+        .into_any_element(),
+    )
+}
+
+/// "Socket 1 · Intel(R) Xeon(R) …".
+fn socket_label(index: usize, name: Option<&str>) -> Div {
+    let text = match name {
+        Some(name) => format!("Socket {index} · {name}"),
+        None => format!("Socket {index}"),
+    };
+    muted(text)
+}
+
+/// A horizontal line above a group, setting it apart from the one before.
+fn separated(group: Div) -> Div {
+    group.pt_3().border_t_1().border_color(rgb(theme::BORDER))
+}
+
+/// A logical processor's tile: label and load, `chart`, core class and speed.
+/// `details` is the tooltip of the label and footer rows; the chart has its own.
 fn processor_tile(
     index: usize,
+    label: String,
     load: Load,
     mhz: Option<f64>,
-    class: Option<&'static str>,
-    runs: Vec<Vec<StackedPoint<2>>>,
-) -> gpui::Stateful<Div> {
-    let badge = class.map(|short| {
+    tag: Option<&'static str>,
+    chart: gpui::Stateful<Div>,
+    details: String,
+) -> Div {
+    let badge = tag.map(|tag| {
         div()
             .px_1()
             .rounded_sm()
             .bg(rgb(theme::TRACK))
             .text_color(rgb(theme::TEXT))
-            .child(short)
+            .child(tag)
     });
     div()
-        .id(("cpu-tile", index))
         .w(px(TILE_WIDTH))
         .flex()
         .flex_col()
@@ -470,35 +757,44 @@ fn processor_tile(
         .border_color(rgb(theme::BORDER))
         .child(
             div()
+                .id(("cpu-tile-head", index))
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .text_xs()
+                .tooltip(tooltip::text(details.clone()))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("CPU {index}")),
+                        .child(label),
                 )
-                .children(badge)
-                .child(div().flex_1())
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(percent(load.usage)),
                 ),
         )
+        .child(chart)
         .child(
-            stacked_area(
-                runs,
-                COLORS,
-                CHART_MAX,
-                CHART_PER_PX,
-                ChartBounds::default(),
-            )
-            .w_full()
-            .h(px(TILE_CHART_HEIGHT)),
+            div()
+                .id(("cpu-tile-foot", index))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .tooltip(tooltip::text(details))
+                .children(badge)
+                .child(div().flex_1())
+                .children(mhz.map(|mhz| {
+                    div()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format_mhz(mhz))
+                })),
         )
-        .children(mhz.map(|mhz| muted(format_mhz(mhz))))
 }
 
 /// A label and value, sized to sit in columns.
@@ -513,8 +809,38 @@ fn detail(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Div
         .child(value.into())
 }
 
-/// What the processor consists of: speed, sockets, cores, caches.
-fn details_panel(info: &CpuInfo, sample: &CpuSample) -> Div {
+/// Each physical processor: name, speeds, cores, caches.
+fn details_panel(info: &CpuInfo, sample: &CpuSample, speeds: Speeds) -> Div {
+    let parts = info.by_socket();
+    let several = parts.len() > 1;
+    panel()
+        .child(heading(if several { "Processors" } else { "Processor" }))
+        .children(parts.iter().enumerate().map(|(socket, part)| {
+            let name = part.name().unwrap_or("Unknown processor");
+            let title = if several {
+                format!("Socket {socket} · {name}")
+            } else {
+                name.to_owned()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(socket > 0, separated)
+                .child(div().text_sm().child(title))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_10()
+                        .gap_y_2()
+                        .children(processor_details(part, sample, speeds)),
+                )
+        }))
+}
+
+/// The details of one socket's processor.
+fn processor_details(info: &CpuInfo, sample: &CpuSample, speeds: Speeds) -> Vec<Div> {
     let cores = info.cores.len();
     let classes = info.core_classes();
     let cores_value = if classes.is_empty() {
@@ -530,7 +856,15 @@ fn details_panel(info: &CpuInfo, sample: &CpuSample) -> Div {
     if let Some(base) = sample.base_mhz {
         items.push(detail("Base speed", format_mhz(base)));
     }
-    items.push(detail("Sockets", info.sockets.to_string()));
+    if let Some(max) = speeds.max {
+        items.push(match max {
+            MaxSpeed::Rated(mhz) => detail("Max speed", format_mhz(mhz)),
+            MaxSpeed::Seen(mhz) => detail(
+                "Max speed (not reported)",
+                format!("{} seen", format_mhz(mhz)),
+            ),
+        });
+    }
     items.push(detail("Cores", cores_value));
     items.push(detail(
         "Logical processors",
@@ -540,7 +874,7 @@ fn details_panel(info: &CpuInfo, sample: &CpuSample) -> Div {
         "Simultaneous multithreading",
         if info.has_smt() { "Yes" } else { "No" },
     ));
-    items.push(detail("NUMA nodes", info.numa_nodes.to_string()));
+    items.push(detail("NUMA nodes", info.numa_nodes.len().to_string()));
     for group in info.cache_groups() {
         let total = format_bytes(group.total);
         let value = match group.sizes.as_slice() {
@@ -555,12 +889,5 @@ fn details_panel(info: &CpuInfo, sample: &CpuSample) -> Div {
         };
         items.push(detail(format!("{} cache", group.name()), value));
     }
-    panel().child(heading("Processor")).child(
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_x_10()
-            .gap_y_2()
-            .children(items),
-    )
+    items
 }

@@ -41,22 +41,32 @@ impl CacheKind {
 }
 
 /// One cache, shared by the logical processors it serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cache {
     pub level: u8,
     pub kind: CacheKind,
     pub size: u64,
+    pub logical: Vec<ProcessorId>,
 }
 
-/// What does not change while Windows runs: the processor's name and layout.
+/// A physical processor (package, socket).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CpuInfo {
+pub struct Socket {
     /// Brand string, e.g. "Intel(R) Core(TM) Ultra 7 268V".
     pub name: Option<String>,
-    pub sockets: usize,
-    pub numa_nodes: usize,
+    pub logical: Vec<ProcessorId>,
+}
+
+/// What does not change while Windows runs: the processors' names and layout.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CpuInfo {
+    pub sockets: Vec<Socket>,
+    /// The logical processors of each NUMA node.
+    pub numa_nodes: Vec<Vec<ProcessorId>>,
     pub cores: Vec<Core>,
     pub caches: Vec<Cache>,
+    /// Highest speed the processor is rated for (turbo), when it reports it.
+    pub max_mhz: Option<f64>,
 }
 
 /// The caches of one level and kind, e.g. all L2 caches.
@@ -85,8 +95,9 @@ pub struct CoreClass {
     pub efficiency_class: u8,
     pub cores: usize,
     pub label: &'static str,
-    /// "P", "E": tags the cores of this class in per-processor lists.
-    pub short: &'static str,
+    /// "Performance", "Efficient": tags the cores of this class in per-processor
+    /// lists.
+    pub tag: &'static str,
 }
 
 impl CpuInfo {
@@ -114,16 +125,16 @@ impl CpuInfo {
             .rev()
             .enumerate()
             .map(|(i, (efficiency_class, cores))| {
-                let (label, short) = match i {
-                    0 => ("performance", "P"),
-                    i if i == last => ("efficient", "E"),
-                    _ => ("mid", "M"),
+                let (label, tag) = match i {
+                    0 => ("performance", "Performance"),
+                    i if i == last => ("efficient", "Efficient"),
+                    _ => ("mid", "Mid"),
                 };
                 CoreClass {
                     efficiency_class,
                     cores,
                     label,
-                    short,
+                    tag,
                 }
             })
             .collect()
@@ -135,6 +146,57 @@ impl CpuInfo {
             .iter()
             .enumerate()
             .find(|(_, c)| c.logical.contains(&id))
+    }
+
+    /// The name of the first socket that has one.
+    pub fn name(&self) -> Option<&str> {
+        self.sockets.iter().find_map(|s| s.name.as_deref())
+    }
+
+    /// The socket holding `id`, by position in `sockets`.
+    pub fn socket_of(&self, id: ProcessorId) -> Option<usize> {
+        self.sockets.iter().position(|s| s.logical.contains(&id))
+    }
+
+    /// Each socket's part of the layout: its cores, caches and NUMA nodes, with
+    /// only that socket in `sockets`. One part, the whole layout, unless there are
+    /// several sockets.
+    pub fn by_socket(&self) -> Vec<CpuInfo> {
+        if self.sockets.len() < 2 {
+            return vec![self.clone()];
+        }
+        self.sockets
+            .iter()
+            .map(|socket| {
+                let within = |logical: &[ProcessorId]| {
+                    logical
+                        .first()
+                        .is_some_and(|id| socket.logical.contains(id))
+                };
+                CpuInfo {
+                    sockets: vec![socket.clone()],
+                    numa_nodes: self
+                        .numa_nodes
+                        .iter()
+                        .filter(|n| within(n))
+                        .cloned()
+                        .collect(),
+                    cores: self
+                        .cores
+                        .iter()
+                        .filter(|c| within(&c.logical))
+                        .cloned()
+                        .collect(),
+                    caches: self
+                        .caches
+                        .iter()
+                        .filter(|c| within(&c.logical))
+                        .cloned()
+                        .collect(),
+                    max_mhz: self.max_mhz,
+                }
+            })
+            .collect()
     }
 
     /// Caches grouped by level and kind, L1 first, instruction before data.
@@ -157,6 +219,41 @@ impl CpuInfo {
             })
             .collect()
     }
+}
+
+/// The highest speed the processors run at: as rated, or, when the processor
+/// does not report that, the highest seen since RWPI started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxSpeed {
+    Rated(f64),
+    Seen(f64),
+}
+
+impl MaxSpeed {
+    pub fn new(rated: Option<f64>, seen: Option<f64>) -> Option<Self> {
+        let positive = |mhz: Option<f64>| mhz.filter(|m| *m > 0.);
+        match (positive(rated), positive(seen)) {
+            (Some(rated), _) => Some(Self::Rated(rated)),
+            (None, Some(seen)) => Some(Self::Seen(seen)),
+            (None, None) => None,
+        }
+    }
+
+    pub fn mhz(self) -> f64 {
+        match self {
+            Self::Rated(mhz) | Self::Seen(mhz) => mhz,
+        }
+    }
+}
+
+/// The speed at the top of a chart: the maximum, or a higher base or seen speed
+/// (a processor can exceed its rating a little); `None` when none is known.
+pub fn speed_scale(base: Option<f64>, max: Option<MaxSpeed>, seen: Option<f64>) -> Option<f64> {
+    [base, max.map(MaxSpeed::mhz), seen]
+        .into_iter()
+        .flatten()
+        .filter(|mhz| *mhz > 0.)
+        .reduce(f64::max)
 }
 
 /// How busy a processor was since the previous sample, in percent of its time.
@@ -207,22 +304,50 @@ pub struct CpuSample {
     pub uptime: Duration,
 }
 
-/// The loads the CPU view's charts need, all cheap to read (no speeds or process
-/// counts), so they are sampled even while the view is hidden.
+/// What the CPU view's charts need, all cheap to read (no process counts), so it
+/// is sampled even while the view is hidden.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuUsage {
     pub total: Load,
     /// In the order of [`CpuSample::processors`].
-    pub processors: Vec<Load>,
+    pub processors: Vec<ProcessorUse>,
+    /// Average current clock speed.
+    pub mhz: Option<f64>,
+    /// Speed of the fastest logical processor.
+    pub fastest_mhz: Option<f64>,
 }
 
 impl From<&CpuSample> for CpuUsage {
     fn from(sample: &CpuSample) -> Self {
         Self {
             total: sample.total,
-            processors: sample.processors.iter().map(|p| p.load).collect(),
+            processors: sample.processors.iter().map(ProcessorUse::from).collect(),
+            mhz: sample.mhz,
+            fastest_mhz: fastest_mhz(&sample.processors),
         }
     }
+}
+
+/// A logical processor's load and speed in a chart point; the speed in `f32` to
+/// keep the hour of history small.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProcessorUse {
+    pub load: Load,
+    pub mhz: Option<f32>,
+}
+
+impl From<&ProcessorSample> for ProcessorUse {
+    fn from(p: &ProcessorSample) -> Self {
+        Self {
+            load: p.load,
+            mhz: p.mhz.map(|mhz| mhz as f32),
+        }
+    }
+}
+
+/// Speed of the fastest of `processors`.
+pub fn fastest_mhz(processors: &[ProcessorSample]) -> Option<f64> {
+    processors.iter().filter_map(|p| p.mhz).reduce(f64::max)
 }
 
 /// Processor use at one moment: a point of the CPU view's charts.
@@ -232,7 +357,9 @@ pub struct CpuUsePoint {
     pub interval: Duration,
     pub total: Load,
     /// In the order of [`CpuSample::processors`].
-    pub processors: Vec<Load>,
+    pub processors: Vec<ProcessorUse>,
+    /// Average clock speed.
+    pub mhz: Option<f64>,
 }
 
 impl CpuUsePoint {
@@ -242,6 +369,7 @@ impl CpuUsePoint {
             interval,
             total: usage.total,
             processors: usage.processors,
+            mhz: usage.mhz,
         }
     }
 }
@@ -300,21 +428,37 @@ mod tests {
         ProcessorId { group: 0, number }
     }
 
+    fn ids(numbers: &[u8]) -> Vec<ProcessorId> {
+        numbers.iter().map(|&n| id(n)).collect()
+    }
+
     fn core(efficiency_class: u8, logical: &[u8]) -> Core {
         Core {
             efficiency_class,
-            logical: logical.iter().map(|&n| id(n)).collect(),
+            logical: ids(logical),
+        }
+    }
+
+    fn cache(level: u8, kind: CacheKind, size: u64, logical: &[u8]) -> Cache {
+        Cache {
+            level,
+            kind,
+            size,
+            logical: ids(logical),
         }
     }
 
     /// 2 P-cores with two threads each and 4 E-cores; an L2 per P-core and one
     /// shared by the E-cores.
     fn hybrid() -> CpuInfo {
-        let cache = |level, kind, size| Cache { level, kind, size };
+        let all = [0, 1, 2, 3, 4, 5, 6, 7];
         CpuInfo {
-            name: Some("Test CPU".into()),
-            sockets: 1,
-            numa_nodes: 1,
+            sockets: vec![Socket {
+                name: Some("Test CPU".into()),
+                logical: ids(&all),
+            }],
+            numa_nodes: vec![ids(&all)],
+            max_mhz: None,
             cores: vec![
                 core(1, &[0, 1]),
                 core(1, &[2, 3]),
@@ -324,14 +468,14 @@ mod tests {
                 core(0, &[7]),
             ],
             caches: vec![
-                cache(1, CacheKind::Data, 48 * KB),
-                cache(1, CacheKind::Instruction, 64 * KB),
-                cache(2, CacheKind::Unified, 2560 * KB),
-                cache(1, CacheKind::Data, 48 * KB),
-                cache(1, CacheKind::Instruction, 64 * KB),
-                cache(2, CacheKind::Unified, 2560 * KB),
-                cache(2, CacheKind::Unified, 4096 * KB),
-                cache(3, CacheKind::Unified, 12288 * KB),
+                cache(1, CacheKind::Data, 48 * KB, &[0, 1]),
+                cache(1, CacheKind::Instruction, 64 * KB, &[0, 1]),
+                cache(2, CacheKind::Unified, 2560 * KB, &[0, 1]),
+                cache(1, CacheKind::Data, 48 * KB, &[2, 3]),
+                cache(1, CacheKind::Instruction, 64 * KB, &[2, 3]),
+                cache(2, CacheKind::Unified, 2560 * KB, &[2, 3]),
+                cache(2, CacheKind::Unified, 4096 * KB, &[4, 5, 6, 7]),
+                cache(3, CacheKind::Unified, 12288 * KB, &all),
             ],
         }
     }
@@ -344,9 +488,9 @@ mod tests {
         let classes: Vec<_> = info
             .core_classes()
             .iter()
-            .map(|c| (c.short, c.cores))
+            .map(|c| (c.tag, c.cores))
             .collect();
-        assert_eq!(classes, [("P", 2), ("E", 4)]);
+        assert_eq!(classes, [("Performance", 2), ("Efficient", 4)]);
         assert_eq!(info.core_of(id(3)).map(|(i, _)| i), Some(1));
         assert_eq!(info.core_of(id(9)), None);
 
@@ -367,9 +511,71 @@ mod tests {
         let classes: Vec<_> = info
             .core_classes()
             .iter()
-            .map(|c| (c.efficiency_class, c.short, c.cores))
+            .map(|c| (c.efficiency_class, c.tag, c.cores))
             .collect();
-        assert_eq!(classes, [(2, "P", 1), (1, "M", 2), (0, "E", 1)]);
+        assert_eq!(
+            classes,
+            [(2, "Performance", 1), (1, "Mid", 2), (0, "Efficient", 1)]
+        );
+    }
+
+    #[test]
+    fn splits_the_layout_by_socket() {
+        let single = hybrid();
+        assert_eq!(single.by_socket(), std::slice::from_ref(&single));
+        assert_eq!(single.name(), Some("Test CPU"));
+
+        let socket = |name: &str, logical: &[u8]| Socket {
+            name: Some(name.into()),
+            logical: ids(logical),
+        };
+        let dual = CpuInfo {
+            sockets: vec![socket("A", &[0, 1, 2, 3]), socket("B", &[4, 5, 6, 7])],
+            numa_nodes: vec![ids(&[0, 1, 2, 3]), ids(&[4, 5, 6, 7])],
+            cores: vec![
+                core(0, &[0, 1]),
+                core(0, &[2, 3]),
+                core(0, &[4, 5]),
+                core(0, &[6, 7]),
+            ],
+            caches: vec![
+                cache(2, CacheKind::Unified, 1024 * KB, &[0, 1]),
+                cache(2, CacheKind::Unified, 1024 * KB, &[2, 3]),
+                cache(3, CacheKind::Unified, 8192 * KB, &[0, 1, 2, 3]),
+                cache(2, CacheKind::Unified, 1024 * KB, &[4, 5]),
+                cache(2, CacheKind::Unified, 1024 * KB, &[6, 7]),
+                cache(3, CacheKind::Unified, 8192 * KB, &[4, 5, 6, 7]),
+            ],
+            max_mhz: Some(4000.),
+        };
+        assert_eq!(dual.socket_of(id(5)), Some(1));
+        let parts = dual.by_socket();
+        assert_eq!(parts.len(), 2);
+        let b = &parts[1];
+        assert_eq!(b.name(), Some("B"));
+        assert_eq!(b.cores, dual.cores[2..]);
+        assert_eq!(b.caches, dual.caches[3..]);
+        assert_eq!(b.numa_nodes, [ids(&[4, 5, 6, 7])]);
+        assert_eq!(b.logical_processors(), 4);
+        assert_eq!(b.max_mhz, Some(4000.));
+    }
+
+    #[test]
+    fn max_speed_is_rated_or_seen() {
+        assert_eq!(
+            MaxSpeed::new(Some(5000.), Some(4800.)),
+            Some(MaxSpeed::Rated(5000.))
+        );
+        assert_eq!(
+            MaxSpeed::new(Some(0.), Some(4800.)),
+            Some(MaxSpeed::Seen(4800.))
+        );
+        assert_eq!(MaxSpeed::new(None, None), None);
+        let rated = MaxSpeed::new(Some(5000.), None);
+        assert_eq!(speed_scale(Some(2200.), rated, Some(4800.)), Some(5000.));
+        assert_eq!(speed_scale(Some(2200.), rated, Some(5050.)), Some(5050.));
+        assert_eq!(speed_scale(Some(2200.), None, None), Some(2200.));
+        assert_eq!(speed_scale(None, None, Some(0.)), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Processor use: the loads (cheap, kept as a history for the charts) and full
-//! samples (speeds, process counts).
+//! Processor use: the loads and speeds (cheap, kept as a history for the charts)
+//! and full samples (per-processor speeds, process counts).
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +17,9 @@ use crate::settings::Settings;
 /// 7200 pixels wide.
 const HISTORY_KEEP: Duration = Duration::from_secs(60 * 60);
 
-/// Per-processor loads; every full sample gives them too.
+/// Per-processor loads and speeds; every full sample gives them too.
 const LOADS: usize = 0;
-/// Speeds, process counts and up time besides the loads.
+/// Process counts and up time besides the loads and speeds.
 const SAMPLE: usize = 1;
 
 /// One pass: the loads always, the full sample when it was asked for. Timed
@@ -37,6 +37,8 @@ pub struct CpuData {
     /// Shared with renders, which take it for a frame; pushing then copies it.
     history: Rc<CpuHistory>,
     sample: Option<Arc<CpuSample>>,
+    /// The highest speed any logical processor ran at since the app started.
+    fastest_mhz: Option<f64>,
     /// The charts' loads are sampled as long as the app runs, so they have its
     /// whole history.
     charts: Demand,
@@ -75,12 +77,17 @@ impl CpuData {
             interval,
             history: Rc::new(CpuHistory::new(HISTORY_KEEP)),
             sample: None,
+            fastest_mhz: None,
             charts,
             _receive: receive,
         }
     }
 
     fn receive(&mut self, reading: Reading) {
+        self.fastest_mhz = [self.fastest_mhz, reading.usage.fastest_mhz]
+            .into_iter()
+            .flatten()
+            .reduce(f64::max);
         Rc::make_mut(&mut self.history).push(CpuUsePoint::new(
             reading.usage,
             reading.taken,
@@ -107,6 +114,11 @@ impl CpuData {
     /// The latest full sample, however old.
     pub fn sample(&self) -> Option<Arc<CpuSample>> {
         self.sample.clone()
+    }
+
+    /// The highest speed any logical processor ran at since the app started.
+    pub fn fastest_mhz(&self) -> Option<f64> {
+        self.fastest_mhz
     }
 
     /// The latest total load, no older than the charts' interval.

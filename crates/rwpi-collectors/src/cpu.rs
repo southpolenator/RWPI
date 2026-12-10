@@ -22,20 +22,25 @@ mod imp {
 
     use anyhow::{bail, Context};
     use rwpi_core::cpu::{
-        Cache, CacheKind, Core, CpuInfo, CpuSample, CpuUsage, Load, ProcessorId, ProcessorSample,
+        fastest_mhz, Cache, CacheKind, Core, CpuInfo, CpuSample, CpuUsage, Load, ProcessorId,
+        ProcessorSample, ProcessorUse, Socket,
     };
     use tracing::debug;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Performance::{PDH_FMT, PDH_HCOUNTER};
+    use windows::Win32::System::Power::{
+        CallNtPowerInformation, ProcessorInformation, PROCESSOR_POWER_INFORMATION,
+    };
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     use windows::Win32::System::SystemInformation::{
         CacheData, CacheInstruction, CacheTrace, GetLogicalProcessorInformationEx, GetTickCount64,
         RelationAll, RelationCache, RelationNumaNode, RelationNumaNodeEx, RelationProcessorCore,
         RelationProcessorPackage, CACHE_RELATIONSHIP, GROUP_AFFINITY,
-        LOGICAL_PROCESSOR_RELATIONSHIP, PROCESSOR_CACHE_TYPE, PROCESSOR_RELATIONSHIP,
-        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+        LOGICAL_PROCESSOR_RELATIONSHIP, NUMA_NODE_RELATIONSHIP, PROCESSOR_CACHE_TYPE,
+        PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
+    use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
 
     use crate::memory::performance_info;
     use crate::pdh::{self, read_array, PDH_FMT_NOCAP100};
@@ -62,6 +67,8 @@ mod imp {
         privileged_time: Option<PDH_HCOUNTER>,
         performance: Option<PDH_HCOUNTER>,
         frequency: Option<PDH_HCOUNTER>,
+        /// Base speed of each logical processor, read once; empty when unknown.
+        nominal_mhz: Vec<f64>,
         /// When the query last collected, the start of the next sample's rates.
         collected: Option<Instant>,
     }
@@ -83,23 +90,26 @@ mod imp {
                 privileged_time: optional(PRIVILEGED_TIME),
                 performance: optional(PERFORMANCE),
                 frequency: optional(FREQUENCY),
+                nominal_mhz: nominal_mhz(),
                 query,
                 collected: None,
             })
         }
 
-        /// The loads only, for the charts: a fraction of a full sample's cost
-        /// (measured ~0.23 ms of CPU against ~1.2 ms).
+        /// The loads and speeds only, for the charts: no process counts.
         pub fn usage(&mut self) -> anyhow::Result<CpuUsage> {
-            let combined = self.read(false)?;
+            let combined = self.read()?;
+            let fastest_mhz = fastest_mhz(&combined.processors);
             Ok(CpuUsage {
                 total: combined.total,
-                processors: combined.processors.into_iter().map(|p| p.load).collect(),
+                processors: combined.processors.iter().map(ProcessorUse::from).collect(),
+                mhz: combined.mhz,
+                fastest_mhz,
             })
         }
 
         pub fn sample(&mut self) -> anyhow::Result<CpuSample> {
-            let combined = self.read(true)?;
+            let combined = self.read()?;
             let perf = performance_info()?;
             Ok(CpuSample {
                 total: combined.total,
@@ -114,20 +124,20 @@ mod imp {
             })
         }
 
-        /// Collects and reads the loads, and with `speeds` the speed counters too.
-        /// A rate PDH could not compute is measured once more over a fresh span.
-        fn read(&mut self, speeds: bool) -> anyhow::Result<Combined> {
-            match self.try_read(speeds) {
+        /// Collects and reads the loads and speeds. A rate PDH could not compute
+        /// is measured once more over a fresh span.
+        fn read(&mut self) -> anyhow::Result<Combined> {
+            match self.try_read() {
                 Err(e) if pdh::is_rate_glitch(&e) => {
                     debug!("CPU rates not computable, measuring afresh: {e:#}");
                     self.collected = None;
-                    self.try_read(speeds)
+                    self.try_read()
                 }
                 result => result,
             }
         }
 
-        fn try_read(&mut self, speeds: bool) -> anyhow::Result<Combined> {
+        fn try_read(&mut self) -> anyhow::Result<Combined> {
             self.collect_rates()?;
             // An optional counter that fails only loses its extra, except for a
             // rate glitch, which is passed on to be retried.
@@ -144,21 +154,16 @@ mod imp {
             };
             // Percentages are capped at 100 unless asked otherwise; performance is
             // above 100 % in turbo.
-            let (performance, frequency) = if speeds {
-                (
-                    optional(self.performance, PDH_FMT_NOCAP100)?,
-                    optional(self.frequency, PDH_FMT(0))?,
-                )
-            } else {
-                Default::default()
-            };
-            Ok(combine(&Arrays {
-                utility: read_array(self.utility, PDH_FMT(0))?,
-                time: optional(self.time, PDH_FMT(0))?,
-                privileged_time: optional(self.privileged_time, PDH_FMT(0))?,
-                performance,
-                frequency,
-            }))
+            Ok(combine(
+                &Arrays {
+                    utility: read_array(self.utility, PDH_FMT(0))?,
+                    time: optional(self.time, PDH_FMT(0))?,
+                    privileged_time: optional(self.privileged_time, PDH_FMT(0))?,
+                    performance: optional(self.performance, PDH_FMT_NOCAP100)?,
+                    frequency: optional(self.frequency, PDH_FMT(0))?,
+                },
+                &self.nominal_mhz,
+            ))
         }
 
         /// Collects so that the rates cover the time since the previous sample, or
@@ -249,9 +254,39 @@ mod imp {
         }
     }
 
+    /// Base speed of each logical processor in system-wide order, from the power
+    /// manager, as Task Manager shows it; empty if unavailable. PDH's
+    /// `Processor Frequency` is meant to be the same, but now and then reports
+    /// less for a processor (measured 2024 instead of 2200 MHz for processor 0,
+    /// for seconds), which moved the base and current speed with it.
+    fn nominal_mhz() -> Vec<f64> {
+        // SAFETY: no preconditions.
+        let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        let mut info = vec![PROCESSOR_POWER_INFORMATION::default(); count];
+        let Ok(len) = u32::try_from(size_of_val(info.as_slice())) else {
+            return Vec::new();
+        };
+        // SAFETY: `info` is writable for `len` bytes; no input buffer is needed.
+        let status = unsafe {
+            CallNtPowerInformation(
+                ProcessorInformation,
+                None,
+                0,
+                Some(info.as_mut_ptr().cast()),
+                len,
+            )
+        };
+        if status.is_err() || info.iter().any(|p| p.MaxMhz == 0) {
+            debug!("processor base speeds unavailable: {status:?}");
+            return Vec::new();
+        }
+        info.iter().map(|p| f64::from(p.MaxMhz)).collect()
+    }
+
     /// Joins the counter arrays by instance. A processor appears when its
-    /// utilization could be read.
-    fn combine(arrays: &Arrays) -> Combined {
+    /// utilization could be read. `nominal_mhz`, one per processor in
+    /// (group, number) order, replaces `Processor Frequency` when given.
+    fn combine(arrays: &Arrays, nominal_mhz: &[f64]) -> Combined {
         let mut total = Values::default();
         let mut processors: BTreeMap<ProcessorId, Values> = BTreeMap::new();
         /// Which of an instance's [`Values`] a counter array fills.
@@ -272,6 +307,12 @@ mod imp {
                 };
                 *field(values) = Some(*value);
             }
+        }
+        if !nominal_mhz.is_empty() && nominal_mhz.len() == processors.len() {
+            for (values, &mhz) in processors.values_mut().zip(nominal_mhz) {
+                values.frequency = Some(mhz);
+            }
+            total.frequency = Some(nominal_mhz.iter().sum::<f64>() / nominal_mhz.len() as f64);
         }
         Combined {
             total: total.load(),
@@ -314,8 +355,36 @@ mod imp {
             )
         };
         let mut info = parse_topology(bytes);
-        info.name = processor_name();
+        // The registry numbers processors system-wide, in (group, number) order.
+        let mut all: Vec<ProcessorId> = info.cores.iter().flat_map(|c| c.logical.clone()).collect();
+        all.sort();
+        for socket in &mut info.sockets {
+            let index = socket
+                .logical
+                .first()
+                .and_then(|first| all.iter().position(|id| id == first))
+                .unwrap_or(0);
+            socket.name = processor_name(index);
+        }
+        info.max_mhz = rated_max_mhz();
         Ok(info)
+    }
+
+    /// The maximum (turbo) frequency from CPUID leaf 0x16, which Intel processors
+    /// since Skylake report. AMD processors do not, and hypervisors (also the one
+    /// under Windows with virtualization-based security) may hide it: then zero.
+    fn rated_max_mhz() -> Option<f64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            if __cpuid(0).eax < 0x16 {
+                return None;
+            }
+            let mhz = __cpuid(0x16).ebx & 0xffff;
+            (mhz > 0).then_some(f64::from(mhz))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        None
     }
 
     /// Plain-old-data Windows structures, for which any bytes are a valid value.
@@ -323,6 +392,7 @@ mod imp {
     impl Pod for u32 {}
     impl Pod for PROCESSOR_RELATIONSHIP {}
     impl Pod for CACHE_RELATIONSHIP {}
+    impl Pod for NUMA_NODE_RELATIONSHIP {}
     impl Pod for GROUP_AFFINITY {}
 
     /// Reads a `T` at `offset`, if it lies within `bytes`.
@@ -380,20 +450,42 @@ mod imp {
                     });
                 }
             } else if relationship == RelationProcessorPackage {
-                info.sockets += 1;
+                if let Some(package) = read_at::<PROCESSOR_RELATIONSHIP>(record, header) {
+                    info.sockets.push(Socket {
+                        name: None,
+                        logical: masked_processors(
+                            record,
+                            header + offset_of!(PROCESSOR_RELATIONSHIP, GroupMask),
+                            package.GroupCount,
+                        ),
+                    });
+                }
             } else if relationship == RelationNumaNode || relationship == RelationNumaNodeEx {
-                info.numa_nodes += 1;
+                if let Some(node) = read_at::<NUMA_NODE_RELATIONSHIP>(record, header) {
+                    info.numa_nodes.push(masked_processors(
+                        record,
+                        header + offset_of!(NUMA_NODE_RELATIONSHIP, Anonymous),
+                        node.GroupCount,
+                    ));
+                }
             } else if relationship == RelationCache {
                 if let Some(cache) = read_at::<CACHE_RELATIONSHIP>(record, header) {
                     info.caches.push(Cache {
                         level: cache.Level,
                         kind: cache_kind(cache.Type),
                         size: u64::from(cache.CacheSize),
+                        logical: masked_processors(
+                            record,
+                            header + offset_of!(CACHE_RELATIONSHIP, Anonymous),
+                            cache.GroupCount,
+                        ),
                     });
                 }
             }
         }
         info.cores.sort_by_key(|c| c.logical.first().copied());
+        info.sockets.sort_by_key(|s| s.logical.first().copied());
+        info.numa_nodes.sort_by_key(|n| n.first().copied());
         info
     }
 
@@ -409,15 +501,21 @@ mod imp {
         }
     }
 
-    /// The brand string of the first processor, as the firmware reports it.
-    fn processor_name() -> Option<String> {
+    /// The brand string of logical processor `index` (numbered system-wide), as
+    /// the firmware reports it.
+    fn processor_name(index: usize) -> Option<String> {
+        let key: Vec<u16> = format!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\{index}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let mut buf = [0u16; 128];
         let mut size = size_of_val(&buf) as u32;
-        // SAFETY: `buf` is writable for `size` bytes; both pointers are valid.
+        // SAFETY: `key` is NUL-terminated and alive for the call; `buf` is writable
+        // for `size` bytes; the pointers are valid.
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
-                w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+                PCWSTR(key.as_ptr()),
                 w!("ProcessorNameString"),
                 RRF_RT_REG_SZ,
                 None,
@@ -457,7 +555,7 @@ mod imp {
             let a = |items: &[(&str, f64)]| -> Vec<(String, f64)> {
                 items.iter().map(|&(n, v)| (n.to_string(), v)).collect()
             };
-            let c = combine(&Arrays {
+            let arrays = Arrays {
                 utility: a(&[
                     ("0,1", 40.),
                     ("_Total", 30.),
@@ -470,7 +568,8 @@ mod imp {
                 privileged_time: a(&[("0,0", 5.), ("_Total", 5.), ("0,1", 10.)]),
                 performance: a(&[("_Total", 150.), ("0,0", 100.)]),
                 frequency: a(&[("_Total", 2000.), ("0,0", 2000.), ("0,1", 1800.)]),
-            });
+            };
+            let c = combine(&arrays, &[]);
             assert_eq!(c.total, Load::new(30., 7.5));
             assert_eq!(c.mhz, Some(3000.));
             assert_eq!(c.base_mhz, Some(2000.));
@@ -484,13 +583,40 @@ mod imp {
                     (id(0, 2), Load::new(10., 0.), None),
                 ]
             );
+
+            // Base speeds from the power manager replace `Processor Frequency`.
+            let c = combine(&arrays, &[2200., 2200., 2200.]);
+            assert_eq!(c.base_mhz, Some(2200.));
+            assert_eq!(c.mhz, Some(3300.));
+            assert_eq!(c.processors[0].mhz, Some(2200.));
+            assert_eq!(c.processors[1].mhz, None);
+            // One per processor or not at all.
+            assert_eq!(combine(&arrays, &[2200.]).base_mhz, Some(2000.));
+        }
+
+        #[test]
+        fn base_speed_is_steady() {
+            let nominal = nominal_mhz();
+            let info = cpu_info().expect("cpu info");
+            assert_eq!(nominal.len(), info.logical_processors());
+            assert!(nominal.iter().all(|&mhz| mhz > 0.));
+            assert_eq!(nominal_mhz(), nominal);
         }
 
         #[test]
         fn reads_live_topology() {
             let info = cpu_info().expect("cpu info");
             let logical = info.logical_processors();
-            assert!(info.sockets >= 1 && info.numa_nodes >= 1);
+            assert!(!info.sockets.is_empty() && !info.numa_nodes.is_empty());
+            // Every processor is in exactly one socket and one NUMA node, and every
+            // cache serves some.
+            let socket_total: usize = info.sockets.iter().map(|s| s.logical.len()).sum();
+            let node_total: usize = info.numa_nodes.iter().map(Vec::len).sum();
+            assert_eq!((socket_total, node_total), (logical, logical));
+            for core in &info.cores {
+                assert!(core.logical.iter().all(|id| info.socket_of(*id).is_some()));
+            }
+            assert!(info.caches.iter().all(|c| !c.logical.is_empty()));
             assert!(!info.cores.is_empty() && logical >= info.cores.len());
             // Available parallelism is limited to this process's processor group.
             let available = std::thread::available_parallelism()
@@ -499,7 +625,7 @@ mod imp {
             assert!(logical >= available, "{logical} < {available}");
             let groups = info.cache_groups();
             assert!(groups.iter().any(|g| g.level == 1), "{groups:?}");
-            assert!(info.name.is_some());
+            assert!(info.sockets.iter().all(|s| s.name.is_some()));
         }
 
         #[test]

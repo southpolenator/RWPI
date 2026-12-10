@@ -35,6 +35,11 @@ impl ChartBounds {
     pub fn width(&self) -> Option<Pixels> {
         self.0.get().map(|b| b.size.width)
     }
+
+    /// Where the chart was painted, in window coordinates.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.0.get()
+    }
 }
 
 /// Horizontal grid lines divide the height into this many parts (lines at 0, ¼, …, 1).
@@ -72,6 +77,136 @@ pub fn stacked_area<const N: usize>(
     )
 }
 
+/// One sample of a line: how long before the newest sample it was taken, and its
+/// value as a share of the chart's height (0 bottom, 1 top).
+pub struct LinePoint {
+    pub age: Duration,
+    pub value: f32,
+}
+
+/// A dashed horizontal line at `value` (share of the height), labelled at its
+/// left end.
+pub struct Reference {
+    pub value: f32,
+    pub label: String,
+}
+
+/// Dashed reference lines with their labels, for the background of a chart of
+/// the same size: the caller places it under the chart, whose bands then cover
+/// lines and labels alike.
+pub fn reference_lines(references: Vec<Reference>) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let y = |value: f32| bounds.bottom() - bounds.size.height * value.clamp(0., 1.);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for reference in &references {
+                    let at = y(reference.value).min(bounds.bottom() - px(1.));
+                    let mut line = PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(3.)]);
+                    line.move_to(point(bounds.left(), at));
+                    line.line_to(point(bounds.right(), at));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, rgb(theme::TEXT_MUTED));
+                    }
+                    paint_reference_label(&reference.label, at, bounds, window, cx);
+                }
+            });
+        },
+    )
+}
+
+/// A line to draw over a chart of the same size and scale: `runs` as a 2 px line
+/// in `color`, ringed with `surface`, the colour behind the chart, so it stays
+/// visible over filled bands. Each run is drawn on its own, as in
+/// [`stacked_area`]. The caller places it over the chart.
+pub fn line_overlay(
+    runs: Vec<Vec<LinePoint>>,
+    color: u32,
+    surface: u32,
+    per_px: Duration,
+) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let shown = per_px.mul_f32(f32::from(bounds.size.width));
+            let per_px = per_px.as_secs_f32().max(f32::EPSILON);
+            let y = |value: f32| bounds.bottom() - bounds.size.height * value.clamp(0., 1.);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for run in &runs {
+                    let Some(first) = run.iter().position(|p| p.age <= shown) else {
+                        continue;
+                    };
+                    let run = &run[first.saturating_sub(1)..];
+                    if run.len() < 2 {
+                        continue;
+                    }
+                    for (width, color) in [(4., surface), (2., color)] {
+                        let mut line = PathBuilder::stroke(px(width));
+                        for (i, p) in run.iter().enumerate() {
+                            let at = point(
+                                bounds.right() - px(p.age.as_secs_f32() / per_px),
+                                y(p.value),
+                            );
+                            if i == 0 {
+                                line.move_to(at);
+                            } else {
+                                line.line_to(at);
+                            }
+                        }
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, rgb(color));
+                        }
+                    }
+                }
+            });
+        },
+    )
+}
+
+/// `text` at the left edge just above the line at `y` (below it when there is no
+/// room above).
+fn paint_reference_label(
+    text: &str,
+    y: Pixels,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let line = shape_small(text, window);
+    let height = px(16.);
+    let top = if y - height >= bounds.top() {
+        y - height
+    } else {
+        y + px(1.)
+    };
+    if let Err(err) = line.paint(
+        point(bounds.left() + px(4.), top),
+        height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    ) {
+        tracing::warn!("painting a chart label failed: {err:#}");
+    }
+}
+
+/// `text` shaped in small muted type.
+fn shape_small(text: &str, window: &mut Window) -> gpui::ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: rgb(theme::TEXT_MUTED).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let font_size = rems(0.75).to_pixels(window.rem_size());
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), font_size, &[run], None)
+}
+
 /// The chart's time axis: how long ago its left edge is, and "now" at the right.
 /// Drawn at paint time, when the chart's width is known; give it the chart's width.
 pub fn time_axis(per_px: Duration) -> Canvas<()> {
@@ -105,18 +240,7 @@ fn paint_label(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let run = TextRun {
-        len: text.len(),
-        font: window.text_style().font(),
-        color: rgb(theme::TEXT_MUTED).into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let font_size = rems(0.75).to_pixels(window.rem_size());
-    let line = window
-        .text_system()
-        .shape_line(text.to_owned().into(), font_size, &[run], None);
+    let line = shape_small(text, window);
     let x = match align {
         TextAlign::Right => bounds.right() - line.width(),
         _ => bounds.left(),

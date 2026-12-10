@@ -16,7 +16,7 @@ crates/
     src/app_cpu.rs        per-application CPU use from two process-list readings
     src/apps.rs           grouping of processes into apps, services, Windows components, kernel
     src/attribution.rs    fair attribution of shared pages to processes / applications
-    src/cpu.rs            CpuInfo (cores, caches), CpuSample, CpuHistory; format_mhz/uptime/count
+    src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
     src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
     src/hash.rs           FastMap: fast hasher for the page maps
     src/history.rs        History: chart time series with gaps (RAM Usage, CPU)
@@ -228,11 +228,12 @@ view and collector follows these rules (the current mechanism is described under
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
   `GetPerformanceInfo`, ~60 µs), not the process list; measured on Overview, the app
   used ~14 ms of CPU per second with it, as without.
-- Deliberate exception: `CpuData` likewise demands the per-processor loads as long
-  as the app runs, so the CPU charts have the app's whole history and the CPU tab
-  shows the total load. Without the CPU view, it reads only the loads
-  (`CpuCollector::usage`: three PDH counter arrays, ~0.23 ms of CPU), not speeds or
-  process counts (a full sample ~1.2 ms).
+- Deliberate exception: `CpuData` likewise demands the per-processor loads and
+  speeds as long as the app runs, so the CPU charts have the app's whole history,
+  the highest speed seen covers it and the CPU tab shows the total load. Without
+  the CPU view, it reads only loads and speeds (`CpuCollector::usage`: five PDH
+  counter arrays, ~0.3–0.4 ms median, no measurable change from the three load
+  arrays alone), not process counts (a full sample ~0.8–1 ms).
 
 ## Key technical decisions
 
@@ -343,11 +344,12 @@ The CPU view (single page, toolbar tab "CPU") needs no elevation.
 
 | Data | Source |
 |------|--------|
-| Name | registry `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString` |
-| Sockets, cores (with efficiency class: P/E cores of hybrid CPUs), logical processors, NUMA nodes, caches | `GetLogicalProcessorInformationEx(RelationAll)` |
+| Name, per socket | registry `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\<n>\ProcessorNameString`, `n` the system-wide index of the socket's first logical processor |
+| Sockets, cores (with efficiency class: P/E cores of hybrid CPUs), logical processors, NUMA nodes, caches, and which logical processors each holds | `GetLogicalProcessorInformationEx(RelationAll)` (group masks of every record) |
+| Max (turbo) speed | CPUID leaf `0x16` (Intel since Skylake). AMD does not report it, and the hypervisor under Windows with virtualization-based security may hide the leaf (zeros on the development machine); `CallNtPowerInformation(ProcessorInformation)`'s `MaxMhz` is the base speed. Otherwise the highest speed any logical processor was seen at since the app started, labelled "Highest seen" |
 | Utilization, total and per logical processor | PDH `\Processor Information(*)\% Processor Utility`, as Task Manager (work relative to nominal speed, capped at 100 %) |
 | Kernel part of it | utilization × `% Privileged Time` / `% Processor Time` of the same instance; `% Privileged Utility` does not split the utility consistently (measured 16 of 19 % against 4.7 of 10.8 % by time) |
-| Base and current speed | `Processor Frequency` (nominal) × `% Processor Performance` (uncapped, above 100 % in turbo), total and per logical processor |
+| Base and current speed | base: `CallNtPowerInformation(ProcessorInformation)` `MaxMhz` per logical processor, read once, as Task Manager shows it (PDH `Processor Frequency` is the fallback: it now and then reports less for a processor, measured 2024 instead of 2200 MHz, which moved the base and current speed); current: base × `% Processor Performance` (uncapped, above 100 % in turbo), total and per logical processor |
 | Processes, threads, handles | `GetPerformanceInfo` |
 | Up time | `GetTickCount64` (includes time asleep) |
 
@@ -360,17 +362,48 @@ sample, or, when that is longer than 10 s (sampling was paused) or shorter than
 200 ms (the first sample), over a fresh 200 ms span the collector waits out once.
 PDH now and then cannot compute a rate (`PDH_CALC_NEGATIVE_DENOMINATOR`; seen in
 8 of 600 reads 50 ms apart); such a sample is measured once more over a fresh span.
-The loads are sampled as long as the app does (`CpuData`), at Settings › Refresh › CPU: update
+The loads and speeds are sampled as long as the app does (`CpuData`), at Settings › Refresh › CPU: update
 speed (as the System view's): full samples while the view is shown, only the
-charts' loads otherwise (see "Battery and CPU use"). `core::history::History` is
+charts' loads and speeds otherwise (see "Battery and CPU use"). `core::history::History` is
 shared with the RAM Usage chart.
+
+The page has three boxes. **Utilization**: the key figures, and a chart of the
+total load (user and kernel stacked) with the average speed as a line. The chart
+has one axis, in percent: speed is drawn as a share of the max speed (or of the
+highest seen, or base, if higher; `cpu::speed_scale`), with dashed lines at the
+max and base speed labelled in GHz, rather than on a second GHz axis, which would
+invite comparing two unrelated scales. The dashed lines and their labels are drawn
+behind the bands (`components::chart::reference_lines`), the speed line over them
+(`line_overlay`). The speed is PDH's `_Total` `% Processor Performance` × base:
+measured, `_Total` is each processor's performance weighted by its busy time
+(`% Processor Time`), not their plain average, so idle processors barely count
+and the figure is the speed the work ran at, as in Task Manager.
+**Logical processors (cores)**: one tile per logical processor, labelled by its
+core ("Core 3", or "Core 3, thread 1" with SMT) and tagged with its core class
+("Performance", "Efficient", "Mid") on hybrid CPUs; with several sockets, one
+group per socket, separated by a line. Each tile's chart has the processor's
+speed as a line on the utilization chart's speed scale, so tiles compare with it
+and with each other; base and max are marked only on the utilization chart.
+Hovering a tile's chart marks the nearest
+sample and shows that processor's load, user/kernel split and speed then (the
+history keeps each processor's speed, `ProcessorUse`); the tooltip is deferred
+and anchored under the marker, so it draws over neighbouring tiles. The label and
+footer rows keep the tile's identity tooltip. **Processor(s)**: per socket
+(`CpuInfo::by_socket`), separated the same way: name, base and max speed, cores,
+logical processors, SMT, NUMA nodes, caches.
+
+Chart history in memory: an hour, one point per sample. A CPU point is 80 bytes
+plus 16 bytes per logical processor (load and speed) on the heap, ~0.22 KB with 8
+of them: ~0.8 MB per hour at the normal speed (1 s), ~1.6 MB at high (0.5 s),
+~0.2 MB at low (4 s). A RAM Usage point is 64 bytes: ~0.23 / 0.46 / 0.06 MB. The
+history `Vec`s can hold up to twice that in spare capacity.
 
 Context switches/s were left out: `\System\Context Switches/sec` makes PDH collect
 the whole `System` object, ~5–10 ms per sample.
 
 Cost, release build (8 logical processors): opening the PDH query ~0.54 s, once,
 on the sampler thread; `cpu_info` ~0.1 ms, once; a sample ~0.4–2.5 ms (typically
-~1 ms), loads only ~0.23 ms. With the view shown at the normal speed the app used
+~1 ms), loads and speeds only ~0.3 ms. With the view shown at the normal speed the app used
 ~15 ms of CPU per second, as on Overview.
 
 ### Per-application attribution
