@@ -213,7 +213,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     if a.inaccessible_processes > 0 {
         lines.push(view.access_notice(a, cx));
     }
-    lines.push(legend(&segment_styles(view.breakdown, view.has_npu)));
+    lines.push(legend(&segment_styles(view.breakdown, view.present.npu)));
     lines
 }
 
@@ -233,7 +233,7 @@ pub(super) fn row(
                 app,
                 view.mode,
                 marks,
-                view.has_npu,
+                view.present.npu,
             )
             .child(bar_cell(composition_bar(
                 &parts(&app.usage, view.mode, view.breakdown),
@@ -247,7 +247,7 @@ pub(super) fn row(
                 process_row(i, p.into(), Some(&a.apps.get(app)?.image)),
                 p,
                 view.mode,
-                view.has_npu,
+                view.present.npu,
             )
             .child(bar_cell(composition_bar(
                 &parts(&p.usage, view.mode, view.breakdown),

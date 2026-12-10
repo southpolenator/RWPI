@@ -14,7 +14,7 @@ use crate::{
         scrollbar::{scroll_y, ScrollState},
         widgets::{heading, muted, segment, segmented},
     },
-    provider::DataProvider,
+    provider::Present,
     settings::{Choice, Settings},
     theme,
 };
@@ -128,7 +128,7 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System, CPU, Network, Disk and NPU normal (1 s); Applications \
+                "Defaults: System, CPU, Network, Disk, GPU and NPU normal (1 s); Applications \
                  every 15 s, manual only on battery."
                     .to_owned(),
             ),
@@ -162,7 +162,7 @@ impl SettingsDialog {
 
     fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
-        let has_npu = DataProvider::global(cx).npu.read(cx).present();
+        let present = Present::of(cx);
         div()
             .flex()
             .flex_col()
@@ -216,7 +216,21 @@ impl SettingsDialog {
                  whole history; disk models and volumes are read once, free space with \
                  every update while the view is shown.",
             ))
-            .when(has_npu, |d| {
+            .when(present.gpu, |d| {
+                d.child(heading("GPU: update speed"))
+                    .child(row(
+                        "Update every",
+                        self.choices(cx, "gpu-update", settings.gpu_update, |s, v| {
+                            s.gpu_update = v
+                        }),
+                    ))
+                    .child(muted(
+                        "GPU statistics are cheap to read (microseconds per engine) and \
+                         are sampled even while the view is hidden, so the charts show \
+                         the app's whole history.",
+                    ))
+            })
+            .when(present.npu, |d| {
                 d.child(heading("NPU: update speed"))
                     .child(row(
                         "Update every",

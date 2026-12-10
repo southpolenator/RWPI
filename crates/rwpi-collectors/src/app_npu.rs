@@ -27,8 +27,8 @@ mod imp {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::System::Performance::{PDH_FMT, PDH_HCOUNTER};
 
-    use crate::graphics::imp::{luid_instance, pid_of};
-    use crate::pdh::{self, read_array};
+    use crate::graphics::imp::{luid_instance, pid_of, ran_between};
+    use crate::pdh::{self, read_array, read_raw_array};
 
     /// Rates over less time than this are mostly noise.
     const MIN_RATE_SPAN: Duration = Duration::from_millis(200);
@@ -40,8 +40,15 @@ mod imp {
         shared: PDH_HCOUNTER,
     }
 
-    /// Running time (a running total) and NPU memory, by PID.
-    type Reading = HashMap<u32, NpuProcess>;
+    /// A PID's running time (a running total, see `ran_between`) and NPU memory.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct Totals {
+        ticks: i64,
+        memory: u64,
+    }
+
+    /// [`Totals`] by PID.
+    type Reading = HashMap<u32, Totals>;
 
     struct Source {
         query: pdh::Query,
@@ -78,11 +85,10 @@ mod imp {
             self.query.collect()?;
             let mut by_pid = Reading::new();
             for c in &self.counters {
-                // Raw counts, so the formatted value is the count itself.
-                for (name, ticks) in read_array(c.running, PDH_FMT(0))? {
+                for (name, ticks) in read_raw_array(c.running)? {
                     if let Some(pid) = pid_of(&name) {
-                        by_pid.entry(pid).or_default().busy +=
-                            Duration::from_nanos((ticks.max(0.) as u64).saturating_mul(100));
+                        let t = &mut by_pid.entry(pid).or_default().ticks;
+                        *t = t.wrapping_add(ticks);
                     }
                 }
                 for counter in [c.dedicated, c.shared] {
@@ -98,15 +104,11 @@ mod imp {
     }
 
     /// What each PID ran between `before` and `now` (running totals) and the
-    /// memory it holds now. A PID new since `before`, or whose total went down
-    /// (its process was replaced), ran all of its total since.
-    fn between(before: &Reading, now: &Reading) -> Reading {
+    /// memory it holds now. A PID new since `before` ran all of its total since.
+    fn between(before: &Reading, now: &Reading) -> HashMap<u32, NpuProcess> {
         now.iter()
             .map(|(&pid, n)| {
-                let busy = match before.get(&pid) {
-                    Some(b) if b.busy <= n.busy => n.busy - b.busy,
-                    _ => n.busy,
-                };
+                let busy = ran_between(before.get(&pid).map_or(0, |b| b.ticks), n.ticks);
                 (
                     pid,
                     NpuProcess {
@@ -177,7 +179,7 @@ mod imp {
         /// Reads the counters; what ran since the previous reading is added to
         /// the period and returned with the time it covers. `None` for the first
         /// reading, or when reading failed.
-        fn advance(&mut self) -> Option<(Duration, Reading)> {
+        fn advance(&mut self) -> Option<(Duration, HashMap<u32, NpuProcess>)> {
             let source = self.source.as_ref()?;
             let now = match source.read().context("reading the GPU counters") {
                 Ok(now) => {
@@ -270,20 +272,34 @@ mod imp {
 
         #[test]
         fn counts_what_ran_between_readings() {
+            // Totals in 100 ns ticks: 10,000 per millisecond.
+            let t = |ms: i64, memory| Totals {
+                ticks: ms * 10_000,
+                memory,
+            };
             let p = |ms, memory| NpuProcess {
                 busy: Duration::from_millis(ms),
                 memory,
             };
-            let before: Reading = [(1, p(100, 10)), (2, p(500, 0))].into();
-            let now: Reading = [(1, p(150, 20)), (2, p(30, 0)), (3, p(70, 5))].into();
+            let before: Reading = [(1, t(100, 10)), (2, t(500, 0)), (4, t(-900, 0))].into();
+            let now: Reading = [
+                (1, t(150, 20)),
+                (2, t(30, 0)),
+                (3, t(70, 5)),
+                (4, t(-850, 0)),
+            ]
+            .into();
             let used = between(&before, &now);
             assert_eq!(used[&1], p(50, 20));
-            // Replaced (its total went down) or new: all of it.
-            assert_eq!(used[&2], p(30, 0));
+            // Gone down: nothing counted.
+            assert_eq!(used[&2], p(0, 0));
+            // New: all of its total.
             assert_eq!(used[&3], p(70, 5));
+            // A negative total (a fixed offset): only the difference counts.
+            assert_eq!(used[&4], p(50, 0));
         }
 
-        /// Live: the processes' running times add up to the NPU's own total, read
+        /// Live: what the processes ran adds up to what the NPU ran, read
         /// from the kernel's statistics. A process that ran meanwhile can make
         /// them differ by what it ran between the two reads.
         #[test]
@@ -294,17 +310,22 @@ mod imp {
                 return;
             }
             let source = Source::new(&npus).expect("PDH GPU counters");
-            let by_pid = source.read().expect("reading");
-            let processes: Duration = by_pid.values().map(|p| p.busy).sum();
-            let total: Duration = npus
-                .iter()
-                .map(|n| crate::npu::running_total(n).expect("NPU statistics"))
-                .sum();
-            eprintln!("processes {processes:?}, NPU {total:?}");
-            let diff = total.abs_diff(processes);
+            let total = || {
+                npus.iter().fold(0i64, |sum, n| {
+                    sum.wrapping_add(crate::npu::running_total(n).expect("NPU statistics"))
+                })
+            };
+            // The totals themselves can differ: the NPU's includes processes that
+            // have exited. What ran in between must agree.
+            let (before, total_before) = (source.read().expect("reading"), total());
+            std::thread::sleep(Duration::from_secs(1));
+            let (now, total_now) = (source.read().expect("reading"), total());
+            let npu = ran_between(total_before, total_now);
+            let processes: Duration = between(&before, &now).values().map(|p| p.busy).sum();
+            eprintln!("in 1 s, processes ran {processes:?}, the NPU {npu:?}");
             assert!(
-                diff < Duration::from_millis(500),
-                "processes {processes:?} against the NPU's {total:?}"
+                npu.abs_diff(processes) < Duration::from_millis(100),
+                "processes ran {processes:?}, the NPU {npu:?}"
             );
         }
     }

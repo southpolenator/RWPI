@@ -2,9 +2,10 @@
 //! and widgets that show the same data share one sample of it.
 //!
 //! Each kind of data lives in an entity ([`CpuData`], [`MemoryData`],
-//! [`NetworkData`], [`DiskData`], [`NpuData`], [`AppsData`]) that owns a worker
-//! thread and the latest values. Consumers hold a [`Demand`](worker::Demand) for
-//! what they show, with the schedule they need; the worker samples a source as often as its most frequent demand asks, at once when
+//! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`AppsData`]) that owns
+//! a worker thread and the latest values. Consumers hold a
+//! [`Demand`](worker::Demand) for what they show, with the schedule they need; the
+//! worker samples a source as often as its most frequent demand asks, at once when
 //! there is no data yet (lazily), and not at all when nobody demands it. Consumers
 //! `observe` the entity and read the cached values when it changes, so data reaches
 //! every consumer from one sample, without polling.
@@ -13,6 +14,7 @@ pub mod apps;
 mod channel;
 pub mod cpu;
 pub mod disk;
+pub mod gpu;
 pub mod memory;
 pub mod network;
 pub mod npu;
@@ -23,6 +25,7 @@ use gpui::{App, AppContext, Entity, Global};
 pub use apps::AppsData;
 pub use cpu::CpuData;
 pub use disk::DiskData;
+pub use gpu::GpuData;
 pub use memory::MemoryData;
 pub use network::NetworkData;
 pub use npu::NpuData;
@@ -33,6 +36,7 @@ pub struct DataProvider {
     pub memory: Entity<MemoryData>,
     pub network: Entity<NetworkData>,
     pub disk: Entity<DiskData>,
+    pub gpu: Entity<GpuData>,
     pub npu: Entity<NpuData>,
     pub apps: Entity<AppsData>,
 }
@@ -47,6 +51,7 @@ impl DataProvider {
             memory: cx.new(MemoryData::new),
             network: cx.new(NetworkData::new),
             disk: cx.new(DiskData::new),
+            gpu: cx.new(GpuData::new),
             npu: cx.new(NpuData::new),
             apps: cx.new(AppsData::new),
         };
@@ -55,5 +60,23 @@ impl DataProvider {
 
     pub fn global(cx: &App) -> &Self {
         cx.global::<Self>()
+    }
+}
+
+/// Optional hardware this machine has, as listed at startup: its tabs, pages and
+/// columns are shown only where it exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Present {
+    pub gpu: bool,
+    pub npu: bool,
+}
+
+impl Present {
+    pub fn of(cx: &App) -> Self {
+        let provider = DataProvider::global(cx);
+        Self {
+            gpu: provider.gpu.read(cx).present(),
+            npu: provider.npu.read(cx).present(),
+        }
     }
 }

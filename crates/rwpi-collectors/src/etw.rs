@@ -39,7 +39,7 @@ pub(crate) enum ProcessEvent {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{DiskEvents, NetworkEvents, ProcessEvents};
+pub(crate) use imp::{gpu_allocations, DiskEvents, NetworkEvents, ProcessEvents};
 
 #[cfg(windows)]
 mod imp {
@@ -57,11 +57,12 @@ mod imp {
     use windows::Win32::System::Diagnostics::Etw::{
         CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, QueryAllTracesW,
         StartTraceW, TdhGetProperty, TdhGetPropertySize, CONTROLTRACE_HANDLE,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL,
-        EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
-        EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-        PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
-        PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+        EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
+        EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
+        TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -126,6 +127,7 @@ mod imp {
     struct Provider {
         guid: GUID,
         keywords: u64,
+        level: u8,
     }
 
     /// A running session with its consumer thread; stopped when dropped.
@@ -320,7 +322,7 @@ mod imp {
                                 session,
                                 &provider.guid,
                                 EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
-                                TRACE_LEVEL_INFORMATION as u8,
+                                provider.level,
                                 provider.keywords,
                                 0,
                                 0,
@@ -384,6 +386,27 @@ mod imp {
                 let _ = control(session, &name, EVENT_TRACE_CONTROL_STOP);
             }
             started
+        }
+
+        /// Asks `provider` to replay the state it tracks (its "rundown" events,
+        /// opcode DCStart), as a snapshot of what exists now.
+        fn capture_state(&self, provider: &Provider) -> anyhow::Result<()> {
+            // SAFETY: the session is running; the GUID outlives the call.
+            check(
+                unsafe {
+                    EnableTraceEx2(
+                        self.session,
+                        &provider.guid,
+                        EVENT_CONTROL_CODE_CAPTURE_STATE.0,
+                        provider.level,
+                        provider.keywords,
+                        0,
+                        0,
+                        None,
+                    )
+                },
+                "EnableTraceEx2(capture state)",
+            )
         }
 
         /// Hands everything buffered to the consumer now, instead of within a
@@ -454,6 +477,7 @@ mod imp {
             let providers = [Provider {
                 guid: KERNEL_PROCESS,
                 keywords: KEYWORD_PROCESS,
+                level: TRACE_LEVEL_INFORMATION as u8,
             }];
             // KB; process events are rare and small.
             let session = Session::start("Processes", &providers, 8, 16, ProcessQueue::default())?;
@@ -527,6 +551,7 @@ mod imp {
             let providers = [Provider {
                 guid: KERNEL_NETWORK,
                 keywords: KEYWORD_IP,
+                level: TRACE_LEVEL_INFORMATION as u8,
             }];
             // A busy link logs thousands of events per second; 64 KB buffers hold
             // ~1,300 of them each.
@@ -609,6 +634,7 @@ mod imp {
             let providers = [Provider {
                 guid: KERNEL_DISK,
                 keywords: KEYWORD_DISK_IO,
+                level: TRACE_LEVEL_INFORMATION as u8,
             }];
             // One event per disk operation; a fast NVMe disk does tens of
             // thousands per second under load.
@@ -634,6 +660,159 @@ mod imp {
             );
             (by_process, counter.events.swap(0, Ordering::Relaxed))
         }
+    }
+
+    const DXGKRNL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
+    /// A replayed allocation (`AdapterAllocation`): global handle, size, creator,
+    /// adapter.
+    const DXG_ADAPTER_ALLOCATION: u16 = 35;
+    /// A process's (device's) replayed reference to an allocation
+    /// (`DeviceAllocation`), shared ones opened by other processes included.
+    const DXG_DEVICE_ALLOCATION: u16 = 38;
+    /// A replayed resident allocation (`VidMmMakeResident`).
+    const DXG_MAKE_RESIDENT: u16 = 374;
+    /// An adapter's pointer and LUID (`DpiReportAdapter`).
+    const DXG_REPORT_ADAPTER: u16 = 110;
+    /// `win:DC_Start`: the opcode of replayed (rundown) events.
+    const OPCODE_DC_START: u8 = 3;
+
+    /// What the graphics kernel's replay says about allocations.
+    #[derive(Default)]
+    struct GpuState {
+        /// By global allocation handle: size, creator PID, adapter pointer.
+        allocations: HashMap<u64, (u64, u32, u64)>,
+        /// By global allocation handle: the PIDs referencing it.
+        users: HashMap<u64, std::collections::BTreeSet<u32>>,
+        /// A device's allocation handle and the global one it stands for.
+        device_allocations: HashMap<u64, u64>,
+        /// Handles (device or global) reported resident.
+        resident: std::collections::HashSet<u64>,
+        /// Adapter pointer to LUID.
+        adapters: HashMap<u64, u64>,
+    }
+
+    #[derive(Default)]
+    struct GpuRundown {
+        state: Mutex<GpuState>,
+        /// Replayed events seen, to tell when the replay is over.
+        events: std::sync::atomic::AtomicU64,
+    }
+
+    impl Consumer for GpuRundown {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            let header = &record.EventHeader;
+            if header.ProviderId != DXGKRNL {
+                return;
+            }
+            let id = header.EventDescriptor.Id;
+            let replayed = header.EventDescriptor.Opcode == OPCODE_DC_START;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let u64_of = |name| property::<u64>(record, name);
+            match id {
+                DXG_ADAPTER_ALLOCATION if replayed => {
+                    if let (Some(global), Some(size)) =
+                        (u64_of("hVidMmGlobalAlloc"), u64_of("allocSize"))
+                    {
+                        let creator = u64_of("hProcessId").unwrap_or(0) as u32;
+                        let adapter = u64_of("pDxgAdapter").unwrap_or(0);
+                        state.allocations.insert(global, (size, creator, adapter));
+                    }
+                }
+                DXG_DEVICE_ALLOCATION if replayed => {
+                    if let Some(global) = u64_of("hVidMmGlobalAlloc") {
+                        let pid = u64_of("hProcessId").unwrap_or(0) as u32;
+                        state.users.entry(global).or_default().insert(pid);
+                        if let Some(device) = u64_of("hVidMmAlloc") {
+                            state.device_allocations.insert(device, global);
+                        }
+                    }
+                }
+                DXG_MAKE_RESIDENT if replayed => {
+                    if let Some(handle) = u64_of("pVidMmAlloc") {
+                        state.resident.insert(handle);
+                    }
+                }
+                DXG_REPORT_ADAPTER => {
+                    if let (Some(pointer), Some(luid)) =
+                        (u64_of("pDxgAdapter"), u64_of("AdapterLuid"))
+                    {
+                        state.adapters.insert(pointer, luid);
+                    }
+                    return;
+                }
+                _ => return,
+            }
+            self.events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Every GPU and NPU allocation with its size, creator, users and residency, from
+    /// the graphics kernel's replay of its state (`Microsoft-Windows-DxgKrnl`,
+    /// capture state). A session runs only for the snapshot: it ends once no
+    /// replayed event arrived for `quiet`, or after `limit`. Needs administrator
+    /// rights.
+    pub(crate) fn gpu_allocations(
+        quiet: std::time::Duration,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Vec<rwpi_core::gpu::GpuAllocation>> {
+        let provider = Provider {
+            guid: DXGKRNL,
+            keywords: u64::MAX,
+            level: TRACE_LEVEL_VERBOSE as u8,
+        };
+        // The replay is ~10,000 events per thousand allocations, in bursts.
+        let session = Session::start(
+            "Gpu",
+            std::slice::from_ref(&provider),
+            1024,
+            512,
+            GpuRundown::default(),
+        )?;
+        session.capture_state(&provider)?;
+        let started = std::time::Instant::now();
+        let (mut seen, mut changed) = (0, std::time::Instant::now());
+        while started.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            session.flush();
+            let now = session.consumer.events.load(Ordering::Relaxed);
+            if now != seen {
+                (seen, changed) = (now, std::time::Instant::now());
+            } else if seen > 0 && changed.elapsed() >= quiet {
+                break;
+            }
+        }
+        let consumer = session.consumer.clone();
+        drop(session);
+        let state = std::mem::take(
+            &mut *consumer
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut resident_globals: std::collections::HashSet<u64> = state
+            .resident
+            .iter()
+            .filter_map(|h| state.device_allocations.get(h))
+            .copied()
+            .collect();
+        resident_globals.extend(state.resident.iter().copied());
+        Ok(state
+            .allocations
+            .iter()
+            .map(
+                |(global, &(size, creator, adapter))| rwpi_core::gpu::GpuAllocation {
+                    adapter: state.adapters.get(&adapter).copied().unwrap_or(0),
+                    size,
+                    creator,
+                    users: state
+                        .users
+                        .get(global)
+                        .map(|u| u.iter().copied().collect())
+                        .unwrap_or_default(),
+                    resident: resident_globals.contains(global),
+                },
+            )
+            .collect())
     }
 
     fn started(record: &EVENT_RECORD) -> Option<ProcessEvent> {

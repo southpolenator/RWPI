@@ -3,6 +3,7 @@
 
 pub mod app_cpu;
 pub mod app_disk;
+pub mod app_gpu;
 pub mod app_network;
 pub mod app_npu;
 pub mod cpu;

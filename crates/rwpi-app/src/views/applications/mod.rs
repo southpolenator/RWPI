@@ -6,6 +6,8 @@
 mod cpu;
 mod disk;
 mod disk_period;
+mod gpu;
+mod gpu_period;
 mod memory;
 mod network;
 mod network_period;
@@ -33,6 +35,7 @@ use rwpi_core::apps::{service_name, AppKind, Service};
 use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
 use rwpi_core::cpu_period::CpuPeriod;
 use rwpi_core::disk::{AppsDisk, DiskPeriod};
+use rwpi_core::gpu::{AppsGpu, EngineKind, GpuInfo, GpuPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::npu::{AppsNpu, NpuPeriod};
 use rwpi_core::process_map::ProcessId;
@@ -48,7 +51,7 @@ use crate::{
         tooltip,
         widgets::{muted, segment, segmented, swatch},
     },
-    provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, Schedule},
+    provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, Present, Schedule},
     settings::Settings,
     theme,
 };
@@ -87,6 +90,7 @@ pub enum Page {
     Memory,
     Network,
     Disk,
+    Gpu,
     Npu,
 }
 
@@ -140,6 +144,16 @@ enum Column {
     FileRead,
     FileWrite,
     /// NPU use: a share of the NPUs' time (or, over a period, time and average).
+    /// GPU use: the busiest engine's share of the time (or, over a period, its
+    /// running time and average).
+    Gpu,
+    /// The engine that was busiest.
+    GpuEngine,
+    /// GPU memory held (overlapping across processes).
+    GpuDedicated,
+    GpuShared,
+    /// GPU running time over a period.
+    GpuTime,
     Npu,
     /// NPU memory held.
     NpuMemory,
@@ -409,18 +423,21 @@ struct Parts {
     /// Physical disk I/O per process (elevated).
     disk: bool,
     /// NPU use per process.
+    /// GPU use per process.
+    gpu: bool,
     npu: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 6] {
+    fn each(self) -> [(AppPart, bool); 7] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
             (AppPart::Memory, self.memory),
             (AppPart::Network, self.network),
             (AppPart::Disk, self.disk),
+            (AppPart::Gpu, self.gpu),
             (AppPart::Npu, self.npu),
         ]
     }
@@ -473,13 +490,34 @@ impl MemoryData {
     }
 }
 
+/// Every engine of `gpus`, in the order of [`rwpi_core::gpu::AppsGpu::engines`]:
+/// its display name, with the GPU's when there are several, and kind.
+fn gpu_engines(gpus: &[GpuInfo]) -> Vec<(String, EngineKind)> {
+    gpus.iter()
+        .enumerate()
+        .flat_map(|(g, gpu)| {
+            gpu.engine_names()
+                .into_iter()
+                .zip(gpu.engines.iter().map(|e| e.kind))
+                .map(move |(name, kind)| {
+                    let name = if gpus.len() > 1 {
+                        format!("GPU {g} · {name}")
+                    } else {
+                        name
+                    };
+                    (name, kind)
+                })
+        })
+        .collect()
+}
+
 /// What refreshes collect with page `shown` on screen (`None`: the view is
 /// hidden), the pages set to `period` and, with `elevated`, per-application
 /// traffic and disk I/O available (Summary shows network use only then:
 /// unelevated there are only sockets, and the Network page has nothing over a
 /// period; disk pages show file I/O from the CPU sample unelevated), and with
 /// `npu`, an NPU (Summary shows NPU use only then).
-fn needs(shown: Option<Page>, period: Period, elevated: bool, npu: bool) -> Parts {
+fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) -> Parts {
     let since_clear = period == Period::SinceClear;
     match shown {
         // RAM is a state, not a use over time: always the latest scan.
@@ -488,7 +526,8 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, npu: bool) -> Part
             cpu: !since_clear,
             network: elevated && !since_clear,
             disk: elevated && !since_clear,
-            npu: npu && !since_clear,
+            gpu: present.gpu && !since_clear,
+            npu: present.npu && !since_clear,
             period: since_clear,
         },
         Some(Page::Cpu) => Parts {
@@ -518,6 +557,14 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, npu: bool) -> Part
         },
         // Resolved by the CPU sample of its pass; running time over the period
         // comes with the CPU period.
+        Some(Page::Gpu) => Parts {
+            cpu: !since_clear,
+            gpu: !since_clear,
+            period: since_clear,
+            ..Parts::default()
+        },
+        // Resolved by the CPU sample of its pass; running time over the period
+        // comes with the CPU period.
         Some(Page::Npu) => Parts {
             cpu: !since_clear,
             npu: !since_clear,
@@ -539,6 +586,8 @@ struct PeriodView {
     /// Physical disk I/O per process instance; `None` where it is not counted.
     disk: Option<DiskPeriod>,
     /// NPU running time per process instance; `None` without an NPU.
+    /// GPU running time per process instance and engine; `None` without a GPU.
+    gpu: Option<GpuPeriod>,
     npu: Option<NpuPeriod>,
 }
 
@@ -560,10 +609,18 @@ pub struct ApplicationsView {
     network: Option<Arc<AppsNetwork>>,
     /// Physical disk I/O per process (elevated), attributed by `cpu` of its pass.
     disk: Option<Arc<AppsDisk>>,
+    /// GPU use per process, resolved by `cpu` of its pass.
+    gpu: Option<Arc<AppsGpu>>,
     /// NPU use per process, resolved by `cpu` of its pass.
     npu: Option<Arc<AppsNpu>>,
-    /// The machine has an NPU: the NPU page and Summary's NPU column exist.
-    has_npu: bool,
+    /// Optional hardware: the GPU and NPU pages and columns exist only with it.
+    present: Present,
+    /// Every GPU engine, in the order per-process GPU figures index them: its
+    /// display name ("3D"; "GPU 1 · 3D" with several GPUs) and kind.
+    gpu_engines: Vec<(String, EngineKind)>,
+    /// A GPU is discrete: per-process dedicated GPU memory means something (an
+    /// integrated GPU's is always empty).
+    discrete_gpu: bool,
     /// Use since the period started.
     period_data: Option<PeriodView>,
     page: Page,
@@ -584,7 +641,7 @@ pub struct ApplicationsView {
     mode: SharedMode,
     breakdown: Breakdown,
     /// Per page, in `Page` order.
-    sorts: [Sort; 6],
+    sorts: [Sort; 7],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -592,7 +649,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 6],
+    demands: [Option<Demand>; 7],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -617,7 +674,10 @@ impl ApplicationsView {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
         let elevated = elevation::is_elevated();
-        let has_npu = DataProvider::global(cx).npu.read(cx).present();
+        let present = Present::of(cx);
+        let gpus = DataProvider::global(cx).gpu.read(cx).gpus();
+        let gpu_engines = gpu_engines(&gpus);
+        let discrete_gpu = gpus.iter().any(|g| !g.integrated);
         let data = DataProvider::global(cx).apps.clone();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
@@ -650,8 +710,11 @@ impl ApplicationsView {
             cpu: None,
             network: None,
             disk: None,
+            gpu: None,
             npu: None,
-            has_npu,
+            present,
+            gpu_engines,
+            discrete_gpu,
             period_data: None,
             page: Page::Summary,
             shown: None,
@@ -678,6 +741,7 @@ impl ApplicationsView {
                 } else {
                     Column::FileIo
                 }),
+                Sort::by(Column::Gpu),
                 Sort::by(Column::Npu),
             ],
             period: Period::LastRefresh,
@@ -721,8 +785,12 @@ impl ApplicationsView {
                 since,
                 network: part.value.network.clone(),
                 disk: part.value.disk.clone(),
+                gpu: part.value.gpu.clone(),
                 npu: part.value.npu.clone(),
             });
+        }
+        if let Some(part) = data.gpu().filter(|p| p.seq > seen) {
+            self.gpu = Some(part.value.clone());
         }
         if let Some(part) = data.npu().filter(|p| p.seq > seen) {
             self.npu = Some(part.value.clone());
@@ -765,7 +833,7 @@ impl ApplicationsView {
     /// view is hidden.
     fn update_demands(&mut self, cx: &App) {
         let data = self.data.read(cx);
-        let parts = needs(self.shown, self.period, self.elevated, self.has_npu);
+        let parts = needs(self.shown, self.period, self.elevated, self.present);
         for (part, needed) in parts.each() {
             let demand = &mut self.demands[part as usize];
             if needed != demand.is_some() {
@@ -987,6 +1055,8 @@ impl ApplicationsView {
             (Page::Network, true) => network_period::row(self, i, row, cx),
             (Page::Disk, false) => disk::row(self, i, row, cx),
             (Page::Disk, true) => disk_period::row(self, i, row, cx),
+            (Page::Gpu, false) => gpu::row(self, i, row, cx),
+            (Page::Gpu, true) => gpu_period::row(self, i, row, cx),
             (Page::Npu, false) => npu::row(self, i, row, cx),
             (Page::Npu, true) => npu_period::row(self, i, row, cx),
         }
@@ -1162,6 +1232,8 @@ impl Render for ApplicationsView {
             (Page::Network, true) => network_period::rows(self, sort, selected),
             (Page::Disk, false) => disk::rows(self, sort, selected),
             (Page::Disk, true) => disk_period::rows(self, sort, selected),
+            (Page::Gpu, false) => gpu::rows(self, sort, selected),
+            (Page::Gpu, true) => gpu_period::rows(self, sort, selected),
             (Page::Npu, false) => npu::rows(self, sort, selected),
             (Page::Npu, true) => npu_period::rows(self, sort, selected),
         };
@@ -1171,6 +1243,7 @@ impl Render for ApplicationsView {
                 (_, true) => "Measuring use since the start…",
                 (Page::Network, false) => "Listing every process's connections…",
                 (Page::Summary | Page::Cpu | Page::Disk, false) => "Measuring processor use…",
+                (Page::Gpu, false) => "Measuring GPU use…",
                 (Page::Npu, false) => "Measuring NPU use…",
             }));
         };
@@ -1192,6 +1265,7 @@ impl Render for ApplicationsView {
                     self.values,
                     self.traffic(),
                     self.disk.is_some(),
+                    self.gpu.is_some(),
                     self.npu.is_some(),
                 ),
                 false,
@@ -1205,7 +1279,7 @@ impl Render for ApplicationsView {
             (Page::Cpu, true) => (period::status(self, cx), period::columns(), true),
             (Page::Memory, _) => (
                 memory::status(self, cx),
-                memory::columns(self.mode, self.has_npu),
+                memory::columns(self.mode, self.present.npu),
                 true,
             ),
             (Page::Network, false) => (
@@ -1224,6 +1298,8 @@ impl Render for ApplicationsView {
                 disk_period::columns(self),
                 true,
             ),
+            (Page::Gpu, false) => (gpu::status(self, cx), gpu::columns(self.discrete_gpu), true),
+            (Page::Gpu, true) => (gpu_period::status(self, cx), gpu_period::columns(), true),
             (Page::Npu, false) => (npu::status(self, cx), npu::columns(), false),
             (Page::Npu, true) => (npu_period::status(self, cx), npu_period::columns(), false),
         };
@@ -1236,6 +1312,8 @@ impl Render for ApplicationsView {
             (Page::Network, false) => network::detail(self, &key),
             (Page::Network, true) => network_period::detail(self, &key),
             (Page::Disk, false) => disk::detail(self, &key),
+            (Page::Gpu, false) => gpu::detail(self, &key),
+            (Page::Gpu, true) => gpu_period::detail(self, &key),
             (Page::Npu, false) => npu::detail(self, &key),
             (Page::Npu, true) => npu_period::detail(self, &key),
             (Page::Disk, true) => disk_period::detail(self, &key),
@@ -1903,17 +1981,26 @@ mod tests {
 
     #[test]
     fn refreshes_collect_what_the_shown_page_needs() {
+        const NONE: Present = Present {
+            gpu: false,
+            npu: false,
+        };
+        const ALL: Present = Present {
+            gpu: true,
+            npu: true,
+        };
         let parts = |memory, cpu, period, network| Parts {
             memory,
             cpu,
             period,
             network,
             disk: false,
+            gpu: false,
             npu: false,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;
-        let summary = |elevated| needs(Some(Page::Summary), last, elevated, false);
+        let summary = |elevated| needs(Some(Page::Summary), last, elevated, NONE);
         assert_eq!(summary(false), parts(true, true, false, false));
         // Summary shows network and disk use per process only where measured
         // (file I/O comes with the CPU sample).
@@ -1927,75 +2014,96 @@ mod tests {
         // Disk: file I/O unelevated, physical disk I/O too elevated; file I/O over
         // a period needs no elevation.
         assert_eq!(
-            needs(Some(Page::Disk), last, false, false),
+            needs(Some(Page::Disk), last, false, NONE),
             parts(false, true, false, false)
         );
         assert_eq!(
-            needs(Some(Page::Disk), last, true, false),
+            needs(Some(Page::Disk), last, true, NONE),
             Parts {
                 disk: true,
                 ..parts(false, true, false, false)
             }
         );
         assert_eq!(
-            needs(Some(Page::Disk), since, false, false),
+            needs(Some(Page::Disk), since, false, NONE),
             parts(false, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Cpu), last, true, false),
+            needs(Some(Page::Cpu), last, true, NONE),
             parts(false, true, false, false)
         );
         assert_eq!(
-            needs(Some(Page::Cpu), since, false, false),
+            needs(Some(Page::Cpu), since, false, NONE),
             parts(false, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Memory), since, true, false),
+            needs(Some(Page::Memory), since, true, NONE),
             parts(true, false, false, false)
         );
         // Sockets are listed unelevated too; grouped by a CPU sample of the pass.
         assert_eq!(
-            needs(Some(Page::Network), last, false, false),
+            needs(Some(Page::Network), last, false, NONE),
             parts(false, true, false, true)
         );
         // One period for Summary, CPU and Network; RAM stays the latest scan.
         assert_eq!(
-            needs(Some(Page::Summary), since, true, false),
+            needs(Some(Page::Summary), since, true, NONE),
             parts(true, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Network), since, true, false),
+            needs(Some(Page::Network), since, true, NONE),
             parts(false, false, true, false)
         );
         // Unelevated there is no traffic over a period: the page only says so.
         assert_eq!(
-            needs(Some(Page::Network), since, false, false),
+            needs(Some(Page::Network), since, false, NONE),
             Parts::default()
         );
-        // NPU use comes with a CPU sample, unelevated too; Summary shows it only
-        // on a machine with an NPU.
+        // GPU and NPU use come with a CPU sample, unelevated too; Summary shows
+        // each only on a machine that has it.
+        let gpu = Parts {
+            gpu: true,
+            ..parts(false, true, false, false)
+        };
+        assert_eq!(needs(Some(Page::Gpu), last, false, ALL), gpu);
+        assert_eq!(
+            needs(Some(Page::Gpu), since, false, ALL),
+            parts(false, false, true, false)
+        );
         let npu = Parts {
             npu: true,
             ..parts(false, true, false, false)
         };
-        assert_eq!(needs(Some(Page::Npu), last, false, true), npu);
+        assert_eq!(needs(Some(Page::Npu), last, false, ALL), npu);
         assert_eq!(
-            needs(Some(Page::Npu), since, false, true),
+            needs(Some(Page::Npu), since, false, ALL),
             parts(false, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Summary), last, false, true),
+            needs(Some(Page::Summary), last, false, ALL),
             Parts {
+                gpu: true,
                 npu: true,
                 ..parts(true, true, false, false)
             }
         );
+        let gpu_only = Present {
+            gpu: true,
+            npu: false,
+        };
         assert_eq!(
-            needs(Some(Page::Summary), since, false, true),
+            needs(Some(Page::Summary), last, false, gpu_only),
+            Parts {
+                gpu: true,
+                ..parts(true, true, false, false)
+            }
+        );
+        assert_eq!(
+            needs(Some(Page::Summary), since, false, ALL),
             parts(true, false, true, false)
         );
         // Hidden: nothing, whatever the period (it is a difference of readings).
-        assert_eq!(needs(None, since, true, true), Parts::default());
+        assert_eq!(needs(None, since, true, ALL), Parts::default());
     }
 
     #[test]

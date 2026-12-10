@@ -46,3 +46,16 @@ windows = { workspace = true, features = [
 [[test]]
 name = "freed_if_closed"
 harness = false
+
+[[test]]
+name = "gpu_usage"
+harness = false
+
+# Direct3D for the GPU test's helper processes only; not in the app.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

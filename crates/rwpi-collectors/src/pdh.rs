@@ -5,10 +5,11 @@ use anyhow::{bail, Context};
 use windows::core::PCWSTR;
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_CALC_NEGATIVE_DENOMINATOR,
-    PDH_CALC_NEGATIVE_TIMEBASE, PDH_CALC_NEGATIVE_VALUE, PDH_CSTATUS_NEW_DATA,
-    PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
-    PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhGetFormattedCounterValue, PdhGetRawCounterArrayW, PdhOpenQueryW,
+    PDH_CALC_NEGATIVE_DENOMINATOR, PDH_CALC_NEGATIVE_TIMEBASE, PDH_CALC_NEGATIVE_VALUE,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY,
+    PDH_MORE_DATA, PDH_RAW_COUNTER_ITEM_W,
 };
 
 /// Percentages above 100 are not capped (e.g. "% Processor Performance" in turbo).
@@ -158,6 +159,50 @@ pub(crate) fn read_array(
         }
     }
     bail!("PdhGetFormattedCounterArray: instances kept changing")
+}
+
+/// Every instance of a wildcard counter as (instance name, raw first value),
+/// exactly as the provider reports it: for running totals that may be negative
+/// and must be subtracted exactly (GPU engines' running time), which a formatted
+/// double cannot do. Instances without a valid value are left out.
+pub(crate) fn read_raw_array(counter: PDH_HCOUNTER) -> anyhow::Result<Vec<(String, i64)>> {
+    // u64 for the items' alignment; the instance names follow the items.
+    let mut buf: Vec<u64> = Vec::new();
+    let mut count = 0u32;
+    // The number of instances can grow between the calls; then ask again.
+    for _ in 0..3 {
+        let mut size = u32::try_from(buf.len() * size_of::<u64>()).context("buffer too large")?;
+        let items = (!buf.is_empty()).then(|| buf.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>());
+        // SAFETY: `counter` belongs to an open query; `items` is null (size 0) or
+        // writable for `size` bytes; the others are valid out-pointers.
+        let status = unsafe { PdhGetRawCounterArrayW(counter, &mut size, &mut count, items) };
+        match status {
+            PDH_MORE_DATA => buf.resize((size as usize).div_ceil(size_of::<u64>()), 0),
+            _ if buf.is_empty() => {
+                // Succeeding without a buffer means there are no instances.
+                ok(status).context("PdhGetRawCounterArray")?;
+                return Ok(Vec::new());
+            }
+            _ => {
+                ok(status).context("PdhGetRawCounterArray")?;
+                let items = buf.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
+                let mut values = Vec::with_capacity(count as usize);
+                for i in 0..count as usize {
+                    // SAFETY: PDH filled `count` items at the start of `buf`, which is
+                    // aligned for them; each name points to a NUL-terminated string
+                    // in `buf`, which is alive.
+                    let item = unsafe { &*items.add(i) };
+                    if is_valid(item.RawValue.CStatus) {
+                        // SAFETY: as above.
+                        let name = unsafe { item.szName.to_string() }.unwrap_or_default();
+                        values.push((name, item.RawValue.FirstValue));
+                    }
+                }
+                return Ok(values);
+            }
+        }
+    }
+    bail!("PdhGetRawCounterArray: instances kept changing")
 }
 
 #[cfg(test)]

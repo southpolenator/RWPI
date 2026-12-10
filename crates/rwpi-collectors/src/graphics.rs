@@ -10,26 +10,30 @@
 //! `GPU Process Memory(*)\Shared Usage` per process and adapter.
 
 #[cfg(windows)]
-pub use imp::{hardware_adapters, ram_resident, DeviceMemory};
+pub use imp::{allocations, hardware_adapters, ram_resident, DeviceMemory};
 #[cfg(not(windows))]
-pub use stub::{hardware_adapters, ram_resident, DeviceMemory};
+pub use stub::{allocations, hardware_adapters, ram_resident, DeviceMemory};
 
 #[cfg(windows)]
 pub(crate) mod imp {
     use std::collections::HashMap;
+    use std::time::Duration;
 
     use anyhow::Context;
     use tracing::debug;
     use windows::core::{GUID, HSTRING, PCWSTR};
     use windows::Wdk::Graphics::Direct3D::{
-        D3DKMTQueryStatistics, D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER,
-        D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_QUERYSTATISTICS_TYPE,
+        D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+        D3DKMTQueryStatistics, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
+        D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER,
+        D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_QUERYSTATISTICS_TYPE,
+        KMTQUERYADAPTERINFOTYPE,
     };
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::DXCore::{
-        DXCoreAdapterProperty, DXCoreCreateAdapterFactory, IDXCoreAdapter, IDXCoreAdapterFactory,
-        IDXCoreAdapterList, InstanceLuid, IsHardware, DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE,
-        DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS,
+        DXCoreAdapterProperty, DXCoreCreateAdapterFactory, DriverDescription, DriverVersion,
+        IDXCoreAdapter, IDXCoreAdapterFactory, IDXCoreAdapterList, InstanceLuid, IsHardware,
+        DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE, DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS,
     };
     use windows::Win32::System::Performance::{PDH_FMT, PDH_HCOUNTER};
 
@@ -88,6 +92,97 @@ pub(crate) mod imp {
         // SAFETY: an adapter query fills `AdapterInformation`.
         let info = unsafe { stats.QueryResult.AdapterInformation };
         Ok((info.NodeCount, info.NbSegments))
+    }
+
+    /// An open adapter, for `D3DKMTQueryAdapterInfo`; closed on drop.
+    pub(crate) struct AdapterHandle(u32);
+
+    impl AdapterHandle {
+        pub(crate) fn open(id: u64) -> anyhow::Result<Self> {
+            let mut open = D3DKMT_OPENADAPTERFROMLUID {
+                AdapterLuid: luid(id),
+                hAdapter: 0,
+            };
+            // SAFETY: `open` is a valid in/out structure.
+            unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }
+                .ok()
+                .with_context(|| format!("D3DKMTOpenAdapterFromLuid({})", luid_instance(id)))?;
+            Ok(Self(open.hAdapter))
+        }
+
+        /// Adapter information of `kind` into `data`, whose type the kind defines.
+        pub(crate) fn query<T>(&self, kind: KMTQUERYADAPTERINFOTYPE, data: &mut T) -> bool {
+            let mut query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: self.0,
+                Type: kind,
+                pPrivateDriverData: std::ptr::from_mut(data).cast(),
+                PrivateDriverDataSize: size_of::<T>() as u32,
+            };
+            // SAFETY: the handle is open and `data` is writable for the size given,
+            // the size of the structure `kind` asks for.
+            unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_ok()
+        }
+    }
+
+    impl Drop for AdapterHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `open` and is closed once.
+            let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: self.0 }) };
+        }
+    }
+
+    /// Running time between two readings of a running total in 100 ns units.
+    /// Totals can be negative (measured: the GPU's 3D engine, for the window
+    /// manager and the engine as a whole, by a fixed offset), so only differences
+    /// mean anything; a total that went down counts as nothing.
+    pub(crate) fn ran_between(before: i64, now: i64) -> Duration {
+        let ticks = u64::try_from(now.wrapping_sub(before)).unwrap_or(0);
+        Duration::from_nanos(ticks.saturating_mul(100))
+    }
+
+    /// One engine's (node's) running time, a running total over every process in
+    /// 100 ns units (see [`ran_between`]), and its current and highest clock speed
+    /// (Hz; 0 when not reported).
+    pub(crate) fn node(id: u64, node: u32) -> anyhow::Result<(i64, u64, u64)> {
+        let stats = statistics(id, D3DKMT_QUERYSTATISTICS_NODE, |s| {
+            s.Anonymous.QueryNode.NodeId = node;
+        })?;
+        // SAFETY: a node query fills `NodeInformation`.
+        let info = unsafe { stats.QueryResult.NodeInformation };
+        Ok((
+            info.GlobalInformation.RunningTime,
+            info.NodePerfData.Frequency,
+            info.NodePerfData.MaxFrequency,
+        ))
+    }
+
+    /// The adapter's name, as its driver gives it.
+    pub(crate) fn description(adapter: &IDXCoreAdapter) -> Option<String> {
+        // SAFETY: the buffer is as large as DXCore says the property is.
+        unsafe {
+            let size = adapter.GetPropertySize(DriverDescription).ok()?;
+            let mut text = vec![0u8; size];
+            adapter
+                .GetProperty(DriverDescription, size, text.as_mut_ptr().cast())
+                .ok()?;
+            let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+            Some(String::from_utf8_lossy(&text[..end]).trim().to_string())
+        }
+    }
+
+    /// "32.0.101.8991"; `None` when the driver reports none.
+    pub(crate) fn driver_version(adapter: &IDXCoreAdapter) -> Option<String> {
+        property::<u64>(adapter, DriverVersion)
+            .filter(|&v| v != 0)
+            .map(|v| {
+                format!(
+                    "{}.{}.{}.{}",
+                    v >> 48,
+                    (v >> 32) & 0xffff,
+                    (v >> 16) & 0xffff,
+                    v & 0xffff
+                )
+            })
     }
 
     /// Bytes resident in a segment, and whether it is shared system memory (an
@@ -201,6 +296,13 @@ pub(crate) mod imp {
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    /// Every GPU and NPU allocation with its size, creator, users and residency,
+    /// from a short event trace of the graphics kernel replaying its state (see
+    /// [`rwpi_core::gpu::split`] to share them out). Needs administrator rights.
+    pub fn allocations() -> anyhow::Result<Vec<rwpi_core::gpu::GpuAllocation>> {
+        crate::etw::gpu_allocations(Duration::from_millis(300), Duration::from_secs(5))
     }
 
     /// System RAM resident for `adapters`' work: their apertures' resident bytes.
@@ -330,6 +432,10 @@ mod stub {
     }
 
     pub fn ram_resident(_adapters: &[u64]) -> anyhow::Result<u64> {
+        anyhow::bail!("graphics adapters are only available on Windows")
+    }
+
+    pub fn allocations() -> anyhow::Result<Vec<rwpi_core::gpu::GpuAllocation>> {
         anyhow::bail!("graphics adapters are only available on Windows")
     }
 

@@ -22,15 +22,14 @@ mod imp {
     use anyhow::Context;
     use rwpi_core::npu::{utilization, NpuInfo, NpuUsage, NpuUse};
     use tracing::{debug, warn};
-    use windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS_NODE;
     use windows::Win32::Graphics::DXCore::{
-        DedicatedAdapterMemory, DriverDescription, DriverVersion, IDXCoreAdapter,
-        SharedSystemMemory, DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS,
+        DedicatedAdapterMemory, IDXCoreAdapter, SharedSystemMemory,
+        DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS,
     };
 
     use crate::graphics::imp::{
-        adapter_counts, adapter_id, adapters_with, factory, is_hardware, property, resident,
-        statistics, GENERIC_ML_ATTRIBUTE, NPU_ATTRIBUTE,
+        adapter_counts, adapter_id, adapters_with, description, driver_version, factory,
+        is_hardware, node, property, ran_between, resident, GENERIC_ML_ATTRIBUTE, NPU_ATTRIBUTE,
     };
 
     /// Rates over less time than this are mostly noise.
@@ -38,38 +37,6 @@ mod imp {
     /// Rates over more time than this (sampling was paused) would show an average
     /// of the past as current; longer than the slowest update speed (4 s).
     const MAX_RATE_SPAN: Duration = Duration::from_secs(10);
-
-    /// Running time is counted in 100 ns units.
-    fn from_100ns(ticks: i64) -> Duration {
-        Duration::from_nanos(u64::try_from(ticks).unwrap_or(0).saturating_mul(100))
-    }
-
-    /// One engine's running time (a running total) and clock speeds (Hz).
-    fn node(id: u64, node: u32) -> anyhow::Result<(Duration, u64, u64)> {
-        let stats = statistics(id, D3DKMT_QUERYSTATISTICS_NODE, |s| {
-            s.Anonymous.QueryNode.NodeId = node;
-        })?;
-        // SAFETY: a node query fills `NodeInformation`.
-        let info = unsafe { stats.QueryResult.NodeInformation };
-        Ok((
-            from_100ns(info.GlobalInformation.RunningTime),
-            info.NodePerfData.Frequency,
-            info.NodePerfData.MaxFrequency,
-        ))
-    }
-
-    fn description(adapter: &IDXCoreAdapter) -> Option<String> {
-        // SAFETY: the buffer is as large as DXCore says the property is.
-        unsafe {
-            let size = adapter.GetPropertySize(DriverDescription).ok()?;
-            let mut text = vec![0u8; size];
-            adapter
-                .GetProperty(DriverDescription, size, text.as_mut_ptr().cast())
-                .ok()?;
-            let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
-            Some(String::from_utf8_lossy(&text[..end]).trim().to_string())
-        }
-    }
 
     fn describe(adapter: &IDXCoreAdapter) -> anyhow::Result<NpuInfo> {
         let id = adapter_id(adapter).context("adapter without a LUID")?;
@@ -79,17 +46,7 @@ mod imp {
             .map(|(_, _, max)| max)
             .max()
             .filter(|&hz| hz > 0);
-        let driver_version = property::<u64>(adapter, DriverVersion)
-            .filter(|&v| v != 0)
-            .map(|v| {
-                format!(
-                    "{}.{}.{}.{}",
-                    v >> 48,
-                    (v >> 32) & 0xffff,
-                    (v >> 16) & 0xffff,
-                    v & 0xffff
-                )
-            });
+        let driver_version = driver_version(adapter);
         Ok(NpuInfo {
             id,
             name: description(adapter).unwrap_or_else(|| "NPU".into()),
@@ -134,7 +91,7 @@ mod imp {
     /// One NPU at one moment.
     struct Reading {
         /// Running time of all its engines, a running total.
-        busy: Duration,
+        busy: i64,
         frequency: Option<u64>,
         dedicated: u64,
         shared: u64,
@@ -142,17 +99,17 @@ mod imp {
 
     /// Running time of all of `npu`'s engines, a running total.
     #[cfg(test)]
-    pub(crate) fn running_total(npu: &NpuInfo) -> anyhow::Result<Duration> {
+    pub(crate) fn running_total(npu: &NpuInfo) -> anyhow::Result<i64> {
         Ok(read(npu)?.busy)
     }
 
     fn read(npu: &NpuInfo) -> anyhow::Result<Reading> {
         let (engines, _) = adapter_counts(npu.id)?;
-        let mut busy = Duration::ZERO;
+        let mut busy = 0i64;
         let mut frequency = 0;
         for n in 0..engines {
             let (time, hz, _) = node(npu.id, n)?;
-            busy += time;
+            busy = busy.wrapping_add(time);
             frequency = frequency.max(hz);
         }
         let (dedicated, shared) = resident(npu.id)?;
@@ -167,7 +124,7 @@ mod imp {
     pub struct NpuCollector {
         npus: Vec<NpuInfo>,
         /// The previous reading of each NPU's running time, and when.
-        previous: Option<(Instant, Vec<Duration>)>,
+        previous: Option<(Instant, Vec<i64>)>,
         /// The NPUs were listed again since [`take_relisted`](Self::take_relisted).
         relisted: bool,
     }
@@ -232,7 +189,7 @@ mod imp {
                 .zip(&before)
                 .map(|((info, r), before)| NpuUse {
                     id: info.id,
-                    utilization: utilization(r.busy.saturating_sub(*before), span, info.engines),
+                    utilization: utilization(ran_between(*before, r.busy), span, info.engines),
                     frequency: r.frequency,
                     dedicated: r.dedicated,
                     shared: r.shared,

@@ -11,6 +11,7 @@ use rwpi_core::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu
 use rwpi_core::apps::AppKind;
 use rwpi_core::attribution::Noticeable;
 use rwpi_core::disk::{format_rate, AppsDisk};
+use rwpi_core::gpu::AppsGpu;
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{format_throughput, AppsNetwork};
 use rwpi_core::npu::AppsNpu;
@@ -32,6 +33,7 @@ pub(super) const COL_RAM: f32 = 104.;
 pub(super) const COL_CPU: f32 = 104.;
 pub(super) const COL_NETWORK: f32 = 104.;
 pub(super) const COL_DISK: f32 = 104.;
+pub(super) const COL_GPU: f32 = 88.;
 pub(super) const COL_NPU: f32 = 88.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
@@ -135,6 +137,8 @@ struct Source<'a> {
     network: Option<&'a AppsNetwork>,
     /// Physical disk I/O per process (elevated); file I/O is used without it.
     disk: Option<&'a AppsDisk>,
+    /// GPU use per process, on a machine with a GPU.
+    gpu: Option<&'a AppsGpu>,
     /// NPU use per process, on a machine with an NPU.
     npu: Option<&'a AppsNpu>,
 }
@@ -155,6 +159,14 @@ impl Source<'_> {
 
     fn process_io(&self, p: usize) -> f64 {
         super::disk::io_rate(self.cpu, self.disk, &self.cpu.processes[p].usage, &[p])
+    }
+
+    /// The busiest GPU engine's share of the interval for `processes`; zero
+    /// without a GPU.
+    fn gpu_share(&self, processes: &[usize]) -> f64 {
+        self.gpu.map_or(0., |g| {
+            super::gpu::share(g, &super::gpu::gpu_of(self.cpu, g, processes))
+        })
     }
 
     /// NPU running time of `processes`; zero without an NPU.
@@ -204,6 +216,9 @@ impl TableSource for Source<'_> {
                 .traffic(&self.cpu.apps[a].processes)
                 .total_cmp(&self.traffic(&self.cpu.apps[b].processes)),
             Column::Disk | Column::FileIo => self.app_io(a).total_cmp(&self.app_io(b)),
+            Column::Gpu => self
+                .gpu_share(&self.cpu.apps[a].processes)
+                .total_cmp(&self.gpu_share(&self.cpu.apps[b].processes)),
             Column::Npu => self
                 .npu_busy(&self.cpu.apps[a].processes)
                 .cmp(&self.npu_busy(&self.cpu.apps[b].processes)),
@@ -219,6 +234,7 @@ impl TableSource for Source<'_> {
                 .total_cmp(&self.cpu.processes[b].usage.total()),
             Column::Network => self.traffic(&[a]).total_cmp(&self.traffic(&[b])),
             Column::Disk | Column::FileIo => self.process_io(a).total_cmp(&self.process_io(b)),
+            Column::Gpu => self.gpu_share(&[a]).total_cmp(&self.gpu_share(&[b])),
             Column::Npu => self.npu_busy(&[a]).cmp(&self.npu_busy(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
@@ -236,6 +252,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         memory: view.memory.as_ref(),
         network: traffic_data(view),
         disk: view.disk.as_deref(),
+        gpu: view.gpu.as_deref(),
         npu: view.npu.as_deref(),
     };
     Some(table_rows(
@@ -248,8 +265,14 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 }
 
 /// The columns; network only where traffic per process is measured (elevated),
-/// NPU only on a machine with an NPU.
-pub(super) fn columns(values: Values, traffic: bool, disk: bool, npu: bool) -> Vec<ColumnSpec> {
+/// GPU and NPU only on a machine with them.
+pub(super) fn columns(
+    values: Values,
+    traffic: bool,
+    disk: bool,
+    gpu: bool,
+    npu: bool,
+) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
         col(Column::Processes, "Proc.", super::COL_PROCESSES),
@@ -265,6 +288,9 @@ pub(super) fn columns(values: Values, traffic: bool, disk: bool, npu: bool) -> V
         );
     }
     columns.push(disk_column(disk, COL_DISK));
+    if gpu {
+        columns.push(col(Column::Gpu, "GPU", COL_GPU).tip(super::gpu::GPU_TOOLTIP));
+    }
     if npu {
         columns.push(col(Column::Npu, "NPU", COL_NPU).tip(super::npu::NPU_TOOLTIP));
     }
@@ -352,6 +378,12 @@ pub(super) fn row(
             format_throughput(t.unwrap_or_default().total())
         })
     };
+    // The busiest GPU engine's share, on a machine with a GPU.
+    let gpu = |processes: &[usize]| {
+        view.gpu
+            .as_deref()
+            .map(|g| format_share(super::gpu::share(g, &super::gpu::gpu_of(cpu, g, processes))))
+    };
     // A share of the NPUs' time, on a machine with an NPU.
     let npu = |processes: &[usize]| {
         view.npu
@@ -376,6 +408,7 @@ pub(super) fn row(
                 units.cpu(app.usage.total()),
                 network(&app.processes),
                 io(&app.usage, &app.processes),
+                gpu(&app.processes),
                 npu(&app.processes),
             )
             .into_any_element()
@@ -389,6 +422,7 @@ pub(super) fn row(
                 units.cpu(p.usage.total()),
                 network(&[process]),
                 io(&p.usage, &[process]),
+                gpu(&[process]),
                 npu(&[process]),
             )
             .into_any_element()
@@ -408,6 +442,7 @@ pub(super) fn row(
                 units.cpu(usage.total()),
                 network(&exited),
                 io(&usage, &exited),
+                gpu(&exited),
                 npu(&exited),
             )
             .into_any_element()
@@ -479,12 +514,14 @@ fn cells(
     cpu: String,
     network: Option<String>,
     io: String,
+    gpu: Option<String>,
     npu: Option<String>,
 ) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
         .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
+        .children(gpu.map(|g| cell(COL_GPU, g).font_weight(FontWeight::SEMIBOLD)))
         .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
 }
 
@@ -574,7 +611,12 @@ pub(super) fn detail(
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
                     .child(page_link("Network", Page::Network, cx))
                     .child(page_link("Disk", Page::Disk, cx))
-                    .when(view.has_npu, |d| d.child(page_link("NPU", Page::Npu, cx))),
+                    .when(view.present.gpu, |d| {
+                        d.child(page_link("GPU", Page::Gpu, cx))
+                    })
+                    .when(view.present.npu, |d| {
+                        d.child(page_link("NPU", Page::Npu, cx))
+                    }),
             )
             .child(heading("Processes"))
             .child(small_header(
@@ -630,9 +672,12 @@ mod tests {
     fn optional_columns_only_where_measured() {
         let has =
             |columns: Vec<ColumnSpec>, column: Column| columns.iter().any(|c| c.column == column);
-        let all = |traffic, npu| columns(Values::Exact, traffic, false, npu);
+        let all = |traffic, npu| columns(Values::Exact, traffic, false, false, npu);
         assert!(!has(all(false, false), Column::Npu));
         assert!(has(all(false, true), Column::Npu));
+        let gpu = |gpu| columns(Values::Exact, false, false, gpu, false);
+        assert!(!has(gpu(false), Column::Gpu));
+        assert!(has(gpu(true), Column::Gpu));
         assert!(!has(all(false, false), Column::Network));
         assert!(has(all(true, false), Column::Network));
     }

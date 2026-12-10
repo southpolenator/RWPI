@@ -10,13 +10,14 @@ use rwpi_core::app_cpu::format_share;
 use rwpi_core::apps::AppKind;
 use rwpi_core::cpu_period::{CpuPeriod, ProcessTotals};
 use rwpi_core::disk::DiskPeriod;
+use rwpi_core::gpu::GpuPeriod;
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{NetworkPeriod, Traffic};
 use rwpi_core::npu::NpuPeriod;
 use rwpi_core::process_map::ProcessId;
 
 use super::summary::{
-    disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK,
+    disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK, COL_GPU,
     COL_NETWORK, COL_NPU, COL_RAM, UNKNOWN,
 };
 use super::{
@@ -67,6 +68,8 @@ struct Source<'a> {
     network: Option<&'a NetworkPeriod>,
     /// Physical disk I/O (elevated); file I/O is used without it.
     disk: Option<&'a DiskPeriod>,
+    /// GPU running time per engine, on a machine with a GPU.
+    gpu: Option<&'a GpuPeriod>,
     /// NPU running time, on a machine with an NPU.
     npu: Option<&'a NpuPeriod>,
 }
@@ -90,6 +93,17 @@ impl Source<'_> {
 
     fn io(&self, processes: &[usize]) -> u64 {
         io_bytes(self.period, self.disk, processes)
+    }
+
+    /// The busiest GPU engine's average share over the period; zero without a
+    /// GPU.
+    fn gpu_average(&self, processes: &[usize]) -> f64 {
+        self.gpu.map_or(0., |g| {
+            super::gpu_period::average(
+                self.period,
+                &super::gpu_period::busy_of(self.period, g, processes),
+            )
+        })
     }
 
     fn npu_busy(&self, processes: &[usize]) -> std::time::Duration {
@@ -124,6 +138,9 @@ impl TableSource for Source<'_> {
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&x.processes).cmp(&self.traffic(&y.processes)),
             Column::Disk | Column::FileIo => self.io(&x.processes).cmp(&self.io(&y.processes)),
+            Column::Gpu => self
+                .gpu_average(&x.processes)
+                .total_cmp(&self.gpu_average(&y.processes)),
             Column::Npu => self
                 .npu_busy(&x.processes)
                 .cmp(&self.npu_busy(&y.processes)),
@@ -137,6 +154,7 @@ impl TableSource for Source<'_> {
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&[a]).cmp(&self.traffic(&[b])),
             Column::Disk | Column::FileIo => self.io(&[a]).cmp(&self.io(&[b])),
+            Column::Gpu => self.gpu_average(&[a]).total_cmp(&self.gpu_average(&[b])),
             Column::Npu => self.npu_busy(&[a]).cmp(&self.npu_busy(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
@@ -169,6 +187,11 @@ fn io_bytes(period: &CpuPeriod, disk: Option<&DiskPeriod>, processes: &[usize]) 
     }
 }
 
+/// The period's GPU running time, on a machine with a GPU.
+fn gpu(view: &ApplicationsView) -> Option<&GpuPeriod> {
+    view.period_data.as_ref()?.gpu.as_ref()
+}
+
 /// The period's NPU running time, on a machine with an NPU.
 fn npu(view: &ApplicationsView) -> Option<&NpuPeriod> {
     view.period_data.as_ref()?.npu.as_ref()
@@ -185,6 +208,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         memory: view.memory.as_ref(),
         network: network(view),
         disk: disk(view),
+        gpu: gpu(view),
         npu: npu(view),
     };
     Some(table_rows(
@@ -215,6 +239,9 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
         columns.push(col(Column::Network, "Data", COL_NETWORK).tip(DATA_TOOLTIP));
     }
     columns.push(disk_column(disk(view).is_some(), COL_DISK));
+    if gpu(view).is_some() {
+        columns.push(col(Column::Gpu, "Avg GPU", COL_GPU).tip(super::gpu_period::AVERAGE_TOOLTIP));
+    }
     if npu(view).is_some() {
         columns.push(col(Column::Npu, "Avg NPU", COL_NPU).tip(super::npu_period::AVERAGE_TOOLTIP));
     }
@@ -250,12 +277,14 @@ fn cells(
     cpu: String,
     data: Option<String>,
     io: String,
+    gpu: Option<String>,
     npu: Option<String>,
 ) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(data.map(|d| cell(COL_NETWORK, d).font_weight(FontWeight::SEMIBOLD)))
         .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
+        .children(gpu.map(|g| cell(COL_GPU, g).font_weight(FontWeight::SEMIBOLD)))
         .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
 }
 
@@ -269,6 +298,12 @@ pub(super) fn row(
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
     let units = Units::with(view, period.logical_processors);
+    let average_gpu = |processes: &[usize]| {
+        gpu(view).map(|g| {
+            let busy = super::gpu_period::busy_of(period, g, processes);
+            format_share(super::gpu_period::average(period, &busy))
+        })
+    };
     let average_npu = |processes: &[usize]| {
         npu(view).map(|n| {
             let busy = super::npu_period::busy_of(period, n, processes);
@@ -287,6 +322,7 @@ pub(super) fn row(
                 units.cpu(period.share(a.totals.time())),
                 data(&a.processes),
                 format_bytes(io_bytes(period, disk(view), &a.processes)),
+                average_gpu(&a.processes),
                 average_npu(&a.processes),
             )
             .into_any_element()
@@ -300,6 +336,7 @@ pub(super) fn row(
                 units.cpu(period.share(p.totals.time())),
                 data(&[process]),
                 format_bytes(io_bytes(period, disk(view), &[process])),
+                average_gpu(&[process]),
                 average_npu(&[process]),
             )
             .into_any_element()
@@ -326,6 +363,7 @@ pub(super) fn row(
                 units.cpu(period.share(time)),
                 data(&exited),
                 format_bytes(io_bytes(period, disk(view), &exited)),
+                average_gpu(&exited),
                 average_npu(&exited),
             )
             .into_any_element()
@@ -407,7 +445,12 @@ pub(super) fn detail(
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
                     .child(page_link("Network", Page::Network, cx))
                     .child(page_link("Disk", Page::Disk, cx))
-                    .when(view.has_npu, |d| d.child(page_link("NPU", Page::Npu, cx))),
+                    .when(view.present.gpu, |d| {
+                        d.child(page_link("GPU", Page::Gpu, cx))
+                    })
+                    .when(view.present.npu, |d| {
+                        d.child(page_link("NPU", Page::Npu, cx))
+                    }),
             )
             .child(heading("Processes"))
             .child(small_header(

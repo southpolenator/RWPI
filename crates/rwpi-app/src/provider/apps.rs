@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Task};
 use rwpi_collectors::app_cpu::AppCpuCollector;
 use rwpi_collectors::app_disk::AppDiskCollector;
+use rwpi_collectors::app_gpu::AppGpuCollector;
 use rwpi_collectors::app_network::AppNetworkCollector;
 use rwpi_collectors::app_npu::AppNpuCollector;
 use rwpi_collectors::graphics::DeviceMemory;
@@ -20,6 +21,7 @@ use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::app_cpu::AppsCpu;
 use rwpi_core::attribution::{attribute, Attribution};
 use rwpi_core::disk::{AppsDisk, DiskPeriod};
+use rwpi_core::gpu::{AppsGpu, GpuPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::npu::{AppsNpu, NpuPeriod};
 use rwpi_core::process_map::ProcessMap;
@@ -47,6 +49,9 @@ pub enum AppPart {
     /// NPU use per process; every such sample is a CPU sample too, whose
     /// processes it is resolved by.
     Npu = 5,
+    /// GPU use per process; every such sample is a CPU sample too, whose
+    /// processes it is resolved by.
+    Gpu = 6,
 }
 
 /// Data of one part, from pass `seq`.
@@ -87,6 +92,8 @@ pub struct PeriodData {
     pub disk: Option<DiskPeriod>,
     /// NPU running time per process instance; `None` without an NPU.
     pub npu: Option<NpuPeriod>,
+    /// GPU running time per process instance and engine; `None` without a GPU.
+    pub gpu: Option<GpuPeriod>,
 }
 
 /// Set by the UI, read by the worker before each pass.
@@ -124,6 +131,7 @@ struct Collectors {
     network: AppNetworkCollector,
     disk: AppDiskCollector,
     npu: AppNpuCollector,
+    gpu: AppGpuCollector,
     /// RAM each process holds for NPU work, read after each memory scan; `None`
     /// without an NPU.
     npu_memory: Option<DeviceMemory>,
@@ -139,6 +147,7 @@ struct Reading {
     network: Option<AppsNetwork>,
     disk: Option<AppsDisk>,
     npu: Option<AppsNpu>,
+    gpu: Option<AppsGpu>,
     /// The period was started afresh.
     reset: bool,
 }
@@ -152,6 +161,7 @@ pub struct AppsData {
     network: Option<Part<AppsNetwork>>,
     disk: Option<Part<AppsDisk>>,
     npu: Option<Part<AppsNpu>>,
+    gpu: Option<Part<AppsGpu>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -168,7 +178,7 @@ impl AppsData {
         let (tx, rx) = channel::channel();
         let worker = worker::spawn(
             "applications",
-            6,
+            7,
             || {
                 let npus = npu::adapters();
                 let ids: Vec<u64> = npus.iter().map(|n| n.id).collect();
@@ -185,6 +195,7 @@ impl AppsData {
                     network: AppNetworkCollector::new(),
                     disk: AppDiskCollector::new(),
                     npu: AppNpuCollector::new(&npus),
+                    gpu: AppGpuCollector::new(&rwpi_collectors::gpu::adapters()),
                     npu_memory,
                 })
             },
@@ -194,6 +205,7 @@ impl AppsData {
                 collectors.network.pause();
                 collectors.disk.pause();
                 collectors.npu.pause();
+                collectors.gpu.pause();
             },
             tx,
         );
@@ -226,6 +238,7 @@ impl AppsData {
             network: None,
             disk: None,
             npu: None,
+            gpu: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -257,6 +270,9 @@ impl AppsData {
         }
         if let Some(disk) = reading.disk {
             self.disk = Some(Part::new(disk, taken, seq));
+        }
+        if let Some(gpu) = reading.gpu {
+            self.gpu = Some(Part::new(gpu, taken, seq));
         }
         if let Some(npu) = reading.npu {
             self.npu = Some(Part::new(npu, taken, seq));
@@ -304,6 +320,10 @@ impl AppsData {
         self.disk.as_ref()
     }
 
+    pub fn gpu(&self) -> Option<&Part<AppsGpu>> {
+        self.gpu.as_ref()
+    }
+
     pub fn npu(&self) -> Option<&Part<AppsNpu>> {
         self.npu.as_ref()
     }
@@ -342,6 +362,7 @@ fn collect(
     let wants_network = pass.due.contains(AppPart::Network as usize);
     let wants_disk = pass.due.contains(AppPart::Disk as usize);
     let wants_npu = pass.due.contains(AppPart::Npu as usize);
+    let wants_gpu = pass.due.contains(AppPart::Gpu as usize);
     let period_demanded = pass.demanded.contains(AppPart::Period as usize);
     collectors.network.set_always(options.traces_always);
     collectors.disk.set_always(options.traces_always);
@@ -359,12 +380,24 @@ fn collect(
     }
     // A fresh span starts here when sampling was paused; the running totals need
     // nothing in between, so there is nothing to stop.
+    if wants_gpu {
+        collectors.gpu.prepare();
+    } else if !pass.demanded.contains(AppPart::Gpu as usize) {
+        collectors.gpu.pause();
+    }
     if wants_npu {
         collectors.npu.prepare();
     } else if !pass.demanded.contains(AppPart::Npu as usize) {
         collectors.npu.pause();
     }
-    let cpu = if wants_cpu || wants_period || wants_network || wants_disk || wants_npu || reset {
+    let cpu = if wants_cpu
+        || wants_period
+        || wants_network
+        || wants_disk
+        || wants_gpu
+        || wants_npu
+        || reset
+    {
         pass.also.insert(AppPart::Cpu as usize);
         Some(
             collectors
@@ -386,6 +419,7 @@ fn collect(
         collectors.disk.reset_period();
         if let Some(cpu) = &cpu {
             collectors.npu.reset_period(cpu);
+            collectors.gpu.reset_period(cpu);
         }
         // The period has one reading now; whoever shows it needs a second.
         pass.invalidated.insert(AppPart::Period as usize);
@@ -400,6 +434,10 @@ fn collect(
         (Some(cpu), true) => collectors.disk.sample(cpu),
         _ => None,
     };
+    let gpu = match (&cpu, wants_gpu) {
+        (Some(cpu), true) => collectors.gpu.sample(cpu),
+        _ => None,
+    };
     let npu = match (&cpu, wants_npu) {
         (Some(cpu), true) => collectors.npu.sample(cpu),
         _ => None,
@@ -412,6 +450,7 @@ fn collect(
             network: collectors.network.period(&cpu),
             disk: collectors.disk.period(&cpu),
             npu: collectors.npu.period(&cpu),
+            gpu: collectors.gpu.period(&cpu),
             cpu,
             since,
         })
@@ -446,6 +485,7 @@ fn collect(
         network,
         disk,
         npu,
+        gpu,
         reset,
     })
 }

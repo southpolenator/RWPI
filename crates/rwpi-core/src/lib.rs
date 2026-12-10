@@ -4,6 +4,7 @@ pub mod attribution;
 pub mod cpu;
 pub mod cpu_period;
 pub mod disk;
+pub mod gpu;
 pub mod hash;
 pub mod history;
 pub mod memory;
