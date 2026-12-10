@@ -1168,3 +1168,37 @@ and per-process memory views.
   - **Next steps:** measure the session's CPU cost; check the counts against a
     system-wide reference (Intel PCM, or the DRAM power rail); try other sources
     (`CacheMisses` 10) and per-core-class correction factors; test on AMD.
+- **Windows service as data provider (investigate)**: an optional Windows service,
+  running as LocalSystem, that collects the data that today needs elevation, so the
+  UI runs unelevated and never asks for UAC after the service is installed.
+  - **UI.** The toolbar's "Administrator" indicator (top right) gets a third state,
+    "Service": data comes from the service. Settings gets an option to install and
+    uninstall the service (one UAC prompt for that, the only one), and to start or
+    stop it.
+  - **Split.** The service is only a data provider: the collectors and the
+    provider workers (`provider::worker`), no GPUI. The UI keeps demands
+    (`Demand`, schedules) and sends them to the service, which samples only what
+    some connected UI demands, as the workers do now; with no UI connected it keeps
+    only the always-on sources (chart histories, the period's baseline, the
+    network and disk trace sessions under "Count: Always").
+  - **History.** The service keeps the chart histories (RAM Usage, CPU, Network,
+    Disk) and the "Since clear" period for as long as it runs, so a UI started
+    later shows them from the service's start, not its own. Open question: how
+    long to keep history when it runs for days (memory bound; coarser points for
+    older history?).
+  - **Communication.** A named pipe (or shared memory for bulk data such as the
+    memory scan) with a versioned message format; access restricted to the
+    interactive user's session (pipe ACL) so the service does not hand
+    other users' process details to anyone. Per-user data (window titles,
+    `EnumWindows`; per-user services) must still come from the UI's session, since
+    a service in session 0 cannot see the user's desktop.
+  - **Costs to measure** (release build), and record here: the service's memory
+    while running all the time (working set and commit, idle and with history
+    full), its CPU with no UI connected, and the extra CPU of the round trip
+    (serialising, pipe transfer, deserialising) on both sides compared with the
+    in-process provider, per view at the normal speeds. These must fit the
+    "Battery and CPU use" rules, since the service runs whenever Windows does.
+  - Open questions: whether the UI falls back to in-process collection when the
+    service is not installed or not running (likely yes, unelevated as today);
+    service and UI version mismatch after an update; a crate layout for it (e.g.
+    `rwpi-service` binary sharing `rwpi-collectors` and the provider).
