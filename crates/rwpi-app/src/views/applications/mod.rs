@@ -1,7 +1,7 @@
 //! Applications: what each application, service, Windows component and kernel
-//! group uses. Five pages share the table, kind filter, expanded rows and
-//! selection: Summary (RAM freed if closed, CPU, network, disk), CPU, Memory,
-//! Network and Disk.
+//! group uses. Six pages share the table, kind filter, expanded rows and
+//! selection: Summary (RAM freed if closed, CPU, network, disk, NPU), CPU,
+//! Memory, Network, Disk and NPU.
 
 mod cpu;
 mod disk;
@@ -9,6 +9,8 @@ mod disk_period;
 mod memory;
 mod network;
 mod network_period;
+mod npu;
+mod npu_period;
 mod period;
 mod summary;
 mod summary_period;
@@ -32,6 +34,7 @@ use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, Sh
 use rwpi_core::cpu_period::CpuPeriod;
 use rwpi_core::disk::{AppsDisk, DiskPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
+use rwpi_core::npu::{AppsNpu, NpuPeriod};
 use rwpi_core::process_map::ProcessId;
 use rwpi_core::roles::MAIN_ROLE;
 
@@ -84,6 +87,7 @@ pub enum Page {
     Memory,
     Network,
     Disk,
+    Npu,
 }
 
 /// Emitted when the user asks to restart elevated; `RootView` owns the restart.
@@ -135,6 +139,12 @@ enum Column {
     FileIo,
     FileRead,
     FileWrite,
+    /// NPU use: a share of the NPUs' time (or, over a period, time and average).
+    Npu,
+    /// NPU memory held.
+    NpuMemory,
+    /// NPU running time over a period.
+    NpuTime,
 }
 
 /// Order of the applications table.
@@ -398,17 +408,20 @@ struct Parts {
     network: bool,
     /// Physical disk I/O per process (elevated).
     disk: bool,
+    /// NPU use per process.
+    npu: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 5] {
+    fn each(self) -> [(AppPart, bool); 6] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
             (AppPart::Memory, self.memory),
             (AppPart::Network, self.network),
             (AppPart::Disk, self.disk),
+            (AppPart::Npu, self.npu),
         ]
     }
 }
@@ -463,10 +476,10 @@ impl MemoryData {
 /// What refreshes collect with page `shown` on screen (`None`: the view is
 /// hidden), the pages set to `period` and, with `elevated`, per-application
 /// traffic and disk I/O available (Summary shows network use only then:
-/// unelevated there are
-/// only sockets, and the Network page has nothing over a period; disk pages show
-/// file I/O from the CPU sample unelevated).
-fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
+/// unelevated there are only sockets, and the Network page has nothing over a
+/// period; disk pages show file I/O from the CPU sample unelevated), and with
+/// `npu`, an NPU (Summary shows NPU use only then).
+fn needs(shown: Option<Page>, period: Period, elevated: bool, npu: bool) -> Parts {
     let since_clear = period == Period::SinceClear;
     match shown {
         // RAM is a state, not a use over time: always the latest scan.
@@ -475,6 +488,7 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
             cpu: !since_clear,
             network: elevated && !since_clear,
             disk: elevated && !since_clear,
+            npu: npu && !since_clear,
             period: since_clear,
         },
         Some(Page::Cpu) => Parts {
@@ -502,6 +516,14 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
             period: since_clear,
             ..Parts::default()
         },
+        // Resolved by the CPU sample of its pass; running time over the period
+        // comes with the CPU period.
+        Some(Page::Npu) => Parts {
+            cpu: !since_clear,
+            npu: !since_clear,
+            period: since_clear,
+            ..Parts::default()
+        },
         None => Parts::default(),
     }
 }
@@ -516,6 +538,8 @@ struct PeriodView {
     network: Option<NetworkPeriod>,
     /// Physical disk I/O per process instance; `None` where it is not counted.
     disk: Option<DiskPeriod>,
+    /// NPU running time per process instance; `None` without an NPU.
+    npu: Option<NpuPeriod>,
 }
 
 /// What the Summary, CPU and Network pages' figures cover; one choice for all
@@ -536,6 +560,10 @@ pub struct ApplicationsView {
     network: Option<Arc<AppsNetwork>>,
     /// Physical disk I/O per process (elevated), attributed by `cpu` of its pass.
     disk: Option<Arc<AppsDisk>>,
+    /// NPU use per process, resolved by `cpu` of its pass.
+    npu: Option<Arc<AppsNpu>>,
+    /// The machine has an NPU: the NPU page and Summary's NPU column exist.
+    has_npu: bool,
     /// Use since the period started.
     period_data: Option<PeriodView>,
     page: Page,
@@ -556,7 +584,7 @@ pub struct ApplicationsView {
     mode: SharedMode,
     breakdown: Breakdown,
     /// Per page, in `Page` order.
-    sorts: [Sort; 5],
+    sorts: [Sort; 6],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -564,7 +592,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 5],
+    demands: [Option<Demand>; 6],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -589,6 +617,7 @@ impl ApplicationsView {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
         let elevated = elevation::is_elevated();
+        let has_npu = DataProvider::global(cx).npu.read(cx).present();
         let data = DataProvider::global(cx).apps.clone();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
@@ -621,6 +650,8 @@ impl ApplicationsView {
             cpu: None,
             network: None,
             disk: None,
+            npu: None,
+            has_npu,
             period_data: None,
             page: Page::Summary,
             shown: None,
@@ -647,6 +678,7 @@ impl ApplicationsView {
                 } else {
                     Column::FileIo
                 }),
+                Sort::by(Column::Npu),
             ],
             period: Period::LastRefresh,
             data,
@@ -689,7 +721,11 @@ impl ApplicationsView {
                 since,
                 network: part.value.network.clone(),
                 disk: part.value.disk.clone(),
+                npu: part.value.npu.clone(),
             });
+        }
+        if let Some(part) = data.npu().filter(|p| p.seq > seen) {
+            self.npu = Some(part.value.clone());
         }
         if let Some(part) = data.disk().filter(|p| p.seq > seen) {
             self.disk = Some(part.value.clone());
@@ -729,7 +765,8 @@ impl ApplicationsView {
     /// view is hidden.
     fn update_demands(&mut self, cx: &App) {
         let data = self.data.read(cx);
-        for (part, needed) in needs(self.shown, self.period, self.elevated).each() {
+        let parts = needs(self.shown, self.period, self.elevated, self.has_npu);
+        for (part, needed) in parts.each() {
             let demand = &mut self.demands[part as usize];
             if needed != demand.is_some() {
                 *demand = needed.then(|| data.demand(part, self.schedule));
@@ -950,6 +987,8 @@ impl ApplicationsView {
             (Page::Network, true) => network_period::row(self, i, row, cx),
             (Page::Disk, false) => disk::row(self, i, row, cx),
             (Page::Disk, true) => disk_period::row(self, i, row, cx),
+            (Page::Npu, false) => npu::row(self, i, row, cx),
+            (Page::Npu, true) => npu_period::row(self, i, row, cx),
         }
     }
 
@@ -1123,6 +1162,8 @@ impl Render for ApplicationsView {
             (Page::Network, true) => network_period::rows(self, sort, selected),
             (Page::Disk, false) => disk::rows(self, sort, selected),
             (Page::Disk, true) => disk_period::rows(self, sort, selected),
+            (Page::Npu, false) => npu::rows(self, sort, selected),
+            (Page::Npu, true) => npu_period::rows(self, sort, selected),
         };
         let Some(Rows { rows, selected }) = rows else {
             return root.child(muted(match (self.page, since_clear) {
@@ -1130,6 +1171,7 @@ impl Render for ApplicationsView {
                 (_, true) => "Measuring use since the start…",
                 (Page::Network, false) => "Listing every process's connections…",
                 (Page::Summary | Page::Cpu | Page::Disk, false) => "Measuring processor use…",
+                (Page::Npu, false) => "Measuring NPU use…",
             }));
         };
         self.inspect(
@@ -1146,7 +1188,12 @@ impl Render for ApplicationsView {
         let (status, columns, bar) = match (self.page, since_clear) {
             (Page::Summary, false) => (
                 summary::status(self, cx),
-                summary::columns(self.values, self.traffic(), self.disk.is_some()),
+                summary::columns(
+                    self.values,
+                    self.traffic(),
+                    self.disk.is_some(),
+                    self.npu.is_some(),
+                ),
                 false,
             ),
             (Page::Summary, true) => (
@@ -1156,7 +1203,11 @@ impl Render for ApplicationsView {
             ),
             (Page::Cpu, false) => (cpu::status(self, cx), cpu::columns(), true),
             (Page::Cpu, true) => (period::status(self, cx), period::columns(), true),
-            (Page::Memory, _) => (memory::status(self, cx), memory::columns(self.mode), true),
+            (Page::Memory, _) => (
+                memory::status(self, cx),
+                memory::columns(self.mode, self.has_npu),
+                true,
+            ),
             (Page::Network, false) => (
                 network::status(self, cx),
                 network::columns(self.traffic()),
@@ -1173,6 +1224,8 @@ impl Render for ApplicationsView {
                 disk_period::columns(self),
                 true,
             ),
+            (Page::Npu, false) => (npu::status(self, cx), npu::columns(), false),
+            (Page::Npu, true) => (npu_period::status(self, cx), npu_period::columns(), false),
         };
         let detail = selected.and_then(|key| match (self.page, since_clear) {
             (Page::Summary, false) => summary::detail(self, &key, cx),
@@ -1183,6 +1236,8 @@ impl Render for ApplicationsView {
             (Page::Network, false) => network::detail(self, &key),
             (Page::Network, true) => network_period::detail(self, &key),
             (Page::Disk, false) => disk::detail(self, &key),
+            (Page::Npu, false) => npu::detail(self, &key),
+            (Page::Npu, true) => npu_period::detail(self, &key),
             (Page::Disk, true) => disk_period::detail(self, &key),
         });
         root.children(status).child(
@@ -1854,10 +1909,11 @@ mod tests {
             period,
             network,
             disk: false,
+            npu: false,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;
-        let summary = |elevated| needs(Some(Page::Summary), last, elevated);
+        let summary = |elevated| needs(Some(Page::Summary), last, elevated, false);
         assert_eq!(summary(false), parts(true, true, false, false));
         // Summary shows network and disk use per process only where measured
         // (file I/O comes with the CPU sample).
@@ -1871,50 +1927,75 @@ mod tests {
         // Disk: file I/O unelevated, physical disk I/O too elevated; file I/O over
         // a period needs no elevation.
         assert_eq!(
-            needs(Some(Page::Disk), last, false),
+            needs(Some(Page::Disk), last, false, false),
             parts(false, true, false, false)
         );
         assert_eq!(
-            needs(Some(Page::Disk), last, true),
+            needs(Some(Page::Disk), last, true, false),
             Parts {
                 disk: true,
                 ..parts(false, true, false, false)
             }
         );
         assert_eq!(
-            needs(Some(Page::Disk), since, false),
+            needs(Some(Page::Disk), since, false, false),
             parts(false, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Cpu), last, true),
+            needs(Some(Page::Cpu), last, true, false),
             parts(false, true, false, false)
         );
         assert_eq!(
-            needs(Some(Page::Cpu), since, false),
+            needs(Some(Page::Cpu), since, false, false),
             parts(false, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Memory), since, true),
+            needs(Some(Page::Memory), since, true, false),
             parts(true, false, false, false)
         );
         // Sockets are listed unelevated too; grouped by a CPU sample of the pass.
         assert_eq!(
-            needs(Some(Page::Network), last, false),
+            needs(Some(Page::Network), last, false, false),
             parts(false, true, false, true)
         );
         // One period for Summary, CPU and Network; RAM stays the latest scan.
         assert_eq!(
-            needs(Some(Page::Summary), since, true),
+            needs(Some(Page::Summary), since, true, false),
             parts(true, false, true, false)
         );
         assert_eq!(
-            needs(Some(Page::Network), since, true),
+            needs(Some(Page::Network), since, true, false),
             parts(false, false, true, false)
         );
         // Unelevated there is no traffic over a period: the page only says so.
-        assert_eq!(needs(Some(Page::Network), since, false), Parts::default());
+        assert_eq!(
+            needs(Some(Page::Network), since, false, false),
+            Parts::default()
+        );
+        // NPU use comes with a CPU sample, unelevated too; Summary shows it only
+        // on a machine with an NPU.
+        let npu = Parts {
+            npu: true,
+            ..parts(false, true, false, false)
+        };
+        assert_eq!(needs(Some(Page::Npu), last, false, true), npu);
+        assert_eq!(
+            needs(Some(Page::Npu), since, false, true),
+            parts(false, false, true, false)
+        );
+        assert_eq!(
+            needs(Some(Page::Summary), last, false, true),
+            Parts {
+                npu: true,
+                ..parts(true, true, false, false)
+            }
+        );
+        assert_eq!(
+            needs(Some(Page::Summary), since, false, true),
+            parts(true, false, true, false)
+        );
         // Hidden: nothing, whatever the period (it is a difference of readings).
-        assert_eq!(needs(None, since, true), Parts::default());
+        assert_eq!(needs(None, since, true, true), Parts::default());
     }
 
     #[test]

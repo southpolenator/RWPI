@@ -364,7 +364,7 @@ pub(super) fn legend_entry(label: &'static str, key: Option<Div>, value: String)
 }
 
 /// The key of a line series: a short stroke of its colour.
-fn line_swatch(color: u32) -> Div {
+pub(super) fn line_swatch(color: u32) -> Div {
     div().w(px(12.)).h(px(2.)).flex_none().bg(rgb(color))
 }
 

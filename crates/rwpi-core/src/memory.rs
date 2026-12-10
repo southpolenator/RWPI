@@ -26,6 +26,9 @@ pub struct MemoryCounters {
     pub system_code_resident: u64,
     /// Active (in working set) part of the system file cache.
     pub system_cache_resident: u64,
+    /// The "Memory Compression" process runs: memory compression is on (it can be
+    /// turned off, `Disable-MMAgent -MemoryCompression`).
+    pub compression_enabled: bool,
     /// Working set of the "Memory Compression" process: the part of the store in RAM.
     pub compression_store: u64,
     /// Contents of the compression store; `None` when they could not be queried.
@@ -33,8 +36,12 @@ pub struct MemoryCounters {
     pub commit_total: u64,
     pub commit_limit: u64,
     pub commit_peak: u64,
-    /// Page files; `None` when they could not be queried.
+    /// Page files; `None` when they could not be queried, all zero when there is
+    /// none.
     pub page_file: Option<PageFileUsage>,
+    /// System RAM resident for GPUs' and NPUs' work (their shared segments);
+    /// `None` when unknown or there is no hardware adapter.
+    pub graphics: Option<u64>,
     /// Hard-fault read operations per second; `None` until two samples exist.
     pub page_reads_per_sec: Option<f64>,
     /// Bytes of changed pages written to disk per second (page file and mapped
@@ -43,6 +50,12 @@ pub struct MemoryCounters {
 }
 
 impl MemoryCounters {
+    /// Windows runs without a page file. Unknown (the query failed) counts as
+    /// having one.
+    pub fn no_page_file(&self) -> bool {
+        self.page_file.is_some_and(|p| p.size == 0)
+    }
+
     pub fn standby(&self) -> u64 {
         self.standby_reserve + self.standby_normal + self.standby_core
     }
@@ -154,6 +167,9 @@ pub struct MemoryBreakdown {
     pub kernel: u64,
     /// In use: the resident part of the compression store.
     pub compression_store: u64,
+    /// In use: system RAM GPUs and NPUs hold for their work. Part of it is
+    /// mapped into the processes that allocated it, as shared memory.
+    pub graphics: u64,
     /// In use: the active system file cache. It is in the system working set; only
     /// once trimmed to standby can it be reused.
     pub system_cache: u64,
@@ -169,6 +185,7 @@ impl MemoryBreakdown {
     pub fn in_use(&self) -> u64 {
         self.process_private
             + self.shared_and_other
+            + self.graphics
             + self.kernel
             + self.system_cache
             + self.compression_store
@@ -217,8 +234,11 @@ impl MemorySnapshot {
         let kernel = take(c.kernel() + self.kernel_processes_private());
         let compression_store = take(c.compression_store);
         let process_private = take(self.process_private_total());
+        // Not in any private working set: shared, or held for the device only.
+        let graphics = take(c.graphics.unwrap_or(0));
         MemoryBreakdown {
             process_private,
+            graphics,
             shared_and_other: left,
             kernel,
             compression_store,
@@ -427,6 +447,29 @@ mod tests {
     }
 
     #[test]
+    fn graphics_memory_comes_out_of_the_remainder_and_is_clamped() {
+        let snap = |graphics| MemorySnapshot {
+            counters: MemoryCounters {
+                graphics,
+                ..counters()
+            },
+            processes: vec![process("a.exe", 8 * GB)],
+            ..Default::default()
+        };
+        let without = snap(None).breakdown();
+        let with = snap(Some(2 * GB)).breakdown();
+        assert_eq!(with.graphics, 2 * GB);
+        assert_eq!(with.shared_and_other, without.shared_and_other - 2 * GB);
+        assert_eq!(with.in_use(), without.in_use());
+        assert_eq!(sum(&with), 32 * GB);
+        // More than is left: the remainder goes to it, nothing beyond.
+        let huge = snap(Some(100 * GB)).breakdown();
+        assert_eq!(huge.graphics, without.shared_and_other);
+        assert_eq!(huge.shared_and_other, 0);
+        assert_eq!(sum(&huge), 32 * GB);
+    }
+
+    #[test]
     fn breakdown_clamps_inconsistent_counters() {
         let snap = MemorySnapshot {
             counters: counters(),
@@ -480,6 +523,19 @@ mod tests {
         assert_eq!(in_ram.data, 3 * GB);
         assert_eq!(in_ram.saved, 2 * GB);
         assert_eq!(c.compression_not_in_ram(), Some(GB));
+    }
+
+    #[test]
+    fn a_page_file_of_size_zero_is_none_and_an_unknown_one_is_not() {
+        let mut c = MemoryCounters::default();
+        assert!(!c.no_page_file(), "unknown");
+        c.page_file = Some(PageFileUsage::default());
+        assert!(c.no_page_file());
+        c.page_file = Some(PageFileUsage {
+            size: GB,
+            ..PageFileUsage::default()
+        });
+        assert!(!c.no_page_file());
     }
 
     #[test]

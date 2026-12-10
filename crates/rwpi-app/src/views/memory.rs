@@ -108,6 +108,7 @@ impl MemoryView {
 enum Kind {
     Processes,
     Shared,
+    Graphics,
     Kernel,
     SystemCache,
     Compression,
@@ -140,7 +141,19 @@ impl Group {
     }
 }
 
+/// The categories, grouped; the compression store only where memory compression
+/// is on, GPU & NPU memory only where Windows reports it (hardware adapters).
 fn groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
+    let mut groups = all_groups(b, c);
+    groups[0].categories.retain(|cat| match cat.kind {
+        Kind::Compression => c.compression_enabled,
+        Kind::Graphics => c.graphics.is_some(),
+        _ => true,
+    });
+    groups
+}
+
+fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
     let s = theme::SERIES;
     let store_holds = match c.compression_in_ram() {
         Some(in_ram) => format!("holds ≈{}", format_bytes(in_ram.data)),
@@ -164,6 +177,13 @@ fn groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
                     color: s[1],
                     bytes: b.shared_and_other,
                     kind: Kind::Shared,
+                },
+                Category {
+                    label: "GPU & NPU",
+                    description: "memory GPUs and NPUs hold for their work".into(),
+                    color: theme::GRAPHICS_MEMORY,
+                    bytes: b.graphics,
+                    kind: Kind::Graphics,
                 },
                 Category {
                     label: "Kernel & drivers",
@@ -910,7 +930,8 @@ fn explanation(kind: Kind) -> &'static str {
         Kind::Shared => {
             "Everything in use that no other category accounts for: EXE and DLL images \
              and mapped files shared by processes, page tables, memory locked by \
-             drivers. Splitting it further needs the page-level scan of the \
+             drivers (GPU and NPU memory has its own category where Windows reports \
+             it). Splitting it further needs the page-level scan of the \
              Applications view."
         }
         Kind::Kernel => {
@@ -935,6 +956,15 @@ fn explanation(kind: Kind) -> &'static str {
         Kind::Compression => {
             "Memory trimmed from programs, compressed in RAM instead of written to \
              disk. Its size is the working set of the Memory Compression process."
+        }
+        Kind::Graphics => {
+            "RAM GPUs and NPUs hold for their work (textures, window contents, models, \
+             buffers), as the graphics kernel reports it per adapter. Part of it is \
+             mapped into the processes that allocated it, as shared memory; the rest \
+             is held for the device only and is in no process. Memory of a discrete \
+             card's own, or set aside for an integrated GPU (hardware reserved), is \
+             not RAM Windows uses and is not included. Applications › Memory counts \
+             NPU memory per application."
         }
         Kind::Modified => {
             "Pages taken from programs that changed since they were last saved. \
@@ -1126,24 +1156,32 @@ fn modified_details(c: &MemoryCounters) -> Div {
 fn commit_panel(snap: &MemorySnapshot) -> Div {
     let c = &snap.counters;
     let fraction = c.commit_total as f32 / c.commit_limit.max(1) as f32;
+    let no_page_file = c.no_page_file();
     let page_file = match c.page_file {
-        Some(pf) => div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(kv(
-                "Page file in use",
-                format!("{} of {}", format_bytes(pf.in_use), format_bytes(pf.size)),
-            ))
-            .child(kv("Page file peak", format_bytes(pf.peak))),
-        None => kv(
+        _ if no_page_file => None,
+        Some(pf) => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(kv(
+                    "Page file in use",
+                    format!("{} of {}", format_bytes(pf.in_use), format_bytes(pf.size)),
+                ))
+                .child(kv("Page file peak", format_bytes(pf.peak))),
+        ),
+        None => Some(kv(
             "Page file (approx.)",
             format_bytes(c.commit_limit.saturating_sub(c.total)),
-        ),
+        )),
     };
     panel()
         .child(heading("Commit"))
-        .child(muted("Memory promised to programs (RAM + page file)"))
+        .child(muted(if no_page_file {
+            "Memory promised to programs (RAM only: there is no page file)"
+        } else {
+            "Memory promised to programs (RAM + page file)"
+        }))
         .child(
             div().h(px(6.)).rounded(px(3.)).bg(rgb(theme::TRACK)).child(
                 div()
@@ -1156,7 +1194,7 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
         .child(kv("Committed", format_bytes(c.commit_total)))
         .child(kv("Limit", format_bytes(c.commit_limit)))
         .child(kv("Peak", format_bytes(c.commit_peak)))
-        .child(page_file)
+        .children(page_file)
         .child(muted(
             "Committed memory only uses RAM or page file once a program touches it, so \
              commit is usually far above what is actually in use.",
@@ -1165,4 +1203,32 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
 
 fn pct(part: u64, total: u64) -> f64 {
     part as f64 * 100.0 / total.max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shows(c: &MemoryCounters, kind: Kind) -> bool {
+        groups(&MemoryBreakdown::default(), c)
+            .iter()
+            .flat_map(|g| &g.categories)
+            .any(|cat| cat.kind == kind)
+    }
+
+    #[test]
+    fn the_compression_store_is_shown_only_where_compression_is_on() {
+        let mut c = MemoryCounters::default();
+        assert!(!shows(&c, Kind::Compression));
+        c.compression_enabled = true;
+        assert!(shows(&c, Kind::Compression));
+    }
+
+    #[test]
+    fn gpu_and_npu_memory_is_shown_only_where_windows_reports_it() {
+        let mut c = MemoryCounters::default();
+        assert!(!shows(&c, Kind::Graphics));
+        c.graphics = Some(0);
+        assert!(shows(&c, Kind::Graphics));
+    }
 }

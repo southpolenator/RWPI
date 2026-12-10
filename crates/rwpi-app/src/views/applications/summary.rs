@@ -13,6 +13,7 @@ use rwpi_core::attribution::Noticeable;
 use rwpi_core::disk::{format_rate, AppsDisk};
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{format_throughput, AppsNetwork};
+use rwpi_core::npu::AppsNpu;
 use rwpi_core::process_map::ProcessId;
 
 use super::{
@@ -31,6 +32,7 @@ pub(super) const COL_RAM: f32 = 104.;
 pub(super) const COL_CPU: f32 = 104.;
 pub(super) const COL_NETWORK: f32 = 104.;
 pub(super) const COL_DISK: f32 = 104.;
+pub(super) const COL_NPU: f32 = 88.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
 pub(super) const UNKNOWN: &str = "–";
@@ -133,6 +135,8 @@ struct Source<'a> {
     network: Option<&'a AppsNetwork>,
     /// Physical disk I/O per process (elevated); file I/O is used without it.
     disk: Option<&'a AppsDisk>,
+    /// NPU use per process, on a machine with an NPU.
+    npu: Option<&'a AppsNpu>,
 }
 
 impl Source<'_> {
@@ -151,6 +155,13 @@ impl Source<'_> {
 
     fn process_io(&self, p: usize) -> f64 {
         super::disk::io_rate(self.cpu, self.disk, &self.cpu.processes[p].usage, &[p])
+    }
+
+    /// NPU running time of `processes`; zero without an NPU.
+    fn npu_busy(&self, processes: &[usize]) -> std::time::Duration {
+        self.npu
+            .map(|n| super::npu::npu_of(self.cpu, n, processes).busy)
+            .unwrap_or_default()
     }
 
     fn app_freed(&self, app: usize) -> Option<u64> {
@@ -193,6 +204,9 @@ impl TableSource for Source<'_> {
                 .traffic(&self.cpu.apps[a].processes)
                 .total_cmp(&self.traffic(&self.cpu.apps[b].processes)),
             Column::Disk | Column::FileIo => self.app_io(a).total_cmp(&self.app_io(b)),
+            Column::Npu => self
+                .npu_busy(&self.cpu.apps[a].processes)
+                .cmp(&self.npu_busy(&self.cpu.apps[b].processes)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -205,6 +219,7 @@ impl TableSource for Source<'_> {
                 .total_cmp(&self.cpu.processes[b].usage.total()),
             Column::Network => self.traffic(&[a]).total_cmp(&self.traffic(&[b])),
             Column::Disk | Column::FileIo => self.process_io(a).total_cmp(&self.process_io(b)),
+            Column::Npu => self.npu_busy(&[a]).cmp(&self.npu_busy(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
     }
@@ -221,6 +236,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         memory: view.memory.as_ref(),
         network: traffic_data(view),
         disk: view.disk.as_deref(),
+        npu: view.npu.as_deref(),
     };
     Some(table_rows(
         &source,
@@ -231,8 +247,9 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     ))
 }
 
-/// The columns; network only where traffic per process is measured (elevated).
-pub(super) fn columns(values: Values, traffic: bool, disk: bool) -> Vec<ColumnSpec> {
+/// The columns; network only where traffic per process is measured (elevated),
+/// NPU only on a machine with an NPU.
+pub(super) fn columns(values: Values, traffic: bool, disk: bool, npu: bool) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
         col(Column::Processes, "Proc.", super::COL_PROCESSES),
@@ -248,6 +265,9 @@ pub(super) fn columns(values: Values, traffic: bool, disk: bool) -> Vec<ColumnSp
         );
     }
     columns.push(disk_column(disk, COL_DISK));
+    if npu {
+        columns.push(col(Column::Npu, "NPU", COL_NPU).tip(super::npu::NPU_TOOLTIP));
+    }
     columns
 }
 
@@ -332,6 +352,12 @@ pub(super) fn row(
             format_throughput(t.unwrap_or_default().total())
         })
     };
+    // A share of the NPUs' time, on a machine with an NPU.
+    let npu = |processes: &[usize]| {
+        view.npu
+            .as_deref()
+            .map(|n| format_share(n.share(super::npu::npu_of(cpu, n, processes).busy)))
+    };
     let io = |usage: &rwpi_core::app_cpu::CpuUse, processes: &[usize]| {
         format_rate(super::disk::io_rate(
             cpu,
@@ -350,6 +376,7 @@ pub(super) fn row(
                 units.cpu(app.usage.total()),
                 network(&app.processes),
                 io(&app.usage, &app.processes),
+                npu(&app.processes),
             )
             .into_any_element()
         }
@@ -362,6 +389,7 @@ pub(super) fn row(
                 units.cpu(p.usage.total()),
                 network(&[process]),
                 io(&p.usage, &[process]),
+                npu(&[process]),
             )
             .into_any_element()
         }
@@ -380,6 +408,7 @@ pub(super) fn row(
                 units.cpu(usage.total()),
                 network(&exited),
                 io(&usage, &exited),
+                npu(&exited),
             )
             .into_any_element()
         }
@@ -450,11 +479,13 @@ fn cells(
     cpu: String,
     network: Option<String>,
     io: String,
+    npu: Option<String>,
 ) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
         .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
+        .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
 }
 
 /// A link to another page, for the selected application.
@@ -522,16 +553,28 @@ pub(super) fn detail(
                     .children(traffic_data(view).map(|n| {
                         let t = super::network::use_of(cpu, n, &app.processes).throughput;
                         big_number("Network", format_throughput(t.unwrap_or_default().total()))
+                    }))
+                    // Only for applications with an NPU open: most have none.
+                    .children(view.npu.as_deref().and_then(|n| {
+                        let opened = app
+                            .processes
+                            .iter()
+                            .any(|&i| n.processes.contains_key(&instance(&cpu.processes[i])));
+                        let busy = super::npu::npu_of(cpu, n, &app.processes).busy;
+                        opened.then(|| big_number("NPU", format_share(n.share(busy))))
                     })),
             )
             .child(
                 div()
                     .flex()
-                    .gap_6()
+                    .flex_wrap()
+                    .gap_x_6()
+                    .gap_y_1()
                     .child(page_link("Memory details", Page::Memory, cx))
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
                     .child(page_link("Network", Page::Network, cx))
-                    .child(page_link("Disk", Page::Disk, cx)),
+                    .child(page_link("Disk", Page::Disk, cx))
+                    .when(view.has_npu, |d| d.child(page_link("NPU", Page::Npu, cx))),
             )
             .child(heading("Processes"))
             .child(small_header(
@@ -581,5 +624,16 @@ mod tests {
     #[test]
     fn ram_stays_in_bytes_without_the_usable_ram() {
         assert_eq!(units(Values::Percent, None).ram(GB), format_bytes(GB));
+    }
+
+    #[test]
+    fn optional_columns_only_where_measured() {
+        let has =
+            |columns: Vec<ColumnSpec>, column: Column| columns.iter().any(|c| c.column == column);
+        let all = |traffic, npu| columns(Values::Exact, traffic, false, npu);
+        assert!(!has(all(false, false), Column::Npu));
+        assert!(has(all(false, true), Column::Npu));
+        assert!(!has(all(false, false), Column::Network));
+        assert!(has(all(true, false), Column::Network));
     }
 }

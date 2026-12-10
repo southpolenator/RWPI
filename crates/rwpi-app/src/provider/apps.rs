@@ -1,9 +1,10 @@
 //! Per-application data: CPU use since the previous sample, CPU use over a period
 //! (since the app started or the user cleared), the memory scan with "freed if
-//! closed", sockets and traffic per process, and physical disk I/O per process.
-//! One worker takes them all, the CPU sample first (cheap; it ends the interval,
-//! and the network and disk samples are grouped by it), then those and the scan,
-//! so parts taken in one pass describe the same moment.
+//! closed", sockets and traffic per process, physical disk I/O per process and
+//! NPU use per process. One worker takes them all, the CPU sample first (cheap;
+//! it ends the interval, and the network, disk and NPU samples are grouped by
+//! it), then those and the scan, so parts taken in one pass describe the same
+//! moment.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,11 +13,15 @@ use gpui::{Context, Task};
 use rwpi_collectors::app_cpu::AppCpuCollector;
 use rwpi_collectors::app_disk::AppDiskCollector;
 use rwpi_collectors::app_network::AppNetworkCollector;
+use rwpi_collectors::app_npu::AppNpuCollector;
+use rwpi_collectors::graphics::DeviceMemory;
+use rwpi_collectors::npu;
 use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::app_cpu::AppsCpu;
 use rwpi_core::attribution::{attribute, Attribution};
 use rwpi_core::disk::{AppsDisk, DiskPeriod};
 use rwpi_core::network::{AppsNetwork, NetworkPeriod};
+use rwpi_core::npu::{AppsNpu, NpuPeriod};
 use rwpi_core::process_map::ProcessMap;
 
 use super::channel;
@@ -28,9 +33,8 @@ use crate::settings::{Settings, Traces};
 pub enum AppPart {
     /// CPU use since the previous CPU sample.
     Cpu = 0,
-    /// CPU use and (elevated) traffic and disk I/O since the period started; every
-    /// such sample
-    /// is a CPU sample too.
+    /// CPU use, NPU use and (elevated) traffic and disk I/O since the period
+    /// started; every such sample is a CPU sample too.
     Period = 1,
     /// The working-set scan.
     Memory = 2,
@@ -40,6 +44,9 @@ pub enum AppPart {
     /// Physical disk I/O per process (elevated); every such sample is a CPU sample
     /// too, whose processes it is resolved by.
     Disk = 4,
+    /// NPU use per process; every such sample is a CPU sample too, whose
+    /// processes it is resolved by.
+    Npu = 5,
 }
 
 /// Data of one part, from pass `seq`.
@@ -78,6 +85,8 @@ pub struct PeriodData {
     pub network: Option<NetworkPeriod>,
     /// Physical disk I/O per process instance; `None` where it is not counted.
     pub disk: Option<DiskPeriod>,
+    /// NPU running time per process instance; `None` without an NPU.
+    pub npu: Option<NpuPeriod>,
 }
 
 /// Set by the UI, read by the worker before each pass.
@@ -114,6 +123,10 @@ struct Collectors {
     memory: Option<WorkingSetCollector>,
     network: AppNetworkCollector,
     disk: AppDiskCollector,
+    npu: AppNpuCollector,
+    /// RAM each process holds for NPU work, read after each memory scan; `None`
+    /// without an NPU.
+    npu_memory: Option<DeviceMemory>,
 }
 
 /// One pass: what was asked for at the time.
@@ -125,6 +138,7 @@ struct Reading {
     memory: Option<Attribution>,
     network: Option<AppsNetwork>,
     disk: Option<AppsDisk>,
+    npu: Option<AppsNpu>,
     /// The period was started afresh.
     reset: bool,
 }
@@ -137,6 +151,7 @@ pub struct AppsData {
     memory: Option<Part<Attribution>>,
     network: Option<Part<AppsNetwork>>,
     disk: Option<Part<AppsDisk>>,
+    npu: Option<Part<AppsNpu>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -153,14 +168,24 @@ impl AppsData {
         let (tx, rx) = channel::channel();
         let worker = worker::spawn(
             "applications",
-            5,
+            6,
             || {
+                let npus = npu::adapters();
+                let ids: Vec<u64> = npus.iter().map(|n| n.id).collect();
+                let npu_memory = (!ids.is_empty())
+                    .then(|| DeviceMemory::new(&ids))
+                    .transpose()
+                    .inspect_err(|e| tracing::warn!("NPU memory per process unavailable: {e:#}"))
+                    .ok()
+                    .flatten();
                 Ok(Collectors {
                     cpu: AppCpuCollector::new()?,
                     map: ProcessMap::new(),
                     memory: None,
                     network: AppNetworkCollector::new(),
                     disk: AppDiskCollector::new(),
+                    npu: AppNpuCollector::new(&npus),
+                    npu_memory,
                 })
             },
             move |collectors, pass| collect(collectors, pass, &shared),
@@ -168,6 +193,7 @@ impl AppsData {
                 collectors.cpu.pause();
                 collectors.network.pause();
                 collectors.disk.pause();
+                collectors.npu.pause();
             },
             tx,
         );
@@ -199,6 +225,7 @@ impl AppsData {
             memory: None,
             network: None,
             disk: None,
+            npu: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -230,6 +257,9 @@ impl AppsData {
         }
         if let Some(disk) = reading.disk {
             self.disk = Some(Part::new(disk, taken, seq));
+        }
+        if let Some(npu) = reading.npu {
+            self.npu = Some(Part::new(npu, taken, seq));
         }
     }
 
@@ -274,6 +304,10 @@ impl AppsData {
         self.disk.as_ref()
     }
 
+    pub fn npu(&self) -> Option<&Part<AppsNpu>> {
+        self.npu.as_ref()
+    }
+
     pub fn network(&self) -> Option<&Part<AppsNetwork>> {
         self.network.as_ref()
     }
@@ -307,6 +341,7 @@ fn collect(
     let wants_period = pass.due.contains(AppPart::Period as usize);
     let wants_network = pass.due.contains(AppPart::Network as usize);
     let wants_disk = pass.due.contains(AppPart::Disk as usize);
+    let wants_npu = pass.due.contains(AppPart::Npu as usize);
     let period_demanded = pass.demanded.contains(AppPart::Period as usize);
     collectors.network.set_always(options.traces_always);
     collectors.disk.set_always(options.traces_always);
@@ -322,7 +357,14 @@ fn collect(
     } else if !pass.demanded.contains(AppPart::Disk as usize) && !period_demanded {
         collectors.disk.pause();
     }
-    let cpu = if wants_cpu || wants_period || wants_network || wants_disk || reset {
+    // A fresh span starts here when sampling was paused; the running totals need
+    // nothing in between, so there is nothing to stop.
+    if wants_npu {
+        collectors.npu.prepare();
+    } else if !pass.demanded.contains(AppPart::Npu as usize) {
+        collectors.npu.pause();
+    }
+    let cpu = if wants_cpu || wants_period || wants_network || wants_disk || wants_npu || reset {
         pass.also.insert(AppPart::Cpu as usize);
         Some(
             collectors
@@ -342,6 +384,9 @@ fn collect(
         collectors.cpu.reset_period();
         collectors.network.reset_period();
         collectors.disk.reset_period();
+        if let Some(cpu) = &cpu {
+            collectors.npu.reset_period(cpu);
+        }
         // The period has one reading now; whoever shows it needs a second.
         pass.invalidated.insert(AppPart::Period as usize);
     }
@@ -355,6 +400,10 @@ fn collect(
         (Some(cpu), true) => collectors.disk.sample(cpu),
         _ => None,
     };
+    let npu = match (&cpu, wants_npu) {
+        (Some(cpu), true) => collectors.npu.sample(cpu),
+        _ => None,
+    };
     let period = if wants_period && !reset {
         let cpu_period = collectors.cpu.period(&mut collectors.map);
         cpu_period.map(|(cpu, since)| PeriodData {
@@ -362,6 +411,7 @@ fn collect(
             // exited during it.
             network: collectors.network.period(&cpu),
             disk: collectors.disk.period(&cpu),
+            npu: collectors.npu.period(&cpu),
             cpu,
             since,
         })
@@ -376,7 +426,15 @@ fn collect(
         collector.set_recheck_interval(options.recheck);
         collector.set_detail(options.detail);
         let scan = collector.scan(&mut collectors.map)?;
-        Some(attribute(&scan, collectors.map.apps()))
+        let mut attribution = attribute(&scan, collectors.map.apps());
+        // NPU memory the scan cannot see: held for the NPU, in no working set.
+        if let Some(npu_memory) = &collectors.npu_memory {
+            match npu_memory.by_pid() {
+                Ok(by_pid) => attribution.add_npu_memory(&by_pid),
+                Err(e) => tracing::debug!("NPU memory per process: {e:#}"),
+            }
+        }
+        Some(attribution)
     } else {
         None
     };
@@ -387,6 +445,7 @@ fn collect(
         memory,
         network,
         disk,
+        npu,
         reset,
     })
 }

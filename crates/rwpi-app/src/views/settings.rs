@@ -14,6 +14,7 @@ use crate::{
         scrollbar::{scroll_y, ScrollState},
         widgets::{heading, muted, segment, segmented},
     },
+    provider::DataProvider,
     settings::{Choice, Settings},
     theme,
 };
@@ -127,8 +128,8 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System, CPU, Network and Disk normal (1 s); Applications every \
-                 15 s, manual only on battery."
+                "Defaults: System, CPU, Network, Disk and NPU normal (1 s); Applications \
+                 every 15 s, manual only on battery."
                     .to_owned(),
             ),
             Tab::Scanning => (
@@ -161,6 +162,7 @@ impl SettingsDialog {
 
     fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
+        let has_npu = DataProvider::global(cx).npu.read(cx).present();
         div()
             .flex()
             .flex_col()
@@ -214,6 +216,20 @@ impl SettingsDialog {
                  whole history; disk models and volumes are read once, free space with \
                  every update while the view is shown.",
             ))
+            .when(has_npu, |d| {
+                d.child(heading("NPU: update speed"))
+                    .child(row(
+                        "Update every",
+                        self.choices(cx, "npu-update", settings.npu_update, |s, v| {
+                            s.npu_update = v
+                        }),
+                    ))
+                    .child(muted(
+                        "NPU statistics are cheap to read (microseconds each time) and are \
+                         sampled even while the view is hidden, so the charts show the \
+                         app's whole history.",
+                    ))
+            })
             .child(heading("Applications: refresh"))
             .child(muted(
                 "One refresh for the Applications views: the memory scan and the CPU \

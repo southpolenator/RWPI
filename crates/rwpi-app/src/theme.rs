@@ -59,3 +59,8 @@ pub const KIND_WINDOWS: u32 = SERIES[0];
 pub const KIND_KERNEL: u32 = SERIES[4];
 /// Alpha of the tinted tile behind a kind icon.
 pub const KIND_TILE_ALPHA: u32 = 0x33;
+
+/// GPU and NPU memory in RAM: a deep purple, apart from its neighbours in the RAM
+/// bar (orange, aqua) and the Applications memory bars (orange, blue; lavender
+/// `SERIES[6]` is lighter and bluer), dark enough for `ON_SERIES` text.
+pub const GRAPHICS_MEMORY: u32 = 0x7f3f98;

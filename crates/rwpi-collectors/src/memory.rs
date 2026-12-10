@@ -31,6 +31,7 @@ mod imp {
     use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
 
+    use crate::graphics;
     use crate::pdh::{self, read_double, read_large};
     use crate::process::{ProcessEntry, ProcessLister, COMPRESSION_PROCESS};
 
@@ -54,6 +55,8 @@ mod imp {
     pub struct MemoryCollector {
         pdh: PdhQuery,
         processes: ProcessLister,
+        /// Hardware GPUs and NPUs, listed at the first snapshot.
+        adapters: Option<Vec<u64>>,
     }
 
     impl MemoryCollector {
@@ -64,7 +67,28 @@ mod imp {
             Ok(Self {
                 pdh,
                 processes: ProcessLister::default(),
+                adapters: None,
             })
+        }
+
+        /// System RAM resident for GPUs' and NPUs' work; `None` without hardware
+        /// adapters or when it cannot be read. An adapter that cannot be read (its
+        /// driver restarted, which changes its LUID) has the adapters listed again.
+        fn graphics(&mut self) -> Option<u64> {
+            let adapters = self
+                .adapters
+                .get_or_insert_with(graphics::hardware_adapters);
+            if adapters.is_empty() {
+                return None;
+            }
+            match graphics::ram_resident(adapters) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    debug!("graphics memory unavailable, listing adapters again: {e:#}");
+                    let adapters = self.adapters.insert(graphics::hardware_adapters());
+                    graphics::ram_resident(adapters).ok()
+                }
+            }
         }
 
         /// Just what the usage chart needs: PDH memory lists and total RAM, without
@@ -99,6 +123,7 @@ mod imp {
             // The compression store and kernel processes are reported as processes
             // but are system memory.
             let mut compression_store = 0;
+            let mut compression_enabled = false;
             let mut processes = Vec::new();
             let mut kernel_processes = Vec::new();
             for ProcessEntry {
@@ -109,11 +134,13 @@ mod imp {
                     processes.push(memory);
                 } else if memory.name == COMPRESSION_PROCESS {
                     compression_store = memory.working_set;
+                    compression_enabled = true;
                 } else {
                     kernel_processes.push(memory);
                 }
             }
 
+            let graphics = self.graphics();
             Ok(MemorySnapshot {
                 counters: MemoryCounters {
                     installed: installed_memory(),
@@ -128,6 +155,7 @@ mod imp {
                     driver_resident,
                     system_code_resident,
                     system_cache_resident,
+                    compression_enabled,
                     compression_store,
                     compression: compression_stats()
                         .inspect_err(|e| debug!("compression store contents unavailable: {e:#}"))
@@ -135,6 +163,7 @@ mod imp {
                     commit_total: perf.CommitTotal as u64 * page,
                     commit_limit: perf.CommitLimit as u64 * page,
                     commit_peak: perf.CommitPeak as u64 * page,
+                    graphics,
                     page_file: page_file_usage(page)
                         .inspect_err(|e| debug!("page file usage unavailable: {e:#}"))
                         .ok(),
@@ -335,6 +364,8 @@ mod imp {
             assert!(page_file.in_use <= page_file.size);
             // The commit limit is RAM plus page files (minus some reserved memory).
             assert!(page_file.size <= c.commit_limit);
+            // GPU and NPU memory in RAM, where the machine has hardware adapters.
+            assert!(c.graphics.is_none_or(|g| g <= c.total));
             assert!(snap.processes.iter().any(|p| p.pid == std::process::id()));
             let me = snap
                 .processes

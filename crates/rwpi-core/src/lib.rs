@@ -8,5 +8,6 @@ pub mod hash;
 pub mod history;
 pub mod memory;
 pub mod network;
+pub mod npu;
 pub mod process_map;
 pub mod roles;

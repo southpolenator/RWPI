@@ -29,6 +29,7 @@ const SYSTEM_UPDATE_KEY: &str = "system_update";
 const CPU_UPDATE_KEY: &str = "cpu_update";
 const NETWORK_UPDATE_KEY: &str = "network_update";
 const DISK_UPDATE_KEY: &str = "disk_update";
+const NPU_UPDATE_KEY: &str = "npu_update";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -292,6 +293,7 @@ pub struct Settings {
     pub cpu_update: UpdateSpeed,
     pub network_update: UpdateSpeed,
     pub disk_update: UpdateSpeed,
+    pub npu_update: UpdateSpeed,
 }
 
 impl Default for Settings {
@@ -312,6 +314,7 @@ impl Default for Settings {
             cpu_update: UpdateSpeed::Normal,
             network_update: UpdateSpeed::Normal,
             disk_update: UpdateSpeed::Normal,
+            npu_update: UpdateSpeed::Normal,
         }
     }
 }
@@ -385,6 +388,7 @@ impl Settings {
                 (CPU_UPDATE_KEY, _) => parse_into(&mut settings.cpu_update, value),
                 (NETWORK_UPDATE_KEY, _) => parse_into(&mut settings.network_update, value),
                 (DISK_UPDATE_KEY, _) => parse_into(&mut settings.disk_update, value),
+                (NPU_UPDATE_KEY, _) => parse_into(&mut settings.npu_update, value),
                 _ => {}
             }
         }
@@ -409,7 +413,8 @@ impl Settings {
              {SYSTEM_UPDATE_KEY} = {}\n\
              {CPU_UPDATE_KEY} = {}\n\
              {NETWORK_UPDATE_KEY} = {}\n\
-             {DISK_UPDATE_KEY} = {}\n",
+             {DISK_UPDATE_KEY} = {}\n\
+             {NPU_UPDATE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -427,6 +432,7 @@ impl Settings {
             self.cpu_update.key(),
             self.network_update.key(),
             self.disk_update.key(),
+            self.npu_update.key(),
         )
     }
 }
@@ -464,6 +470,7 @@ mod tests {
             cpu_update: UpdateSpeed::Low,
             network_update: UpdateSpeed::High,
             disk_update: UpdateSpeed::Low,
+            npu_update: UpdateSpeed::High,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {

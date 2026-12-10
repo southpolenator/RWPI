@@ -12,11 +12,12 @@ use rwpi_core::cpu_period::{CpuPeriod, ProcessTotals};
 use rwpi_core::disk::DiskPeriod;
 use rwpi_core::memory::format_bytes;
 use rwpi_core::network::{NetworkPeriod, Traffic};
+use rwpi_core::npu::NpuPeriod;
 use rwpi_core::process_map::ProcessId;
 
 use super::summary::{
     disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK,
-    COL_NETWORK, COL_RAM, UNKNOWN,
+    COL_NETWORK, COL_NPU, COL_RAM, UNKNOWN,
 };
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
@@ -66,6 +67,8 @@ struct Source<'a> {
     network: Option<&'a NetworkPeriod>,
     /// Physical disk I/O (elevated); file I/O is used without it.
     disk: Option<&'a DiskPeriod>,
+    /// NPU running time, on a machine with an NPU.
+    npu: Option<&'a NpuPeriod>,
 }
 
 impl Source<'_> {
@@ -87,6 +90,12 @@ impl Source<'_> {
 
     fn io(&self, processes: &[usize]) -> u64 {
         io_bytes(self.period, self.disk, processes)
+    }
+
+    fn npu_busy(&self, processes: &[usize]) -> std::time::Duration {
+        self.npu
+            .map(|n| super::npu_period::busy_of(self.period, n, processes))
+            .unwrap_or_default()
     }
 
     fn traffic(&self, processes: &[usize]) -> u64 {
@@ -115,6 +124,9 @@ impl TableSource for Source<'_> {
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&x.processes).cmp(&self.traffic(&y.processes)),
             Column::Disk | Column::FileIo => self.io(&x.processes).cmp(&self.io(&y.processes)),
+            Column::Npu => self
+                .npu_busy(&x.processes)
+                .cmp(&self.npu_busy(&y.processes)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -125,6 +137,7 @@ impl TableSource for Source<'_> {
             Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
             Column::Network => self.traffic(&[a]).cmp(&self.traffic(&[b])),
             Column::Disk | Column::FileIo => self.io(&[a]).cmp(&self.io(&[b])),
+            Column::Npu => self.npu_busy(&[a]).cmp(&self.npu_busy(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
     }
@@ -156,6 +169,11 @@ fn io_bytes(period: &CpuPeriod, disk: Option<&DiskPeriod>, processes: &[usize]) 
     }
 }
 
+/// The period's NPU running time, on a machine with an NPU.
+fn npu(view: &ApplicationsView) -> Option<&NpuPeriod> {
+    view.period_data.as_ref()?.npu.as_ref()
+}
+
 /// The period's traffic, if it is counted.
 fn network(view: &ApplicationsView) -> Option<&NetworkPeriod> {
     view.period_data.as_ref()?.network.as_ref()
@@ -167,6 +185,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         memory: view.memory.as_ref(),
         network: network(view),
         disk: disk(view),
+        npu: npu(view),
     };
     Some(table_rows(
         &source,
@@ -196,6 +215,9 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
         columns.push(col(Column::Network, "Data", COL_NETWORK).tip(DATA_TOOLTIP));
     }
     columns.push(disk_column(disk(view).is_some(), COL_DISK));
+    if npu(view).is_some() {
+        columns.push(col(Column::Npu, "Avg NPU", COL_NPU).tip(super::npu_period::AVERAGE_TOOLTIP));
+    }
     columns
 }
 
@@ -228,11 +250,13 @@ fn cells(
     cpu: String,
     data: Option<String>,
     io: String,
+    npu: Option<String>,
 ) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(data.map(|d| cell(COL_NETWORK, d).font_weight(FontWeight::SEMIBOLD)))
         .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
+        .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
 }
 
 pub(super) fn row(
@@ -245,6 +269,12 @@ pub(super) fn row(
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
     let units = Units::with(view, period.logical_processors);
+    let average_npu = |processes: &[usize]| {
+        npu(view).map(|n| {
+            let busy = super::npu_period::busy_of(period, n, processes);
+            format_share(n.share(busy, period.measured))
+        })
+    };
     let data = |processes: &[usize]| {
         network(view).map(|n| format_bytes(total(traffic_of(period, n, processes))))
     };
@@ -257,6 +287,7 @@ pub(super) fn row(
                 units.cpu(period.share(a.totals.time())),
                 data(&a.processes),
                 format_bytes(io_bytes(period, disk(view), &a.processes)),
+                average_npu(&a.processes),
             )
             .into_any_element()
         }
@@ -269,6 +300,7 @@ pub(super) fn row(
                 units.cpu(period.share(p.totals.time())),
                 data(&[process]),
                 format_bytes(io_bytes(period, disk(view), &[process])),
+                average_npu(&[process]),
             )
             .into_any_element()
         }
@@ -294,6 +326,7 @@ pub(super) fn row(
                 units.cpu(period.share(time)),
                 data(&exited),
                 format_bytes(io_bytes(period, disk(view), &exited)),
+                average_npu(&exited),
             )
             .into_any_element()
         }
@@ -367,11 +400,14 @@ pub(super) fn detail(
             .child(
                 div()
                     .flex()
-                    .gap_6()
+                    .flex_wrap()
+                    .gap_x_6()
+                    .gap_y_1()
                     .child(page_link("Memory details", Page::Memory, cx))
                     .child(page_link("CPU and kernel time", Page::Cpu, cx))
                     .child(page_link("Network", Page::Network, cx))
-                    .child(page_link("Disk", Page::Disk, cx)),
+                    .child(page_link("Disk", Page::Disk, cx))
+                    .when(view.has_npu, |d| d.child(page_link("NPU", Page::Npu, cx))),
             )
             .child(heading("Processes"))
             .child(small_header(

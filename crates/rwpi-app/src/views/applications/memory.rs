@@ -17,7 +17,7 @@ use super::{
     DETAIL_PROCESSES,
 };
 use crate::{
-    components::widgets::{heading, muted, segment},
+    components::widgets::{heading, kv, muted, segment},
     settings::Settings,
     theme,
 };
@@ -29,12 +29,20 @@ const COL_SHARED: f32 = 104.;
 const COL_COMMIT: f32 = 116.;
 
 pub(super) const FREED_TOOLTIP: &str = "Freed if closed: memory released when every \
-                                        process of the application exits (private pages \
-                                        and pages no other application uses). * marks \
-                                        values that could be noticeably off because the \
-                                        sharers of some shared memory are inferred \
-                                        (thresholds in Settings). For a process: memory \
-                                        released if only it exits.";
+                                        process of the application exits (private pages, \
+                                        pages no other application uses, and NPU memory \
+                                        in no working set). * marks values that could be \
+                                        noticeably off because the sharers of some shared \
+                                        memory are inferred, or some NPU memory may be \
+                                        counted already (thresholds in Settings). For a \
+                                        process: memory released if only it exits.";
+
+const NPU_TOOLTIP: &str = "RAM held for the application's NPU work (models, buffers), \
+                           as the graphics kernel reports it. Part of it is mapped into \
+                           its processes and is in their shared memory; the part that \
+                           cannot be is added to Freed and Total.";
+
+const NPU_UNMAPPED: &str = "NPU, in no working set";
 
 const SHARED_WITH_OTHERS: &str = "Shared with other apps";
 const SHARED_WITHIN_APP: &str = "Shared within the app";
@@ -44,7 +52,9 @@ const UNCERTAIN_NOTE: &str = "* Could be noticeably off (thresholds in Settings)
                               includes shared memory (sections without a file) whose \
                               sharers Windows does not name; they are inferred by matching \
                               views of the same size (and contents, see Settings) in \
-                              other processes.";
+                              other processes. Or it includes NPU memory, of which only \
+                              the part that cannot be in the working sets is counted, so \
+                              more of it may be outside them.";
 
 /// What the usage bars show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +93,7 @@ impl TableSource for Source<'_> {
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
             Column::Commit => a.private_commit.cmp(&b.private_commit),
+            Column::NpuMemory => a.usage.npu.cmp(&b.usage.npu),
             _ => a.total(mode).cmp(&b.total(mode)),
         }
     }
@@ -95,6 +106,7 @@ impl TableSource for Source<'_> {
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
             Column::Commit => a.private_commit.cmp(&b.private_commit),
+            Column::NpuMemory => a.usage.npu.cmp(&b.usage.npu),
             _ => a.usage.total(mode).cmp(&b.usage.total(mode)),
         }
     }
@@ -115,8 +127,9 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     ))
 }
 
-pub(super) fn columns(mode: SharedMode) -> Vec<ColumnSpec> {
-    vec![
+/// The columns; NPU memory only on a machine with an NPU.
+pub(super) fn columns(mode: SharedMode, npu: bool) -> Vec<ColumnSpec> {
+    let mut columns = vec![
         super::col(Column::Processes, "Proc.", super::COL_PROCESSES),
         super::col(Column::Freed, "Freed", COL_BYTES).tip(FREED_TOOLTIP),
         super::col(Column::Private, "Private", COL_BYTES),
@@ -129,8 +142,12 @@ pub(super) fn columns(mode: SharedMode) -> Vec<ColumnSpec> {
             COL_SHARED,
         ),
         super::col(Column::Total, "Total", COL_BYTES),
-        super::col(Column::Commit, "Private commit", COL_COMMIT),
-    ]
+    ];
+    if npu {
+        columns.push(super::col(Column::NpuMemory, "NPU", COL_BYTES).tip(NPU_TOOLTIP));
+    }
+    columns.push(super::col(Column::Commit, "Private commit", COL_COMMIT));
+    columns
 }
 
 /// "Shared pages" and "Bars" toggles.
@@ -196,7 +213,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     if a.inaccessible_processes > 0 {
         lines.push(view.access_notice(a, cx));
     }
-    lines.push(legend(&segment_styles(view.breakdown)));
+    lines.push(legend(&segment_styles(view.breakdown, view.has_npu)));
     lines
 }
 
@@ -211,12 +228,18 @@ pub(super) fn row(
     Some(match row {
         TableRow::App(app) => {
             let app = a.apps.get(app)?;
-            app_cells(view.app_row(i, app.into(), cx), app, view.mode, marks)
-                .child(bar_cell(composition_bar(
-                    &parts(&app.usage, view.mode, view.breakdown),
-                    px(8.),
-                )))
-                .into_any_element()
+            app_cells(
+                view.app_row(i, app.into(), cx),
+                app,
+                view.mode,
+                marks,
+                view.has_npu,
+            )
+            .child(bar_cell(composition_bar(
+                &parts(&app.usage, view.mode, view.breakdown),
+                px(8.),
+            )))
+            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = a.processes.get(process)?;
@@ -224,6 +247,7 @@ pub(super) fn row(
                 process_row(i, p.into(), Some(&a.apps.get(app)?.image)),
                 p,
                 view.mode,
+                view.has_npu,
             )
             .child(bar_cell(composition_bar(
                 &parts(&p.usage, view.mode, view.breakdown),
@@ -241,6 +265,7 @@ fn app_cells(
     app: &AppAttribution,
     mode: SharedMode,
     marks: Option<Noticeable>,
+    npu: bool,
 ) -> Stateful<Div> {
     let unknown_shared = app.inaccessible_processes == app.processes.len();
     let limited = app.inaccessible_processes > 0;
@@ -264,10 +289,18 @@ fn app_cells(
                 fair_uncertain(marks, &app.usage, mode, app.total(mode)),
             ),
         ))
+        .when(npu, |row| {
+            row.child(cell(COL_BYTES, format_bytes(app.usage.npu)))
+        })
         .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
 }
 
-fn process_cells(row: Stateful<Div>, p: &ProcessAttribution, mode: SharedMode) -> Stateful<Div> {
+fn process_cells(
+    row: Stateful<Div>,
+    p: &ProcessAttribution,
+    mode: SharedMode,
+    npu: bool,
+) -> Stateful<Div> {
     let limited = !p.accessible;
     row.child(cell(COL_BYTES, process_freed_as(p, format_bytes)))
         .child(cell(COL_BYTES, format_bytes(p.usage.private_total())))
@@ -280,6 +313,9 @@ fn process_cells(row: Stateful<Div>, p: &ProcessAttribution, mode: SharedMode) -
             },
         ))
         .child(cell(COL_BYTES, at_least(p.usage.total(mode), limited)))
+        .when(npu, |row| {
+            row.child(cell(COL_BYTES, format_bytes(p.usage.npu)))
+        })
         .child(cell(COL_COMMIT, format_bytes(p.private_commit)))
 }
 
@@ -319,9 +355,10 @@ struct Segment {
 }
 
 /// Labels and colours of the segments for `breakdown`, in bar order.
-fn segment_styles(breakdown: Breakdown) -> Vec<(&'static str, u32)> {
+fn segment_styles(breakdown: Breakdown, npu: bool) -> Vec<(&'static str, u32)> {
     segments(&MemoryUse::default(), SharedMode::Fair, breakdown)
         .into_iter()
+        .filter(|s| npu || s.label != NPU_UNMAPPED)
         .map(|s| (s.label, s.color))
         .collect()
 }
@@ -359,6 +396,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                 bytes: usage.shared_within_app.get(mode),
                 marked: false,
             },
+            npu_segment(usage),
             Segment {
                 label: "Private",
                 color: s[0],
@@ -389,8 +427,19 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                     bytes: usage.private_unclassified,
                     marked: false,
                 },
+                npu_segment(usage),
             ]
         }
+    }
+}
+
+/// NPU memory in no working set: in the totals, in neither breakdown of the scan.
+fn npu_segment(usage: &MemoryUse) -> Segment {
+    Segment {
+        label: NPU_UNMAPPED,
+        color: theme::GRAPHICS_MEMORY,
+        bytes: usage.npu_unmapped,
+        marked: false,
     }
 }
 
@@ -501,6 +550,21 @@ pub(super) fn detail(
             .child(heading("By sharing"))
             .child(segments_detail(&sharing_segments, total))
             .when(uncertain_values, |d| d.child(muted(UNCERTAIN_NOTE)))
+            .when(app.usage.npu > 0, |d| {
+                d.child(kv(
+                    "NPU memory",
+                    format!(
+                        "{} ({} of it in no working set, at least)",
+                        format_bytes(app.usage.npu),
+                        format_bytes(app.usage.npu_unmapped)
+                    ),
+                ))
+                .child(muted(
+                    "RAM held for the application's NPU work. The part mapped into its \
+                     processes is in their shared memory above; the rest is held for the \
+                     NPU only, which the scan cannot see, and is added to the totals.",
+                ))
+            })
             .child(heading("By content"))
             .child(segments_detail(
                 &segments(&app.usage, mode, Breakdown::Content),
@@ -587,4 +651,29 @@ fn fair_uncertain(
 ) -> bool {
     mode == SharedMode::Fair
         && marks.is_some_and(|m| m.uncertain(usage.fair_share_uncertainty(), value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npu_memory_is_listed_only_with_an_npu() {
+        for breakdown in [Breakdown::Sharing, Breakdown::Content] {
+            let labels = |npu| -> Vec<&str> {
+                segment_styles(breakdown, npu)
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect()
+            };
+            assert!(!labels(false).contains(&NPU_UNMAPPED));
+            assert!(labels(true).contains(&NPU_UNMAPPED));
+        }
+        let has = |npu| {
+            columns(SharedMode::Fair, npu)
+                .iter()
+                .any(|c| c.column == Column::NpuMemory)
+        };
+        assert!(!has(false) && has(true));
+    }
 }

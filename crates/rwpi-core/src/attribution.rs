@@ -17,6 +17,7 @@
 //! always 7); without them the number of matching views is taken as the number of
 //! sharers, which also makes fair shares estimates.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::apps::{AppKind, ProcessInfo, Service};
@@ -192,6 +193,17 @@ pub struct MemoryUse {
     /// Shared pages whose fair share is an estimate, because the number of sharers
     /// is not known exactly.
     pub share_estimated: Shared,
+    /// RAM held for NPU work (exact, from the graphics kernel). Part of it is in
+    /// the working sets as shared memory without a file; the rest is held for
+    /// the NPU only and is in no working set.
+    pub npu: u64,
+    /// The part of `npu` estimated to be in no working set: per process, `npu`
+    /// less its shared memory without a file, which may hold the rest. A lower
+    /// bound; counted in totals and "freed if closed", which the scan alone would
+    /// miss.
+    pub npu_unmapped: u64,
+    /// How much more of `npu` may be in no working set than `npu_unmapped` says.
+    pub npu_uncertain: u64,
 }
 
 impl MemoryUse {
@@ -206,7 +218,7 @@ impl MemoryUse {
     }
 
     pub fn total(&self, mode: SharedMode) -> u64 {
-        self.private_total() + self.shared_total(mode)
+        self.private_total() + self.shared_total(mode) + self.npu_unmapped
     }
 
     /// Private plus shared pages of `kind`.
@@ -226,13 +238,17 @@ impl MemoryUse {
         self.shared_unknown.add(other.shared_unknown);
         self.sharers_inferred.add(other.sharers_inferred);
         self.share_estimated.add(other.share_estimated);
+        self.npu += other.npu;
+        self.npu_unmapped += other.npu_unmapped;
+        self.npu_uncertain += other.npu_uncertain;
     }
 
     /// About how much "freed if closed" and the split into shared within the app,
     /// with other apps and unknown could be off: the fair share of shared memory
-    /// whose sharers are inferred or unknown.
+    /// whose sharers are inferred or unknown, and NPU memory that may or may not
+    /// be in the working sets.
     pub fn sharing_uncertainty(&self) -> u64 {
-        self.sharers_inferred.fair + self.shared_unknown.fair
+        self.sharers_inferred.fair + self.shared_unknown.fair + self.npu_uncertain
     }
 
     /// About how much fair shared and total figures could be off: the fair share of
@@ -290,13 +306,16 @@ pub struct ProcessAttribution {
     /// Shared pages resident in no other process. Pages without a file count only
     /// when no other view of them was found either.
     pub exclusive_shared: u64,
+    /// Shared memory without a file in its working set.
+    pub anonymous: u64,
 }
 
 impl ProcessAttribution {
-    /// Resident memory released if only this process exits: its private pages and
-    /// the shared pages no other process has resident.
+    /// Resident memory released if only this process exits: its private pages, the
+    /// shared pages no other process has resident, and its NPU memory in no working
+    /// set.
     pub fn freed_if_ended(&self) -> u64 {
-        self.usage.private_total() + self.exclusive_shared
+        self.usage.private_total() + self.exclusive_shared + self.usage.npu_unmapped
     }
 }
 
@@ -336,9 +355,10 @@ impl AppAttribution {
     }
 
     /// Resident memory released if every process of the application exits: private
-    /// pages plus shared pages no other application uses.
+    /// pages plus shared pages no other application uses, and NPU memory in no
+    /// working set.
     pub fn freed_if_closed(&self) -> u64 {
-        self.usage.private_total() + self.usage.shared_within_app.fair
+        self.usage.private_total() + self.usage.shared_within_app.fair + self.usage.npu_unmapped
     }
 
     /// Private commit that is not in the working set: never touched, trimmed to the
@@ -378,6 +398,45 @@ pub struct Attribution {
     /// Processes whose pages were reused from an earlier scan; see
     /// [`ProcessScan::reused`].
     pub reused_processes: usize,
+}
+
+impl Attribution {
+    /// Adds the RAM each process holds for NPU work (`by_pid`, read right after
+    /// the scan; every scanned process is running, so a PID names it). The NPU
+    /// memory a process has mapped is among its shared memory without a file, so
+    /// at most that much is already counted; the rest is in no working set and is
+    /// added to its totals and what closing it frees (see
+    /// [`MemoryUse::npu_unmapped`]). Replaces figures added before.
+    pub fn add_npu_memory(&mut self, by_pid: &HashMap<u32, u64>) {
+        for p in &mut self.processes {
+            let npu = by_pid.get(&p.pid).copied().unwrap_or(0);
+            // Nothing of an unreadable process's shared memory is counted.
+            let maybe_mapped = if p.accessible {
+                npu.min(p.anonymous)
+            } else {
+                0
+            };
+            p.usage.npu = npu;
+            p.usage.npu_unmapped = npu - maybe_mapped;
+            p.usage.npu_uncertain = maybe_mapped;
+        }
+        for app in &mut self.apps {
+            let sum = |f: fn(&MemoryUse) -> u64| -> u64 {
+                app.processes
+                    .iter()
+                    .map(|&i| f(&self.processes[i].usage))
+                    .sum()
+            };
+            let (npu, unmapped, uncertain) = (
+                sum(|u| u.npu),
+                sum(|u| u.npu_unmapped),
+                sum(|u| u.npu_uncertain),
+            );
+            app.usage.npu = npu;
+            app.usage.npu_unmapped = unmapped;
+            app.usage.npu_uncertain = uncertain;
+        }
+    }
 }
 
 /// Sharers of one file-backed page across processes.
@@ -708,6 +767,10 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
         let full = &mut app_full[app];
         let mut usage = MemoryUse::default();
         let mut exclusive_pages = 0u64;
+        let anonymous_pages = p
+            .pages
+            .as_ref()
+            .map_or(0, |s| s.anonymous_pages.len() as u64);
         match &p.pages {
             None => {
                 usage.private_unclassified = p.private_working_set;
@@ -811,6 +874,7 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
             usage,
             private_commit: p.private_commit,
             exclusive_shared: exclusive_pages * page,
+            anonymous: anonymous_pages * page,
         };
     }
 
@@ -950,6 +1014,39 @@ mod tests {
         let result = attribute(&scan(vec![a, b, c]));
         assert_eq!(app(&result, "a.exe").commit_not_resident(), 15 * PAGE);
         assert_eq!(app(&result, "c.exe").commit_not_resident(), 0);
+    }
+
+    #[test]
+    fn npu_memory_in_no_working_set_is_added_as_a_lower_bound() {
+        // A process with 10 pages of shared memory without a file (its own: share
+        // count 1) and 30 pages of NPU memory: at most 10 of them are mapped.
+        let mapped = with_anonymous(proc(1, "ai.exe", 2, vec![]), 10, 10, 1);
+        let mut unreadable = proc(2, "other.exe", 4, vec![]);
+        unreadable.pages = None;
+        unreadable.private_working_set = 4 * PAGE;
+        let mut a = attribute(&scan(vec![mapped, unreadable]));
+        let before = app(&a, "ai.exe").freed_if_closed();
+        assert_eq!(before, 12 * PAGE);
+        let by_pid: HashMap<u32, u64> = [(1, 30 * PAGE), (2, 5 * PAGE)].into();
+        a.add_npu_memory(&by_pid);
+        // Added twice, counted once.
+        a.add_npu_memory(&by_pid);
+
+        let ai = app(&a, "ai.exe");
+        assert_eq!(ai.usage.npu, 30 * PAGE);
+        assert_eq!(ai.usage.npu_unmapped, 20 * PAGE);
+        assert_eq!(ai.usage.npu_uncertain, 10 * PAGE);
+        assert_eq!(ai.freed_if_closed(), before + 20 * PAGE);
+        assert_eq!(ai.total(SharedMode::Fair), 32 * PAGE);
+        assert_eq!(ai.usage.sharing_uncertainty(), 10 * PAGE);
+        let p = a.processes.iter().find(|p| p.pid == 1).expect("listed");
+        assert_eq!(p.freed_if_ended(), 32 * PAGE);
+        // None of an unreadable process's shared memory is counted: all of its
+        // NPU memory is added, as known.
+        let other = app(&a, "other.exe");
+        assert_eq!(other.usage.npu_unmapped, 5 * PAGE);
+        assert_eq!(other.usage.npu_uncertain, 0);
+        assert_eq!(other.freed_if_closed(), 9 * PAGE);
     }
 
     #[test]

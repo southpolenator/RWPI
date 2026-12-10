@@ -19,6 +19,7 @@ crates/
     src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
     src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
     src/disk.rs           physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
+    src/npu.rs            NPUs, their use (NpuUsage, NpuHistory), per-process NPU use (AppsNpu, NpuPeriod)
     src/hash.rs           FastMap: fast hasher for the page maps
     src/history.rs        History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
@@ -35,6 +36,7 @@ crates/
     src/app_cpu.rs        AppCpuCollector – per-process and per-thread CPU, thread names / start modules
     src/app_network.rs    AppNetworkCollector – sockets and (elevated) traffic per process
     src/app_disk.rs       AppDiskCollector – (elevated) physical disk I/O per process
+    src/app_npu.rs        AppNpuCollector – NPU running time and memory per process (PDH GPU counters)
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
@@ -43,18 +45,20 @@ crates/
     src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process
     src/network.rs        NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
     src/disk.rs           DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
+    src/npu.rs            adapters() (DXCore), NpuCollector – D3DKMT statistics (see "NPU data sources")
+    src/graphics.rs       GPU and NPU adapters: D3DKMT statistics, memory in RAM per adapter, NPU memory per process (DeviceMemory)
     src/gpu.rs            (stub)
     examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, apps.rs (data entities)
+    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, npu.rs, apps.rs (data entities)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, disk, applications/ with summary, cpu, memory, network and disk pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period; processes is a stub); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, network, disk, npu, applications/ with summary, cpu, memory, network, disk and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, npu_period; processes is a stub); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -89,8 +93,9 @@ Views never own collectors or sampler threads. `provider::DataProvider` (a GPUI
 global, started after `Settings`) holds one entity per kind of data: `CpuData`
 (loads, full samples), `MemoryData` (usage counters, snapshots), `NetworkData`
 (throughput, full samples with adapter details), `DiskData` (activity, full
-samples with disk descriptions and volumes) and `AppsData` (per-application CPU,
-CPU over the period, the memory scan, sockets and traffic, disk I/O). Each owns a worker
+samples with disk descriptions and volumes), `NpuData` (NPU utilization, clock
+and memory, and the NPUs' descriptions) and `AppsData` (per-application CPU,
+CPU over the period, the memory scan, sockets and traffic, disk I/O, NPU use). Each owns a worker
 thread with its collectors and caches the latest values (and the chart histories),
 so every consumer of a value shares one sample of it: the CPU view's chart and the
 CPU tab's total load are the same readings.
@@ -134,13 +139,13 @@ CPU tab's total load are the same readings.
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk,
+  The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, NPU,
   Applications; later GPU, …); RAM shows the System view. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
-  has five views: Summary (RAM freed if closed, CPU, disk I/O and, elevated,
-  network traffic per application), CPU, Memory, Network and Disk; the other areas
+  has six views: Summary (RAM freed if closed, CPU, disk I/O, NPU and, elevated,
+  network traffic per application), CPU, Memory, Network, Disk and NPU; the other areas
   are single pages (the strip under the toolbar costs height). Summary, CPU,
-  Network and Disk share one "Period" switch (Last refresh / Since clear, with Clear), in the same
+  Network, Disk and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
   Summary's RAM column is the latest scan in both). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
@@ -159,7 +164,8 @@ CPU tab's total load are the same readings.
   as a share of the RAM Windows can use (as Task Manager), from the RAM Usage
   chart's samples, and the Network tab the total throughput in bits per second
   ("533K", `network::format_bits_short`) from the Network charts' samples, and the
-  Disk tab the busiest disk's active time, from the Disk charts' samples; each
+  Disk tab the busiest disk's active time, from the Disk charts' samples, and the
+  NPU tab the busiest NPU's utilization, from the NPU charts' samples; each
   over a meter rising from the tab's underline to that share of its height (the
   Network tab's: the busiest physical link's share of its speed)
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
@@ -177,6 +183,14 @@ CPU tab's total load are the same readings.
   regrouped by view once there are more). The dialog has a fixed size, shrunk to
   fit a small window, and its tab's content scrolls. It is `deferred` above the
   views strip and pop-up, which are deferred too.
+- Optional hardware and Windows features are hidden where the machine lacks
+  them, not shown empty or as zeros: without an NPU, the NPU tab, Applications ›
+  NPU, Summary's and Applications › Memory's NPU columns and the NPU setting
+  (`Screen::shown`, `needs`); without GPU or NPU statistics, the RAM view's GPU &
+  NPU category; with memory compression off (no Memory Compression process,
+  `MemoryCounters::compression_enabled`), the RAM view's compression store; without
+  a page file (`MemoryCounters::no_page_file`), the Commit panel's page file rows.
+  A new optional component follows the same rule, with a test of what is hidden.
 - Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
   `AssetSource`). Tooltips use `components::tooltip::text`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
@@ -262,6 +276,9 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: `DiskData` likewise demands the disks' activity as long
   as the app runs, for the Disk charts and tab: seven PDH `PhysicalDisk` counter
   arrays, ~0.2 ms per reading.
+- Deliberate exception: `NpuData` likewise demands the NPUs' use as long as the
+  app runs, for the NPU charts and tab, on a machine with an NPU (none
+  otherwise): D3DKMT node and segment statistics, ~20 µs per reading.
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
@@ -322,6 +339,7 @@ No elevation is needed for the system memory view.
 | Per-process private / full working set, private commit; compression store in RAM; kernel processes | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process; kernel processes as in `apps::is_kernel_process` |
 | Compression store contents (data compressed, compressed size) | `NtQuerySystemInformation(SystemStoreInformation)` (class 109), `MemCompressionInfoRequest` version 3; undocumented, layout from System Informer's phnt; works unelevated |
 | Page file size, in use, peak | `NtQuerySystemInformation(SystemPageFileInformation)` (class 18, hand-declared layout) |
+| GPU and NPU memory in RAM | `D3DKMTQueryStatistics(SEGMENT)` per hardware adapter (DXCore, without software renderers; `graphics::hardware_adapters`): `BytesResident` of aperture segments only. A discrete card's own memory is VRAM, and an integrated GPU's is set aside by the firmware (hardware reserved): neither is RAM Windows uses. ~3 µs for two adapters |
 
 Private commit is memory promised to a process, not page-file use. Windows exposes no
 per-process page-file figure; the Applications view shows "not in working set"
@@ -334,7 +352,9 @@ tables, driver-locked memory). Splitting it further needs per-page working-set d
 (see below). The System view groups the categories:
 
 - **In use**: processes (private working sets of user-mode processes), shared
-  & other, kernel & drivers (pools, drivers, kernel code and the private working
+  & other, GPU & NPU (memory adapters hold in RAM, carved out of the remainder
+  after process private: their pages are shared or held for the device only, in
+  no private working set; shown only where Windows reports adapters), kernel & drivers (pools, drivers, kernel code and the private working
   sets of kernel processes: System, Registry, Secure System), the active system
   file cache (in the system working set, so in use until trimmed to standby),
   compression store.
@@ -595,6 +615,80 @@ random 4 KB reads and writes on an NVMe SSD:
 
 The trace counted the bytes moved (973 MB against ~940 MB the process wrote and
 read, plus background I/O).
+
+### NPU data sources
+
+The NPU view (single page, toolbar tab "NPU") and Applications › NPU need no
+elevation. Both, the tab and Summary's NPU column exist only on a machine with an
+NPU (listed once at startup, `npu::adapters`); Settings › Refresh › NPU: update
+speed likewise.
+
+| Data | Source |
+|------|--------|
+| Which NPUs there are, name, LUID, shared and dedicated memory size, driver version | DXCore: adapters with `DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU` (Windows 11 24H2; declared by hand, the `windows` crate lacks it), else hardware adapters with `D3D12_GENERIC_ML` but not `D3D12_GRAPHICS` |
+| Engines, utilization, clock speed (current and maximum) | `D3DKMTQueryStatistics`: `ADAPTER` (node and segment counts), `NODE` per engine (`GlobalInformation.RunningTime`, a running total in 100 ns units, and `NodePerfData.Frequency` / `MaxFrequency`) |
+| Memory in use | `D3DKMTQueryStatistics(SEGMENT)`: `BytesResident` of aperture segments (shared system memory) and of the others (dedicated) |
+| Running time and memory per process | PDH `\GPU Engine(*luid_<npu>*)\Running Time` (100 ns, a running total per process and engine; the partial wildcard keeps the array to the NPU's instances) and `\GPU Process Memory(*luid_<npu>*)\Dedicated Usage`, `Shared Usage`; instances are named `pid_<pid>_luid_…`. Every process that has the NPU open is listed, unelevated (D3DKMT's per-process queries need a process handle, which the processes using the NPU here, `WorkloadsSessionHost`, do not grant unelevated) |
+
+Utilization is the engines' running time over the interval, averaged over the
+engines (`npu::utilization`), so per-process shares add up to it, as processor
+shares do (Task Manager shows the busiest engine; the same for one engine, as on
+the Intel NPU here). It is computed between readings as for the other charts:
+over a fresh 200 ms span the first time or after more than 10 s. Measured, the
+processes' running times add up to the NPU's own total exactly
+(`app_npu::imp::tests::running_times_add_up_to_the_npus_total`). A driver restart
+gives the NPU a new LUID: a failed query lists the NPUs again.
+
+The page has, per NPU, **Utilization** (key figures and a chart, the clock speed
+as a line on the same scale, as a share of the maximum speed), **Memory** (shared
+and dedicated memory in use, stacked, the scale a power of two of at least 256 MB,
+`npu::memory_scale`) and **NPU** (details). The history is kept as for the other
+views (`NpuHistory`).
+
+**Applications › NPU** lists the applications of the CPU sample taken in the
+same pass, with the share of the NPU's time and NPU memory; PIDs are resolved by
+that sample (`network::instance_of_pid`). Running time is a running total per
+process, so **"Since clear"** needs no trace: `AppNpuCollector` adds the
+difference between consecutive readings to the period, per process instance
+(`npu::NpuPeriod`), and the first reading at startup (or at Clear) is its start.
+Nothing runs in between; what a process ran after the last reading before it
+exited is lost. Summary has an NPU column (the share, or "Avg NPU" since the
+clear) and, in the detail panel, the NPU figure of applications that have it
+open.
+
+Cost, release build, one NPU (Intel AI Boost): listing the NPUs ~2.3 ms, once;
+a reading of the NPU's use ~19 µs (median, 40 µs max); the per-process PDH reading
+~0.18 ms (median, 0.4 ms max) with each CPU sample while an NPU page or Summary is
+shown. Opening the PDH query takes ~0.36 s, once, on the Applications worker at
+startup.
+
+**NPU memory in Applications › Memory.** NPU memory is RAM (DXCore reports no
+dedicated memory for the Intel NPU here). The working-set scan sees only the part
+mapped into the owning processes, as shared memory without a file; the rest is
+held for the NPU only and is in no working set. After each scan,
+`graphics::DeviceMemory` reads each process's NPU memory (PDH `GPU Process
+Memory(*luid_<npu>*)\Shared Usage`, ~26 µs) and `Attribution::add_npu_memory`
+adds, per process, the NPU memory less its file-less shared memory (which may
+hold the rest) to its totals and "freed if closed" (`MemoryUse::npu_unmapped`).
+That is a lower bound, never a double count; the part that may or may not be
+mapped (`npu_uncertain`) joins the "*" uncertainty. An unreadable process's
+shared memory is not counted at all, so all of its NPU memory is added. The page
+has an NPU column (exact, per application and process) and an "NPU, in no working
+set" bar segment, both only with an NPU.
+
+Measured on the development machine (`WorkloadsSessionHost`, Windows' AI
+features): elevated, the scan saw 1.4 GB shared within the app, mostly mapped
+model files (`phi_36_lora.data` 870 MB, compiled OpenVINO blobs), not NPU
+buffers; the process with 1.8 GB of NPU memory had 18.5 MB of file-less shared
+memory, so ≥ 1.78 GB was in no working set, while smaller processes' NPU memory
+matched their file-less shared memory (mapped). "Freed if closed" went from 1.4 to
+3.2 GB (unelevated from ≥ 53 MB to ≥ 2.1 GB).
+
+GPU memory per application is not shown: PDH's per-process figures for a GPU
+count shared surfaces (window contents) in every process that opened them, so
+they do not add up (measured: 6.5 GB over processes, DWM 3.4 GB and Firefox 2.6
+GB, against 715 MB the GPU held in RAM); for the NPU they add up exactly
+(`graphics::imp::tests::npu_memory_per_process_adds_up_to_the_npus`).
 
 ### Per-application attribution
 
@@ -1071,8 +1165,8 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System), Network, Disk and Applications (Summary,
-CPU, Memory, Network, Disk) views with live data. Not yet: GPU, `Store` wiring, Shared modules
+Overview (Windows version), CPU, RAM (System), Network, Disk, NPU and Applications (Summary,
+CPU, Memory, Network, Disk, NPU) views with live data. Not yet: GPU, `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do

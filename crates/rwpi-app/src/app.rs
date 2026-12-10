@@ -14,8 +14,8 @@ use rwpi_core::network::format_bits_short;
 
 use crate::{
     assets::{
-        Assets, APPLICATIONS_ICON, CPU_ICON, DISK_ICON, MEMORY_ICON, NETWORK_ICON, OVERVIEW_ICON,
-        SETTINGS_ICON,
+        Assets, APPLICATIONS_ICON, CPU_ICON, DISK_ICON, MEMORY_ICON, NETWORK_ICON, NPU_ICON,
+        OVERVIEW_ICON, SETTINGS_ICON,
     },
     components::{
         toolbar::{
@@ -34,6 +34,7 @@ use crate::{
         disk::DiskView,
         memory::MemoryView,
         network::NetworkView,
+        npu::NpuView,
         overview::OverviewView,
         settings::{Dismissed, SettingsDialog},
     },
@@ -125,16 +126,18 @@ enum Area {
     Memory,
     Network,
     Disk,
+    Npu,
     Applications,
 }
 
 impl Area {
-    const ALL: [Area; 6] = [
+    const ALL: [Area; 7] = [
         Area::Overview,
         Area::Cpu,
         Area::Memory,
         Area::Network,
         Area::Disk,
+        Area::Npu,
         Area::Applications,
     ];
 
@@ -145,6 +148,7 @@ impl Area {
             Area::Memory => "RAM",
             Area::Network => "Network",
             Area::Disk => "Disk",
+            Area::Npu => "NPU",
             Area::Applications => "Applications",
         }
     }
@@ -156,6 +160,7 @@ impl Area {
             Area::Memory => MEMORY_ICON,
             Area::Network => NETWORK_ICON,
             Area::Disk => DISK_ICON,
+            Area::Npu => NPU_ICON,
             Area::Applications => APPLICATIONS_ICON,
         }
     }
@@ -163,13 +168,16 @@ impl Area {
     /// Drill-down views; empty for areas that are a single page.
     fn screens(self) -> &'static [Screen] {
         match self {
-            Area::Overview | Area::Cpu | Area::Memory | Area::Network | Area::Disk => &[],
+            Area::Overview | Area::Cpu | Area::Memory | Area::Network | Area::Disk | Area::Npu => {
+                &[]
+            }
             Area::Applications => &[
                 Screen::ApplicationsSummary,
                 Screen::ApplicationsCpu,
                 Screen::ApplicationsMemory,
                 Screen::ApplicationsNetwork,
                 Screen::ApplicationsDisk,
+                Screen::ApplicationsNpu,
             ],
         }
     }
@@ -181,6 +189,7 @@ impl Area {
             Area::Memory => Screen::Memory,
             Area::Network => Screen::Network,
             Area::Disk => Screen::Disk,
+            Area::Npu => Screen::Npu,
             Area::Applications => Screen::ApplicationsSummary,
         }
     }
@@ -193,11 +202,13 @@ enum Screen {
     Memory,
     Network,
     Disk,
+    Npu,
     ApplicationsSummary,
     ApplicationsCpu,
     ApplicationsMemory,
     ApplicationsNetwork,
     ApplicationsDisk,
+    ApplicationsNpu,
 }
 
 impl Screen {
@@ -208,11 +219,13 @@ impl Screen {
             Screen::Memory => Area::Memory,
             Screen::Network => Area::Network,
             Screen::Disk => Area::Disk,
+            Screen::Npu => Area::Npu,
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
             | Screen::ApplicationsNetwork
-            | Screen::ApplicationsDisk => Area::Applications,
+            | Screen::ApplicationsDisk
+            | Screen::ApplicationsNpu => Area::Applications,
         }
     }
 
@@ -224,9 +237,13 @@ impl Screen {
             Screen::ApplicationsMemory => Some(Page::Memory),
             Screen::ApplicationsNetwork => Some(Page::Network),
             Screen::ApplicationsDisk => Some(Page::Disk),
-            Screen::Overview | Screen::Cpu | Screen::Memory | Screen::Network | Screen::Disk => {
-                None
-            }
+            Screen::ApplicationsNpu => Some(Page::Npu),
+            Screen::Overview
+            | Screen::Cpu
+            | Screen::Memory
+            | Screen::Network
+            | Screen::Disk
+            | Screen::Npu => None,
         }
     }
 
@@ -237,6 +254,7 @@ impl Screen {
             Page::Memory => Screen::ApplicationsMemory,
             Page::Network => Screen::ApplicationsNetwork,
             Page::Disk => Screen::ApplicationsDisk,
+            Page::Npu => Screen::ApplicationsNpu,
         }
     }
 
@@ -247,25 +265,29 @@ impl Screen {
             Screen::Memory => "RAM",
             Screen::Network => "Network",
             Screen::Disk => "Disk",
+            Screen::Npu => "NPU",
             Screen::ApplicationsSummary => "Summary",
             Screen::ApplicationsCpu => "CPU",
             Screen::ApplicationsMemory => "Memory",
             Screen::ApplicationsNetwork => "Network",
             Screen::ApplicationsDisk => "Disk",
+            Screen::ApplicationsNpu => "NPU",
         }
     }
 
-    const ALL: [Screen; 10] = [
+    const ALL: [Screen; 12] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
         Screen::Network,
         Screen::Disk,
+        Screen::Npu,
         Screen::ApplicationsSummary,
         Screen::ApplicationsCpu,
         Screen::ApplicationsMemory,
         Screen::ApplicationsNetwork,
         Screen::ApplicationsDisk,
+        Screen::ApplicationsNpu,
     ];
 
     /// Identifier on the command line of an elevated restart.
@@ -276,16 +298,23 @@ impl Screen {
             Screen::Memory => "memory",
             Screen::Network => "network",
             Screen::Disk => "disk",
+            Screen::Npu => "npu",
             Screen::ApplicationsSummary => "applications-summary",
             Screen::ApplicationsCpu => "applications-cpu",
             Screen::ApplicationsMemory => "applications-memory",
             Screen::ApplicationsNetwork => "applications-network",
             Screen::ApplicationsDisk => "applications-disk",
+            Screen::ApplicationsNpu => "applications-npu",
         }
     }
 
     fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// Whether the screen exists on this machine: NPU screens only with an NPU.
+    fn shown(self, has_npu: bool) -> bool {
+        has_npu || !matches!(self, Screen::Npu | Screen::ApplicationsNpu)
     }
 }
 
@@ -306,6 +335,9 @@ struct RootView {
     memory: Entity<MemoryView>,
     network: Entity<NetworkView>,
     disk: Entity<DiskView>,
+    npu: Entity<NpuView>,
+    /// The machine has an NPU: its tab and Applications page are shown.
+    has_npu: bool,
     applications: Entity<ApplicationsView>,
     elevated: bool,
     /// A UAC prompt for the elevated restart is open.
@@ -323,8 +355,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The CPU, RAM, Network and Disk tabs show the total load, memory in use,
-        // throughput and the busiest disk's active time from the charts' samples.
+        // The CPU, RAM, Network, Disk and NPU tabs show the total load, memory in
+        // use, throughput, the busiest disk's active time and the busiest NPU's
+        // utilization from the charts' samples.
         let cpu_data = DataProvider::global(cx).cpu.clone();
         cx.observe(&cpu_data, |_, _, cx| cx.notify()).detach();
         let memory_data = DataProvider::global(cx).memory.clone();
@@ -333,6 +366,9 @@ impl RootView {
         cx.observe(&network_data, |_, _, cx| cx.notify()).detach();
         let disk_data = DataProvider::global(cx).disk.clone();
         cx.observe(&disk_data, |_, _, cx| cx.notify()).detach();
+        let npu_data = DataProvider::global(cx).npu.clone();
+        let has_npu = npu_data.read(cx).present();
+        cx.observe(&npu_data, |_, _, cx| cx.notify()).detach();
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
             &applications,
@@ -355,6 +391,8 @@ impl RootView {
             memory: cx.new(MemoryView::new),
             network: cx.new(NetworkView::new),
             disk: cx.new(DiskView::new),
+            npu: cx.new(NpuView::new),
+            has_npu,
             applications,
             elevated: elevation::is_elevated(),
             relaunching: false,
@@ -362,6 +400,7 @@ impl RootView {
             handoff,
         };
         // Overview first, unless an elevated restart carries on from another screen.
+        let screen = screen.filter(|s| s.shown(has_npu));
         this.show(screen.unwrap_or(Screen::Overview), cx);
         this
     }
@@ -417,11 +456,13 @@ impl RootView {
             Screen::Memory => self.memory.clone().into_any_element(),
             Screen::Network => self.network.clone().into_any_element(),
             Screen::Disk => self.disk.clone().into_any_element(),
+            Screen::Npu => self.npu.clone().into_any_element(),
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
             | Screen::ApplicationsNetwork
-            | Screen::ApplicationsDisk => self.applications.clone().into_any_element(),
+            | Screen::ApplicationsDisk
+            | Screen::ApplicationsNpu => self.applications.clone().into_any_element(),
         }
     }
 
@@ -572,7 +613,7 @@ impl RootView {
     /// A live figure shown on an area's tab: the CPU tab's total load, the RAM
     /// tab's memory in use, the Network tab's throughput (bits per second, over
     /// the busiest physical link's share of its speed), the Disk tab's busiest disk's
-    /// active time.
+    /// active time, the NPU tab's busiest NPU's utilization.
     fn figure(&self, area: Area, cx: &App) -> Option<TabFigure> {
         match area {
             Area::Cpu => {
@@ -605,6 +646,13 @@ impl RootView {
                 Some(TabFigure {
                     text: format!("{active:.0}%"),
                     meter: active / 100.,
+                })
+            }
+            Area::Npu => {
+                let busiest = DataProvider::global(cx).npu.read(cx).usage()?.busiest()?;
+                Some(TabFigure {
+                    text: format!("{busiest:.0}%"),
+                    meter: busiest / 100.,
                 })
             }
             Area::Overview | Area::Applications => None,
@@ -690,6 +738,7 @@ impl RootView {
     ) -> Vec<impl IntoElement> {
         area.screens()
             .iter()
+            .filter(|s| s.shown(self.has_npu))
             .map(|&screen| {
                 segment((id, screen as usize), screen.label(), screen == self.screen)
                     .on_click(cx.listener(move |this, _, _, cx| this.show(screen, cx)))
@@ -717,11 +766,12 @@ impl Render for RootView {
             self.settings.is_some(),
         )
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
-        let tabs = div()
-            .h_full()
-            .flex()
-            .gap_0p5()
-            .children(Area::ALL.map(|area| self.tab(area, cx)));
+        let tabs = div().h_full().flex().gap_0p5().children(
+            Area::ALL
+                .into_iter()
+                .filter(|area| area.default_screen().shown(self.has_npu))
+                .map(|area| self.tab(area, cx)),
+        );
         div()
             .size_full()
             .flex()
@@ -751,5 +801,41 @@ impl Render for RootView {
                     .clone()
                     .map(|dialog| deferred(dialog).with_priority(3)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the toolbar and the Applications strip list on a machine with or
+    /// without an NPU.
+    fn listed(has_npu: bool) -> (Vec<Area>, Vec<Screen>) {
+        let areas = Area::ALL
+            .into_iter()
+            .filter(|area| area.default_screen().shown(has_npu))
+            .collect();
+        let screens = Area::Applications
+            .screens()
+            .iter()
+            .copied()
+            .filter(|s| s.shown(has_npu))
+            .collect();
+        (areas, screens)
+    }
+
+    #[test]
+    fn npu_screens_exist_only_with_an_npu() {
+        let (areas, screens) = listed(false);
+        assert!(!areas.contains(&Area::Npu));
+        assert!(!screens.contains(&Screen::ApplicationsNpu));
+        assert_eq!(areas.len(), Area::ALL.len() - 1);
+        // A restart onto an NPU screen opens Overview instead.
+        assert!(Screen::from_id("npu").is_some_and(|s| !s.shown(false)));
+
+        let (areas, screens) = listed(true);
+        assert!(areas.contains(&Area::Npu));
+        assert!(screens.contains(&Screen::ApplicationsNpu));
+        assert!(Screen::ALL.iter().all(|s| s.shown(true)));
     }
 }
