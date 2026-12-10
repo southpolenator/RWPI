@@ -1,7 +1,10 @@
-//! CPU page, "since clear": CPU use added up per application since the user
-//! cleared, including processes that started and exited in between.
+//! The period ("since clear") shared by the Summary, CPU and Network pages: its
+//! controls and status lines, and the CPU page's table over it, CPU use added up
+//! per application since the user cleared, including processes that started and
+//! exited in between.
 
 use std::cmp::Ordering;
+use std::time::Duration;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
 use rwpi_core::app_cpu::format_share;
@@ -9,14 +12,19 @@ use rwpi_core::cpu::format_count;
 use rwpi_core::cpu_period::{
     format_period, format_seconds, AppTotals, CpuPeriod, CpuTotals, ProcessTotals,
 };
+use rwpi_core::memory::format_bytes;
 
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
-    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
+    labeled_toggle, legend, process_label, process_row, small_header, small_row, table_rows,
+    AppIdentity, ApplicationsView, Column, ColumnSpec, Part, Period, PeriodView, ProcessIdentity,
+    Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
-    components::widgets::{heading, kv, muted},
+    components::{
+        tooltip,
+        widgets::{heading, kv, muted, segment, segmented},
+    },
     theme,
 };
 
@@ -110,7 +118,7 @@ impl TableSource for Source<'_> {
 
 /// The period, once it has two readings.
 fn period(view: &ApplicationsView) -> Option<&CpuPeriod> {
-    view.period_data.as_ref().map(|(period, _)| period)
+    view.period_data.as_ref().map(|p| &p.cpu)
 }
 
 pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
@@ -140,28 +148,92 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
+/// "Period: Last refresh / Since clear", and Clear while adding up; the same on
+/// every page that shows use over time.
+pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
+    let option = |period: Period, label: &'static str| {
+        segment(("period", period as usize), label, view.period == period)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_period(period, cx)))
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(labeled_toggle(
+            "Period",
+            [
+                option(Period::LastRefresh, "Last refresh"),
+                option(Period::SinceClear, "Since clear"),
+            ],
+        ))
+        .when(view.period == Period::SinceClear, |d| {
+            d.child(segmented([segment("clear", "Clear", false)
+                .tooltip(tooltip::text("Start adding up again from now"))
+                .on_click(cx.listener(|this, _, _, cx| this.clear(cx)))]))
+        })
+}
+
+/// When the period started, how long it is and what it saw; with `network`,
+/// also how much of it traffic was counted. Shared by every page showing it.
+pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
+    let Some(PeriodView {
+        cpu: p,
+        since,
+        network: traffic,
+    }) = &view.period_data
+    else {
+        return Vec::new();
+    };
+    let (started, exited) = p
+        .apps
+        .iter()
+        .fold((0, 0), |(s, e), app| (s + app.started, e + app.exited));
+    let since = rwpi_collectors::power::clock_time_of(*since)
+        .map_or_else(|| "the start".to_string(), |at| at.to_string());
+    let unseen = if view.elevated {
+        "while the Applications view was hidden"
+    } else {
+        "between two refreshes"
+    };
+    let mut lines = vec![muted(format!(
+        "Since {since} ({}): {} processes, {started} started and {exited} exited since. \
+         The period starts with the app, or at Clear; processes that started and \
+         exited {unseen} are not counted.",
+        format_period(p.measured),
+        p.processes.len(),
+    ))];
+    if let (true, Some(traffic)) = (network, traffic) {
+        let mut text = String::new();
+        // Counted less than the period, beyond the trace's start-up.
+        if traffic.covered + COVERAGE_SLACK < p.measured {
+            text.push_str(&format!(
+                "Traffic was counted for {} of the period: the trace runs only while \
+                 an Applications page shows it (Settings › Scanning). ",
+                format_period(traffic.covered)
+            ));
+        }
+        let unattributed = traffic.unattributed;
+        if !unattributed.is_empty() {
+            text.push_str(&format!(
+                "{} received and {} sent by processes that started and exited \
+                 unseen are in no application.",
+                format_bytes(unattributed.received),
+                format_bytes(unattributed.sent)
+            ));
+        }
+        if !text.is_empty() {
+            lines.push(muted(text));
+        }
+    }
+    lines
+}
+
+/// Traffic counted for less than the period by more than this is noted.
+const COVERAGE_SLACK: Duration = Duration::from_secs(5);
+
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
     let mut lines = vec![view.refresh_row(cx)];
-    if let Some((p, since)) = &view.period_data {
-        let (started, exited) = p
-            .apps
-            .iter()
-            .fold((0, 0), |(s, e), app| (s + app.started, e + app.exited));
-        let since = rwpi_collectors::power::clock_time_of(*since)
-            .map_or_else(|| "the start".to_string(), |at| at.to_string());
-        let unseen = if view.elevated {
-            "while this page was hidden"
-        } else {
-            "between two refreshes"
-        };
-        lines.push(muted(format!(
-            "Since {since} ({}): {} processes, {started} started and {exited} \
-             exited since. The period starts with the app, or at Clear; processes \
-             that started and exited {unseen} are not counted.",
-            format_period(p.measured),
-            p.processes.len(),
-        )));
-    }
+    lines.extend(self::lines(view, false));
     lines.push(legend(&[
         ("Kernel", KERNEL_COLOR),
         ("User mode", USER_COLOR),

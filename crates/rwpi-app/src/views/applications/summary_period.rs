@@ -1,0 +1,351 @@
+//! Summary page, "since clear": the applications seen during the period (exited
+//! ones included), RAM freed if closed from the latest memory scan (RAM in use is
+//! a state, not a use over time), CPU as the average over the period and,
+//! elevated, the data received and sent since the clear.
+
+use std::cmp::Ordering;
+
+use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
+use rwpi_core::app_cpu::format_share;
+use rwpi_core::apps::AppKind;
+use rwpi_core::cpu_period::{CpuPeriod, ProcessTotals};
+use rwpi_core::memory::format_bytes;
+use rwpi_core::network::{NetworkPeriod, Traffic};
+use rwpi_core::process_map::ProcessId;
+
+use super::summary::{
+    page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_NETWORK, COL_RAM, UNKNOWN,
+};
+use super::{
+    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
+    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
+    ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+};
+use crate::{
+    components::widgets::{heading, muted},
+    settings::Settings,
+};
+
+const AVERAGE_TOOLTIP: &str = "Average processor use since the clear, user mode and \
+                               kernel together: processor time used, divided by the \
+                               time measured.";
+const DATA_TOOLTIP: &str = "Data received and sent since the clear, TCP and UDP, \
+                            loopback included.";
+
+/// The process instance a period row describes.
+pub(super) fn instance(p: &ProcessTotals) -> ProcessId {
+    ProcessId {
+        pid: p.pid,
+        create_time: p.create_time,
+    }
+}
+
+/// The traffic of `processes` (indices into `period.processes`).
+pub(super) fn traffic_of(
+    period: &CpuPeriod,
+    network: &NetworkPeriod,
+    processes: &[usize],
+) -> Traffic {
+    let ids: Vec<ProcessId> = processes
+        .iter()
+        .map(|&i| instance(&period.processes[i]))
+        .collect();
+    network.sum(&ids)
+}
+
+fn total(t: Traffic) -> u64 {
+    t.received + t.sent
+}
+
+struct Source<'a> {
+    period: &'a CpuPeriod,
+    memory: Option<&'a MemoryData>,
+    /// Only where traffic is counted (elevated).
+    network: Option<&'a NetworkPeriod>,
+}
+
+impl Source<'_> {
+    fn app_freed(&self, i: usize) -> Option<u64> {
+        let app = &self.period.apps[i];
+        if app.ended() {
+            return None;
+        }
+        Some(self.memory?.app(&app.key)?.freed_if_closed())
+    }
+
+    fn process_freed(&self, i: usize) -> Option<u64> {
+        let p = &self.period.processes[i];
+        if p.exit.is_some() {
+            return None;
+        }
+        Some(self.memory?.process(instance(p))?.freed_if_ended())
+    }
+
+    fn traffic(&self, processes: &[usize]) -> u64 {
+        self.network
+            .map_or(0, |n| total(traffic_of(self.period, n, processes)))
+    }
+}
+
+impl TableSource for Source<'_> {
+    fn app_count(&self) -> usize {
+        self.period.apps.len()
+    }
+
+    fn app(&self, i: usize) -> AppIdentity<'_> {
+        (&self.period.apps[i]).into()
+    }
+
+    fn process(&self, i: usize) -> ProcessIdentity<'_> {
+        (&self.period.processes[i]).into()
+    }
+
+    fn compare_apps(&self, a: usize, b: usize, column: Column) -> Ordering {
+        let (x, y) = (&self.period.apps[a], &self.period.apps[b]);
+        match column {
+            Column::Processes => x.processes.len().cmp(&y.processes.len()),
+            Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
+            Column::Network => self.traffic(&x.processes).cmp(&self.traffic(&y.processes)),
+            _ => self.app_freed(a).cmp(&self.app_freed(b)),
+        }
+    }
+
+    fn compare_processes(&self, a: usize, b: usize, column: Column) -> Ordering {
+        let (x, y) = (&self.period.processes[a], &self.period.processes[b]);
+        match column {
+            Column::Cpu => x.totals.time().total_cmp(&y.totals.time()),
+            Column::Network => self.traffic(&[a]).cmp(&self.traffic(&[b])),
+            _ => self.process_freed(a).cmp(&self.process_freed(b)),
+        }
+    }
+}
+
+/// The period's traffic, if it is counted.
+fn network(view: &ApplicationsView) -> Option<&NetworkPeriod> {
+    view.period_data.as_ref()?.network.as_ref()
+}
+
+pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+    let source = Source {
+        period: &view.period_data.as_ref()?.cpu,
+        memory: view.memory.as_ref(),
+        network: network(view),
+    };
+    Some(table_rows(
+        &source,
+        view.filter,
+        sort,
+        &view.expanded,
+        selected,
+    ))
+}
+
+/// Header of the average CPU: in cores the unit is named once.
+fn average_label(view: &ApplicationsView) -> &'static str {
+    match view.values {
+        Values::Percent => "Avg CPU",
+        Values::Exact => "Avg CPU (cores)",
+    }
+}
+
+pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
+    use super::col;
+    let mut columns = vec![
+        col(Column::Processes, "Proc.", super::COL_PROCESSES),
+        col(Column::Freed, "RAM", COL_RAM).tip(super::memory::FREED_TOOLTIP),
+        col(Column::Cpu, average_label(view), COL_CPU).tip(AVERAGE_TOOLTIP),
+    ];
+    if network(view).is_some() {
+        columns.push(col(Column::Network, "Data", COL_NETWORK).tip(DATA_TOOLTIP));
+    }
+    columns
+}
+
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+    let mut lines = vec![view.refresh_row(cx)];
+    lines.extend(super::period::lines(view, network(view).is_some()));
+    lines.push(muted(format!(
+        "RAM: freed if closed, from the latest scan (\"{UNKNOWN}\": exited, or started \
+         since the scan). CPU: the average over the period.{}",
+        if network(view).is_some() {
+            " Data: received and sent since the clear."
+        } else {
+            ""
+        }
+    )));
+    lines.extend(super::summary::network_note(view));
+    if let Some(memory) = view
+        .memory
+        .as_ref()
+        .filter(|m| m.attribution.inaccessible_processes > 0)
+    {
+        lines.push(view.access_notice(&memory.attribution, cx));
+    }
+    lines
+}
+
+fn cells(row: Stateful<Div>, ram: String, cpu: String, data: Option<String>) -> Stateful<Div> {
+    row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
+        .children(data.map(|d| cell(COL_NETWORK, d).font_weight(FontWeight::SEMIBOLD)))
+}
+
+pub(super) fn row(
+    view: &ApplicationsView,
+    i: usize,
+    row: TableRow,
+    cx: &mut Context<ApplicationsView>,
+) -> Option<AnyElement> {
+    let period = &view.period_data.as_ref()?.cpu;
+    let memory = view.memory.as_ref();
+    let marks = cx.global::<Settings>().uncertainty_marks;
+    let units = Units::with(view, period.logical_processors);
+    let data = |processes: &[usize]| {
+        network(view).map(|n| format_bytes(total(traffic_of(period, n, processes))))
+    };
+    Some(match row {
+        TableRow::App(app) => {
+            let a = period.apps.get(app)?;
+            cells(
+                view.app_row(i, a.into(), cx),
+                ram_of_app(memory, &a.key, a.ended(), marks, units),
+                units.cpu(period.share(a.totals.time())),
+                data(&a.processes),
+            )
+            .into_any_element()
+        }
+        TableRow::Process { app, process } => {
+            let p = period.processes.get(process)?;
+            let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
+            cells(
+                row,
+                ram_of_process(memory, instance(p), p.exit.is_some(), units),
+                units.cpu(period.share(p.totals.time())),
+                data(&[process]),
+            )
+            .into_any_element()
+        }
+        TableRow::Exited { app } => {
+            let a = period.apps.get(app)?;
+            let exited: Vec<usize> = a
+                .processes
+                .iter()
+                .copied()
+                .filter(|&p| period.processes[p].exit.is_some())
+                .collect();
+            let images: Vec<&str> = exited
+                .iter()
+                .map(|&p| period.processes[p].name.as_str())
+                .collect();
+            let time: f64 = exited
+                .iter()
+                .map(|&p| period.processes[p].totals.time())
+                .sum();
+            cells(
+                exited_row(i, &images),
+                UNKNOWN.into(),
+                units.cpu(period.share(time)),
+                data(&exited),
+            )
+            .into_any_element()
+        }
+    })
+}
+
+pub(super) fn detail(
+    view: &ApplicationsView,
+    key: &str,
+    cx: &mut Context<ApplicationsView>,
+) -> Option<Div> {
+    let period = &view.period_data.as_ref()?.cpu;
+    let app = period.app(key)?;
+    let memory = view.memory.as_ref();
+    let marks = cx.global::<Settings>().uncertainty_marks;
+    let units = Units::with(view, period.logical_processors);
+    let network = network(view);
+
+    let mut processes: Vec<(usize, &ProcessTotals)> = app
+        .processes
+        .iter()
+        .map(|&i| (i, &period.processes[i]))
+        .collect();
+    processes.sort_by(|a, b| b.1.totals.time().total_cmp(&a.1.totals.time()));
+    let more_processes = processes.len().saturating_sub(DETAIL_PROCESSES);
+    let process_rows: Vec<Div> = processes
+        .iter()
+        .take(DETAIL_PROCESSES)
+        .map(|&(i, p)| {
+            small_row(
+                process_label(&p.into()),
+                [
+                    ram_of_process(memory, instance(p), p.exit.is_some(), units),
+                    units.cpu(period.share(p.totals.time())),
+                    network.map_or_else(
+                        || format_share(period.share(p.totals.kernel)),
+                        |n| format_bytes(total(traffic_of(period, n, &[i]))),
+                    ),
+                ],
+            )
+        })
+        .collect();
+    Some(
+        crate::components::widgets::panel()
+            .child(app_header(
+                &app.name,
+                app.kind,
+                app.processes.len(),
+                app.path.as_deref(),
+                &app.services,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_8()
+                    .child(big_number(
+                        "RAM freed if closed",
+                        ram_of_app(memory, &app.key, app.ended(), marks, units),
+                    ))
+                    .child(big_number(
+                        "Avg CPU",
+                        units.cpu_with_unit(period.share(app.totals.time())),
+                    ))
+                    .children(network.map(|n| {
+                        big_number(
+                            "Data",
+                            format_bytes(total(traffic_of(period, n, &app.processes))),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_6()
+                    .child(page_link("Memory details", Page::Memory, cx))
+                    .child(page_link("CPU and kernel time", Page::Cpu, cx))
+                    .child(page_link("Network", Page::Network, cx)),
+            )
+            .child(heading("Processes"))
+            .child(small_header(
+                "Process",
+                [
+                    "RAM",
+                    average_label(view),
+                    if network.is_some() {
+                        "Data"
+                    } else {
+                        "Avg kernel"
+                    },
+                ],
+            ))
+            .children(process_rows)
+            .when(more_processes > 0, |d| {
+                d.child(muted(format!("{more_processes} more processes")))
+            })
+            .when(app.kind == AppKind::Kernel, |d| {
+                d.child(muted(
+                    "The kernel's own memory (pools, drivers, file cache) is in no \
+                     process; see the RAM view.",
+                ))
+            }),
+    )
+}

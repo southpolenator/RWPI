@@ -10,9 +10,13 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use rwpi_collectors::elevation::{
     self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
 };
+use rwpi_core::network::format_bits_short;
 
 use crate::{
-    assets::{Assets, APPLICATIONS_ICON, CPU_ICON, MEMORY_ICON, OVERVIEW_ICON, SETTINGS_ICON},
+    assets::{
+        Assets, APPLICATIONS_ICON, CPU_ICON, MEMORY_ICON, NETWORK_ICON, OVERVIEW_ICON,
+        SETTINGS_ICON,
+    },
     components::{
         toolbar::{
             admin_indicator, area_tab, icon_button, spacer, toolbar, view_strip, views_group,
@@ -28,6 +32,7 @@ use crate::{
         applications::{ApplicationsView, Page, RestartElevated, ShowPage},
         cpu::CpuView,
         memory::MemoryView,
+        network::NetworkView,
         overview::OverviewView,
         settings::{Dismissed, SettingsDialog},
     },
@@ -117,17 +122,25 @@ enum Area {
     Overview,
     Cpu,
     Memory,
+    Network,
     Applications,
 }
 
 impl Area {
-    const ALL: [Area; 4] = [Area::Overview, Area::Cpu, Area::Memory, Area::Applications];
+    const ALL: [Area; 5] = [
+        Area::Overview,
+        Area::Cpu,
+        Area::Memory,
+        Area::Network,
+        Area::Applications,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Area::Overview => "Overview",
             Area::Cpu => "CPU",
             Area::Memory => "RAM",
+            Area::Network => "Network",
             Area::Applications => "Applications",
         }
     }
@@ -137,6 +150,7 @@ impl Area {
             Area::Overview => OVERVIEW_ICON,
             Area::Cpu => CPU_ICON,
             Area::Memory => MEMORY_ICON,
+            Area::Network => NETWORK_ICON,
             Area::Applications => APPLICATIONS_ICON,
         }
     }
@@ -144,11 +158,12 @@ impl Area {
     /// Drill-down views; empty for areas that are a single page.
     fn screens(self) -> &'static [Screen] {
         match self {
-            Area::Overview | Area::Cpu | Area::Memory => &[],
+            Area::Overview | Area::Cpu | Area::Memory | Area::Network => &[],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
                 Screen::ApplicationsCpu,
                 Screen::ApplicationsMemory,
+                Screen::ApplicationsNetwork,
             ],
         }
     }
@@ -158,6 +173,7 @@ impl Area {
             Area::Overview => Screen::Overview,
             Area::Cpu => Screen::Cpu,
             Area::Memory => Screen::Memory,
+            Area::Network => Screen::Network,
             Area::Applications => Screen::ApplicationsSummary,
         }
     }
@@ -168,9 +184,11 @@ enum Screen {
     Overview,
     Cpu,
     Memory,
+    Network,
     ApplicationsSummary,
     ApplicationsCpu,
     ApplicationsMemory,
+    ApplicationsNetwork,
 }
 
 impl Screen {
@@ -179,9 +197,11 @@ impl Screen {
             Screen::Overview => Area::Overview,
             Screen::Cpu => Area::Cpu,
             Screen::Memory => Area::Memory,
-            Screen::ApplicationsSummary | Screen::ApplicationsCpu | Screen::ApplicationsMemory => {
-                Area::Applications
-            }
+            Screen::Network => Area::Network,
+            Screen::ApplicationsSummary
+            | Screen::ApplicationsCpu
+            | Screen::ApplicationsMemory
+            | Screen::ApplicationsNetwork => Area::Applications,
         }
     }
 
@@ -191,7 +211,8 @@ impl Screen {
             Screen::ApplicationsSummary => Some(Page::Summary),
             Screen::ApplicationsCpu => Some(Page::Cpu),
             Screen::ApplicationsMemory => Some(Page::Memory),
-            Screen::Overview | Screen::Cpu | Screen::Memory => None,
+            Screen::ApplicationsNetwork => Some(Page::Network),
+            Screen::Overview | Screen::Cpu | Screen::Memory | Screen::Network => None,
         }
     }
 
@@ -200,6 +221,7 @@ impl Screen {
             Page::Summary => Screen::ApplicationsSummary,
             Page::Cpu => Screen::ApplicationsCpu,
             Page::Memory => Screen::ApplicationsMemory,
+            Page::Network => Screen::ApplicationsNetwork,
         }
     }
 
@@ -208,19 +230,23 @@ impl Screen {
             Screen::Overview => "Overview",
             Screen::Cpu => "CPU",
             Screen::Memory => "RAM",
+            Screen::Network => "Network",
             Screen::ApplicationsSummary => "Summary",
             Screen::ApplicationsCpu => "CPU",
             Screen::ApplicationsMemory => "Memory",
+            Screen::ApplicationsNetwork => "Network",
         }
     }
 
-    const ALL: [Screen; 6] = [
+    const ALL: [Screen; 8] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
+        Screen::Network,
         Screen::ApplicationsSummary,
         Screen::ApplicationsCpu,
         Screen::ApplicationsMemory,
+        Screen::ApplicationsNetwork,
     ];
 
     /// Identifier on the command line of an elevated restart.
@@ -229,9 +255,11 @@ impl Screen {
             Screen::Overview => "overview",
             Screen::Cpu => "cpu",
             Screen::Memory => "memory",
+            Screen::Network => "network",
             Screen::ApplicationsSummary => "applications-summary",
             Screen::ApplicationsCpu => "applications-cpu",
             Screen::ApplicationsMemory => "applications-memory",
+            Screen::ApplicationsNetwork => "applications-network",
         }
     }
 
@@ -255,6 +283,7 @@ struct RootView {
     overview: Entity<OverviewView>,
     cpu: Entity<CpuView>,
     memory: Entity<MemoryView>,
+    network: Entity<NetworkView>,
     applications: Entity<ApplicationsView>,
     elevated: bool,
     /// A UAC prompt for the elevated restart is open.
@@ -272,12 +301,14 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The CPU and RAM tabs show the total load and memory in use from the
-        // charts' samples.
+        // The CPU, RAM and Network tabs show the total load, memory in use and
+        // throughput from the charts' samples.
         let cpu_data = DataProvider::global(cx).cpu.clone();
         cx.observe(&cpu_data, |_, _, cx| cx.notify()).detach();
         let memory_data = DataProvider::global(cx).memory.clone();
         cx.observe(&memory_data, |_, _, cx| cx.notify()).detach();
+        let network_data = DataProvider::global(cx).network.clone();
+        cx.observe(&network_data, |_, _, cx| cx.notify()).detach();
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
             &applications,
@@ -298,6 +329,7 @@ impl RootView {
             overview: cx.new(|_| OverviewView::new()),
             cpu: cx.new(CpuView::new),
             memory: cx.new(MemoryView::new),
+            network: cx.new(NetworkView::new),
             applications,
             elevated: elevation::is_elevated(),
             relaunching: false,
@@ -324,6 +356,9 @@ impl RootView {
             .update(cx, |view, cx| view.set_active(screen == Screen::Memory, cx));
         self.cpu
             .update(cx, |view, cx| view.set_active(screen == Screen::Cpu, cx));
+        self.network.update(cx, |view, cx| {
+            view.set_active(screen == Screen::Network, cx)
+        });
         cx.notify();
     }
 
@@ -353,9 +388,11 @@ impl RootView {
             Screen::Overview => self.overview.clone().into_any_element(),
             Screen::Cpu => self.cpu.clone().into_any_element(),
             Screen::Memory => self.memory.clone().into_any_element(),
-            Screen::ApplicationsSummary | Screen::ApplicationsCpu | Screen::ApplicationsMemory => {
-                self.applications.clone().into_any_element()
-            }
+            Screen::Network => self.network.clone().into_any_element(),
+            Screen::ApplicationsSummary
+            | Screen::ApplicationsCpu
+            | Screen::ApplicationsMemory
+            | Screen::ApplicationsNetwork => self.applications.clone().into_any_element(),
         }
     }
 
@@ -442,6 +479,8 @@ impl RootView {
                             this.memory
                                 .update(cx, |view, cx| view.set_active(false, cx));
                             this.cpu.update(cx, |view, cx| view.set_active(false, cx));
+                            this.network
+                                .update(cx, |view, cx| view.set_active(false, cx));
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {
@@ -500,7 +539,8 @@ impl RootView {
     }
 
     /// A live figure shown on an area's tab: the CPU tab's total load, the RAM
-    /// tab's memory in use.
+    /// tab's memory in use, the Network tab's throughput (bits per second, over
+    /// the busiest physical link's share of its speed).
     fn figure(&self, area: Area, cx: &App) -> Option<TabFigure> {
         match area {
             Area::Cpu => {
@@ -519,6 +559,13 @@ impl RootView {
                 Some(TabFigure {
                     text: format!("{:.0}%", share * 100.),
                     meter: share as f32,
+                })
+            }
+            Area::Network => {
+                let usage = DataProvider::global(cx).network.read(cx).usage()?;
+                Some(TabFigure {
+                    text: format_bits_short(usage.total.total() * 8.),
+                    meter: usage.utilization.unwrap_or(0.) as f32,
                 })
             }
             Area::Overview | Area::Applications => None,

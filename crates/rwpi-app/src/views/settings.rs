@@ -127,13 +127,15 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System normal (1 s); Applications every 15 s, manual only on \
-                 battery."
+                "Defaults: System, CPU and Network normal (1 s); Applications every 15 s, \
+                 manual only on battery."
                     .to_owned(),
             ),
             Tab::Scanning => (
                 self.scanning_section(cx),
-                "Defaults: never recheck, size and contents, content breakdown on.".to_owned(),
+                "Defaults: never recheck, size and contents, content breakdown on, network \
+                 traffic counted always."
+                    .to_owned(),
             ),
             Tab::Display => {
                 let marks = Noticeable::default();
@@ -185,6 +187,19 @@ impl SettingsDialog {
                 "Processor counters are cheap to read. The charts are sampled even \
                  while the view is hidden (about 0.2 ms each time), so they show the \
                  app's whole history; speeds and process counts only while it is shown.",
+            ))
+            .child(heading("Network: update speed"))
+            .child(row(
+                "Update every",
+                self.choices(cx, "network-update", settings.network_update, |s, v| {
+                    s.network_update = v
+                }),
+            ))
+            .child(muted(
+                "Adapter counters are cheap to read. The charts are sampled even while \
+                 the view is hidden (well under a millisecond each time), so they show \
+                 the app's whole history; IP configuration is read again only when \
+                 Windows reports a change.",
             ))
             .child(heading("Applications: refresh"))
             .child(muted(
@@ -238,6 +253,21 @@ impl SettingsDialog {
                  and position, without reading it: more sharers are estimates (*), and \
                  unrelated memory of one size can count as shared. Without the content \
                  breakdown, private memory is not split into code, data and heap.",
+            ))
+            .child(heading("Applications: network traffic (administrator)"))
+            .child(row(
+                "Count traffic",
+                self.choices(cx, "network-trace", settings.network_trace, |s, v| {
+                    s.network_trace = v
+                }),
+            ))
+            .child(muted(
+                "Traffic per application comes from a kernel event trace, which only \
+                 administrators can start. Windows keeps no running total of it, so \
+                 \"Since clear\" includes only what the trace counted: always, or only \
+                 while an Applications page shows it. Measured: no visible cost with \
+                 ordinary traffic, at most ~32 ms of CPU per second under a flood of \
+                 small packets.",
             ))
     }
 

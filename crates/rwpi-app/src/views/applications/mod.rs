@@ -1,11 +1,14 @@
 //! Applications: what each application, service, Windows component and kernel
-//! group uses. Three pages share the table, kind filter, expanded rows and
-//! selection: Summary (RAM freed if closed, CPU), CPU and Memory.
+//! group uses. Four pages share the table, kind filter, expanded rows and
+//! selection: Summary (RAM freed if closed, CPU, network), CPU, Memory and Network.
 
 mod cpu;
 mod memory;
+mod network;
+mod network_period;
 mod period;
 mod summary;
+mod summary_period;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +27,7 @@ use rwpi_core::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
 use rwpi_core::apps::{service_name, AppKind, Service};
 use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
 use rwpi_core::cpu_period::CpuPeriod;
+use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::process_map::ProcessId;
 use rwpi_core::roles::MAIN_ROLE;
 
@@ -70,10 +74,11 @@ const RESTART_LINK: &str = "Restart as administrator";
 /// A page of the Applications view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// RAM freed if closed and CPU use, side by side.
+    /// RAM freed if closed, CPU and (elevated) network use, side by side.
     Summary,
     Cpu,
     Memory,
+    Network,
 }
 
 /// Emitted when the user asks to restart elevated; `RootView` owns the restart.
@@ -106,6 +111,17 @@ enum Column {
     CpuTime,
     Started,
     Exited,
+    /// Bytes received per second.
+    Received,
+    /// Bytes sent per second.
+    Sent,
+    /// Bytes received and sent per second.
+    Network,
+    Connections,
+    Listening,
+    Udp,
+    /// Bytes received and sent per second over a period.
+    Average,
 }
 
 /// Order of the applications table.
@@ -365,15 +381,18 @@ struct Parts {
     cpu: bool,
     /// CPU use since the period started (the app started, or Clear).
     period: bool,
+    /// Sockets and (elevated) traffic per process.
+    network: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 3] {
+    fn each(self) -> [(AppPart, bool); 4] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
             (AppPart::Memory, self.memory),
+            (AppPart::Network, self.network),
         ]
     }
 }
@@ -426,28 +445,53 @@ impl MemoryData {
 }
 
 /// What refreshes collect with page `shown` on screen (`None`: the view is
-/// hidden) and the CPU page set to `period`.
-fn needs(shown: Option<Page>, period: Period) -> Parts {
+/// hidden), the pages set to `period` and, with `elevated`, per-application
+/// traffic available (Summary shows network use only then: unelevated there are
+/// only sockets, and the Network page has nothing over a period).
+fn needs(shown: Option<Page>, period: Period, elevated: bool) -> Parts {
+    let since_clear = period == Period::SinceClear;
     match shown {
+        // RAM is a state, not a use over time: always the latest scan.
         Some(Page::Summary) => Parts {
             memory: true,
-            cpu: true,
-            period: false,
+            cpu: !since_clear,
+            network: elevated && !since_clear,
+            period: since_clear,
         },
         Some(Page::Cpu) => Parts {
-            memory: false,
-            cpu: period == Period::LastRefresh,
-            period: period == Period::SinceClear,
+            cpu: !since_clear,
+            period: since_clear,
+            ..Parts::default()
         },
         Some(Page::Memory) => Parts {
             memory: true,
+            ..Parts::default()
+        },
+        // The network sample is grouped by the CPU sample of its pass; the
+        // period's traffic comes with the CPU period.
+        Some(Page::Network) => Parts {
+            cpu: !since_clear,
+            network: !since_clear,
+            period: since_clear && elevated,
             ..Parts::default()
         },
         None => Parts::default(),
     }
 }
 
-/// What the CPU page's figures cover.
+/// Use over the period, as the pages show it.
+struct PeriodView {
+    cpu: CpuPeriod,
+    /// When the period started (FILETIME units).
+    since: u64,
+    /// Traffic per process instance; `None` where it is not counted (not
+    /// elevated, or the trace failed).
+    network: Option<NetworkPeriod>,
+}
+
+/// What the Summary, CPU and Network pages' figures cover; one choice for all
+/// of them (Memory shows the latest scan: RAM in use is a state, not a use over
+/// time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
     /// Since the refresh before: rates and shares now.
@@ -459,8 +503,10 @@ enum Period {
 pub struct ApplicationsView {
     memory: Option<MemoryData>,
     cpu: Option<Arc<AppsCpu>>,
-    /// CPU use since the period started, and when it started (FILETIME units).
-    period_data: Option<(CpuPeriod, u64)>,
+    /// Sockets and (elevated) traffic per process, grouped by `cpu` of its pass.
+    network: Option<Arc<AppsNetwork>>,
+    /// Use since the period started.
+    period_data: Option<PeriodView>,
     page: Page,
     /// The page on screen; `None` while the view is hidden.
     shown: Option<Page>,
@@ -479,7 +525,7 @@ pub struct ApplicationsView {
     mode: SharedMode,
     breakdown: Breakdown,
     /// Per page, in `Page` order.
-    sorts: [Sort; 3],
+    sorts: [Sort; 4],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -487,7 +533,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 3],
+    demands: [Option<Demand>; 4],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -511,6 +557,7 @@ impl ApplicationsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
+        let elevated = elevation::is_elevated();
         let data = DataProvider::global(cx).apps.clone();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
@@ -541,6 +588,7 @@ impl ApplicationsView {
         Self {
             memory: None,
             cpu: None,
+            network: None,
             period_data: None,
             page: Page::Summary,
             shown: None,
@@ -555,6 +603,12 @@ impl ApplicationsView {
                 Sort::by(Column::Freed),
                 Sort::by(Column::Cpu),
                 Sort::by(Column::Freed),
+                // Traffic, or sockets where traffic is not measured.
+                Sort::by(if elevated {
+                    Column::Network
+                } else {
+                    Column::Connections
+                }),
             ],
             period: Period::LastRefresh,
             data,
@@ -567,7 +621,7 @@ impl ApplicationsView {
             table_scroll: ScrollState::default(),
             table_scroll_x: ScrollState::default(),
             detail_scroll: ScrollState::default(),
-            elevated: elevation::is_elevated(),
+            elevated,
             values: Values::Exact,
             // Static; read once.
             usable_ram: rwpi_collectors::system::usable_memory()
@@ -592,7 +646,14 @@ impl ApplicationsView {
         }
         if let Some(part) = data.period().filter(|p| p.seq > seen) {
             let since = part.value.since;
-            self.period_data = Some((CpuPeriod::of(&part.value.cpu, since), since));
+            self.period_data = Some(PeriodView {
+                cpu: CpuPeriod::of(&part.value.cpu, since),
+                since,
+                network: part.value.network.clone(),
+            });
+        }
+        if let Some(part) = data.network().filter(|p| p.seq > seen) {
+            self.network = Some(part.value.clone());
         }
         if let Some(part) = data.memory().filter(|p| p.seq > seen) {
             self.memory = Some(MemoryData::new(part.value.clone()));
@@ -626,7 +687,7 @@ impl ApplicationsView {
     /// view is hidden.
     fn update_demands(&mut self, cx: &App) {
         let data = self.data.read(cx);
-        for (part, needed) in needs(self.shown, self.period).each() {
+        for (part, needed) in needs(self.shown, self.period, self.elevated).each() {
             let demand = &mut self.demands[part as usize];
             if needed != demand.is_some() {
                 *demand = needed.then(|| data.demand(part, self.schedule));
@@ -643,7 +704,8 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// Shows CPU use since the last refresh or since the period started.
+    /// Shows use since the last refresh or since the period started, on every page
+    /// but Memory.
     fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
         self.period = period;
         self.update_demands(cx);
@@ -676,6 +738,11 @@ impl ApplicationsView {
     /// one on; returns whether that changed.
     fn inspect(&self, key: Option<&str>, cx: &App) -> bool {
         self.data.read(cx).inspect(key)
+    }
+
+    /// The network data shown has traffic per process (elevated).
+    fn traffic(&self) -> bool {
+        self.network.as_ref().is_some_and(|n| n.traffic)
     }
 
     fn sort(&self) -> Sort {
@@ -820,7 +887,10 @@ impl ApplicationsView {
             .when(self.page == Page::Summary, |d| {
                 d.child(summary::controls(self, cx))
             })
-            .when(self.page == Page::Cpu, |d| d.child(cpu::controls(self, cx)))
+            // One period for every page showing use over time.
+            .when(self.page != Page::Memory, |d| {
+                d.child(period::controls(self, cx))
+            })
             .when(self.page == Page::Memory, |d| {
                 d.children(memory::controls(self, cx))
             })
@@ -828,12 +898,21 @@ impl ApplicationsView {
 
     /// A row of the shown page's table; `i` is its index.
     fn table_row(&self, i: usize, row: TableRow, cx: &mut Context<Self>) -> Option<AnyElement> {
-        match self.page {
-            Page::Summary => summary::row(self, i, row, cx),
-            Page::Cpu if self.period == Period::SinceClear => period::row(self, i, row, cx),
-            Page::Cpu => cpu::row(self, i, row, cx),
-            Page::Memory => memory::row(self, i, row, cx),
+        match (self.page, self.since_clear()) {
+            (Page::Summary, false) => summary::row(self, i, row, cx),
+            (Page::Summary, true) => summary_period::row(self, i, row, cx),
+            (Page::Cpu, false) => cpu::row(self, i, row, cx),
+            (Page::Cpu, true) => period::row(self, i, row, cx),
+            (Page::Memory, _) => memory::row(self, i, row, cx),
+            (Page::Network, false) => network::row(self, i, row, cx),
+            (Page::Network, true) => network_period::row(self, i, row, cx),
         }
+    }
+
+    /// The shown page shows use since the period started (every page but Memory
+    /// follows the one Period choice).
+    fn since_clear(&self) -> bool {
+        self.period == Period::SinceClear && self.page != Page::Memory
     }
 
     fn table(
@@ -979,21 +1058,32 @@ impl Render for ApplicationsView {
             .gap_3()
             .child(self.controls(cx));
 
+        let since_clear = self.since_clear();
+        // Traffic over a period is counted only elevated, and only by the trace.
+        let no_traffic = self
+            .period_data
+            .as_ref()
+            .is_some_and(|p| p.network.is_none());
+        if self.page == Page::Network && since_clear && (!self.elevated || no_traffic) {
+            return root.child(network_period::unavailable(self, cx));
+        }
         let sort = self.sort();
         let selected = self.selected.as_deref().filter(|_| self.selection_pinned);
-        let rows = match self.page {
-            Page::Summary => summary::rows(self, sort, selected),
-            Page::Cpu if self.period == Period::SinceClear => period::rows(self, sort, selected),
-            Page::Cpu => cpu::rows(self, sort, selected),
-            Page::Memory => memory::rows(self, sort, selected),
+        let rows = match (self.page, since_clear) {
+            (Page::Summary, false) => summary::rows(self, sort, selected),
+            (Page::Summary, true) => summary_period::rows(self, sort, selected),
+            (Page::Cpu, false) => cpu::rows(self, sort, selected),
+            (Page::Cpu, true) => period::rows(self, sort, selected),
+            (Page::Memory, _) => memory::rows(self, sort, selected),
+            (Page::Network, false) => network::rows(self, sort, selected),
+            (Page::Network, true) => network_period::rows(self, sort, selected),
         };
         let Some(Rows { rows, selected }) = rows else {
-            return root.child(muted(match self.page {
-                Page::Memory => "Scanning the working sets of all processes…",
-                Page::Cpu if self.period == Period::SinceClear => {
-                    "Measuring CPU use since the start…"
-                }
-                Page::Summary | Page::Cpu => "Measuring processor use…",
+            return root.child(muted(match (self.page, since_clear) {
+                (Page::Memory, _) => "Scanning the working sets of all processes…",
+                (_, true) => "Measuring use since the start…",
+                (Page::Network, false) => "Listing every process's connections…",
+                (Page::Summary | Page::Cpu, false) => "Measuring processor use…",
             }));
         };
         self.inspect(
@@ -1007,23 +1097,39 @@ impl Render for ApplicationsView {
         // lists applications by name until the memory scan arrives) is not kept.
         self.selection_pinned |= self.page != Page::Summary || self.memory.is_some();
 
-        let (status, columns, bar) = match self.page {
-            Page::Summary => (
+        let (status, columns, bar) = match (self.page, since_clear) {
+            (Page::Summary, false) => (
                 summary::status(self, cx),
-                summary::columns(self.values),
+                summary::columns(self.values, self.traffic()),
                 false,
             ),
-            Page::Cpu if self.period == Period::SinceClear => {
-                (period::status(self, cx), period::columns(), true)
-            }
-            Page::Cpu => (cpu::status(self, cx), cpu::columns(), true),
-            Page::Memory => (memory::status(self, cx), memory::columns(self.mode), true),
+            (Page::Summary, true) => (
+                summary_period::status(self, cx),
+                summary_period::columns(self),
+                false,
+            ),
+            (Page::Cpu, false) => (cpu::status(self, cx), cpu::columns(), true),
+            (Page::Cpu, true) => (period::status(self, cx), period::columns(), true),
+            (Page::Memory, _) => (memory::status(self, cx), memory::columns(self.mode), true),
+            (Page::Network, false) => (
+                network::status(self, cx),
+                network::columns(self.traffic()),
+                self.traffic(),
+            ),
+            (Page::Network, true) => (
+                network_period::status(self, cx),
+                network_period::columns(),
+                true,
+            ),
         };
-        let detail = selected.and_then(|key| match self.page {
-            Page::Summary => summary::detail(self, &key, cx),
-            Page::Cpu if self.period == Period::SinceClear => period::detail(self, &key, cx),
-            Page::Cpu => cpu::detail(self, &key, cx),
-            Page::Memory => memory::detail(self, &key, cx),
+        let detail = selected.and_then(|key| match (self.page, since_clear) {
+            (Page::Summary, false) => summary::detail(self, &key, cx),
+            (Page::Summary, true) => summary_period::detail(self, &key, cx),
+            (Page::Cpu, false) => cpu::detail(self, &key, cx),
+            (Page::Cpu, true) => period::detail(self, &key, cx),
+            (Page::Memory, _) => memory::detail(self, &key, cx),
+            (Page::Network, false) => network::detail(self, &key),
+            (Page::Network, true) => network_period::detail(self, &key),
         });
         root.children(status).child(
             div()
@@ -1688,19 +1794,48 @@ mod tests {
 
     #[test]
     fn refreshes_collect_what_the_shown_page_needs() {
-        let parts = |memory, cpu, period| Parts {
+        let parts = |memory, cpu, period, network| Parts {
             memory,
             cpu,
             period,
+            network,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;
-        assert_eq!(needs(Some(Page::Summary), last), parts(true, true, false));
-        assert_eq!(needs(Some(Page::Cpu), last), parts(false, true, false));
-        assert_eq!(needs(Some(Page::Cpu), since), parts(false, false, true));
-        assert_eq!(needs(Some(Page::Memory), since), parts(true, false, false));
+        let summary = |elevated| needs(Some(Page::Summary), last, elevated);
+        assert_eq!(summary(false), parts(true, true, false, false));
+        // Summary shows network use only where traffic is measured.
+        assert_eq!(summary(true), parts(true, true, false, true));
+        assert_eq!(
+            needs(Some(Page::Cpu), last, true),
+            parts(false, true, false, false)
+        );
+        assert_eq!(
+            needs(Some(Page::Cpu), since, false),
+            parts(false, false, true, false)
+        );
+        assert_eq!(
+            needs(Some(Page::Memory), since, true),
+            parts(true, false, false, false)
+        );
+        // Sockets are listed unelevated too; grouped by a CPU sample of the pass.
+        assert_eq!(
+            needs(Some(Page::Network), last, false),
+            parts(false, true, false, true)
+        );
+        // One period for Summary, CPU and Network; RAM stays the latest scan.
+        assert_eq!(
+            needs(Some(Page::Summary), since, true),
+            parts(true, false, true, false)
+        );
+        assert_eq!(
+            needs(Some(Page::Network), since, true),
+            parts(false, false, true, false)
+        );
+        // Unelevated there is no traffic over a period: the page only says so.
+        assert_eq!(needs(Some(Page::Network), since, false), Parts::default());
         // Hidden: nothing, whatever the period (it is a difference of readings).
-        assert_eq!(needs(None, since), Parts::default());
+        assert_eq!(needs(None, since, true), Parts::default());
     }
 
     #[test]

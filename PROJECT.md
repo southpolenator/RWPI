@@ -19,9 +19,10 @@ crates/
     src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
     src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
     src/hash.rs           FastMap: fast hasher for the page maps
-    src/history.rs        History: chart time series with gaps (RAM Usage, CPU)
+    src/history.rs        History: chart time series with gaps (RAM Usage, CPU, Network)
     src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
     src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
+    src/network.rs        adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
     src/process_map.rs    ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
   rwpi-collectors/      Windows data sources
     src/lib.rs            module list
@@ -31,23 +32,25 @@ crates/
     src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
     src/process.rs        system process list (NtQuerySystemInformation)
     src/app_cpu.rs        AppCpuCollector – per-process and per-thread CPU, thread names / start modules
+    src/app_network.rs    AppNetworkCollector – sockets and (elevated) traffic per process
     src/identity.rs       process identity: image path, description, services, window titles, command line
     src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
     src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
     src/pdh.rs            shared PDH query helpers
     src/exits.rs          ExitTracker – final counters of processes that exit between samples
-    src/etw.rs            process start/exit events from a real-time trace session (elevated)
-    src/disk.rs, network.rs, gpu.rs  (stubs)
+    src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process
+    src/network.rs        NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
+    src/disk.rs, gpu.rs   (stubs)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, apps.rs (data entities)
+    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, apps.rs (data entities)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, applications/ with summary, cpu (and period: since clear) and memory pages; processes, disk, network are stubs); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, network, applications/ with summary, cpu, memory and network pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period; processes, disk are stubs); settings dialog
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -80,8 +83,9 @@ collectors (worker thread per data kind) --channel--> data entity (cache) --obse
 
 Views never own collectors or sampler threads. `provider::DataProvider` (a GPUI
 global, started after `Settings`) holds one entity per kind of data: `CpuData`
-(loads, full samples), `MemoryData` (usage counters, snapshots) and `AppsData`
-(per-application CPU, CPU over the period, the memory scan). Each owns a worker
+(loads, full samples), `MemoryData` (usage counters, snapshots), `NetworkData`
+(throughput, full samples with adapter details) and `AppsData` (per-application
+CPU, CPU over the period, the memory scan, sockets and traffic). Each owns a worker
 thread with its collectors and caches the latest values (and the chart histories),
 so every consumer of a value shares one sample of it: the CPU view's chart and the
 CPU tab's total load are the same readings.
@@ -92,7 +96,8 @@ CPU tab's total load are the same readings.
   the interval (lazily, so asking is enough to get data), and not at all without
   demand. Dropping the demand withdraws it; a hidden view drops its demands. With no
   demand left, the worker sleeps and its collector releases what it holds
-  (`AppCpuCollector::pause` stops the trace session).
+  (`AppCpuCollector::pause` and `AppNetworkCollector::pause` stop their trace
+  sessions).
 - **Refresh and requests.** `Demand::refresh` samples a source once at once, whatever
   the schedule (the refresh buttons); a request (`AppsData::request`) does so
   without a demand (the period's first reading at startup).
@@ -124,11 +129,15 @@ CPU tab's total load are the same readings.
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
   "Windows Performance Insights".
 - Navigation is two-level.
-  The toolbar has one tab per area (Overview, CPU, RAM, Applications; later Disk,
-  …); RAM shows the System view. The app opens on Overview (an elevated restart
-  on the screen it was restarted from). Applications has three views: Summary (RAM freed
-  if closed and CPU per application), CPU and Memory; the other areas are single
-  pages (the strip under the toolbar costs height). Summary's "Values" switch
+  The toolbar has one tab per area (Overview, CPU, RAM, Network, Applications;
+  later Disk, …); RAM shows the System view. The app opens on Overview (an
+  elevated restart on the screen it was restarted from). Applications has four
+  views: Summary (RAM freed if closed, CPU and, elevated, network traffic per
+  application), CPU, Memory and Network; the other areas are single
+  pages (the strip under the toolbar costs height). Summary, CPU and Network
+  share one "Period" switch (Last refresh / Since clear, with Clear), in the same
+  place on each; Memory has none (RAM in use is a state, not a use over time, so
+  Summary's RAM column is the latest scan in both). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
   the unit in the column header) or as percentages (of the RAM Windows can use,
   `system::usable_memory`, and of all logical processors). A default selection
@@ -143,8 +152,11 @@ CPU tab's total load are the same readings.
   a title. The CPU tab shows the total load after its label (fixed width, so the
   tab does not move), from the CPU charts' samples, and the RAM tab memory in use
   as a share of the RAM Windows can use (as Task Manager), from the RAM Usage
-  chart's samples; each over a meter rising from the tab's underline to that share
-  of its height (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
+  chart's samples, and the Network tab the total throughput in bits per second
+  ("533K", `network::format_bits_short`) from the Network charts' samples; each
+  over a meter rising from the tab's underline to that share of its height (the
+  Network tab's: the busiest physical link's share of its speed)
+  (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
   unfilled share; both opaque and dark enough for `TEXT` on them on any tab
   background) (experimental: area tabs with live totals may replace the
   Overview page). Toolbar right: a shield +
@@ -220,6 +232,21 @@ view and collector follows these rules (the current mechanism is described under
   user; this one is limited to two events, its thread sleeps until events
   arrive, it stops when the page is hidden, and it costs under 10 % of the
   samples it serves (measured 3–9 %, see there).
+- Deliberate exception: elevated, a trace session counts bytes sent and received
+  per process as long as the app runs (see "Network data sources"): Windows has
+  no other per-process traffic figure and keeps no running total, so "Since
+  clear" would otherwise miss the time the pages were hidden. Its thread sleeps
+  until events arrive and nothing reads it while no page needs it. Measured in
+  RWPI: no visible cost with ordinary traffic, 6 ms of CPU per second at 2.6 GB/s
+  of loopback TCP and 32 ms/s under 194,000 UDP datagrams per second (the worst
+  case: one event per datagram), under the 50 ms/s limit set for it. Settings ›
+  Scanning › "Count traffic: Only while shown" stops it while no Applications page
+  shows network data or the period.
+- Deliberate exception: `NetworkData` demands the adapters' throughput as long as
+  the app runs, so the Network charts have the app's whole history and the
+  Network tab shows the throughput. It reads only the listed adapters' counters
+  (`GetIfEntry2`, ~0.6 ms for two adapters); measured on Overview, the app used
+  3.6 ms of CPU per second with it, as without.
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
@@ -405,6 +432,97 @@ Cost, release build (8 logical processors): opening the PDH query ~0.54 s, once,
 on the sampler thread; `cpu_info` ~0.1 ms, once; a sample ~0.4–2.5 ms (typically
 ~1 ms), loads and speeds only ~0.3 ms. With the view shown at the normal speed the app used
 ~15 ms of CPU per second, as on Overview.
+
+### Network data sources
+
+The Network view (single page, toolbar tab "Network") needs no elevation; the
+Applications › Network page lists sockets unelevated and traffic only elevated.
+
+| Data | Source |
+|------|--------|
+| Adapters: name, description, type, physical or virtual, link speeds, MAC, MTU, byte / packet / error / discard counters | `GetIfTable2` to list them (~2 ms, 56 rows on the development machine), then `GetIfEntry2` per listed adapter (~50–150 µs each) |
+| Which adapters are listed | connected (`IfOperStatusUp` and media connected), not a filter driver's row or loopback, and reported by `GetAdaptersAddresses`, as `ipconfig` lists them: `GetIfTable2` also has hidden ones (WAN Miniports report themselves up) and leftovers of removed devices |
+| IP configuration: IPv4 / IPv6 addresses, gateways, DNS servers and suffix, DHCP | `GetAdaptersAddresses` (~13–35 ms) |
+| When to list again | `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange` set a flag; an adapter that is gone or disconnected in `GetIfEntry2` does too |
+| Sockets and their owning process: TCP connections and listeners, UDP endpoints, IPv4 and IPv6 | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)`, `GetExtendedUdpTable(UDP_TABLE_OWNER_PID)` (~1 ms for ~150 sockets) |
+| Bytes sent and received per process (elevated) | real-time trace session (`etw.rs`, `NetworkEvents`) with `Microsoft-Windows-Kernel-Network`, keywords IPv4 and IPv6; events 10/26 (TCP sent), 11/27 (TCP received), 42/58 (UDP sent), 43/59 (UDP received). The provider has no manifest templates: every one of these events starts with the owning PID and the byte count (`%1`, `%2` of their messages), read at fixed offsets and added up per PID in the consumer callback, no queue |
+
+Throughput is computed between two readings of the counters, like the CPU loads:
+over the time since the previous sample, or over a fresh 200 ms span when that is
+shorter than 200 ms or longer than 10 s. The **total** is that of the physical
+adapters (or of all listed ones when none is physical): traffic through a
+virtual adapter (VPN, Hyper-V switch, Tailscale) also passes a physical one, so
+adding it would count it twice. The busiest link is the highest share of its
+link speed (the busier direction) any physical adapter used.
+
+The page has three boxes. **Throughput**: received and sent, the busiest link and
+the adapter count, and a chart of the total, received and sent stacked, in bits
+per second. Its scale is 1, 2 or 4 × 10ⁿ bits per second above the highest stack
+in view, at least 100 Kbps (`network::chart_scale`), so the quarter lines fall on
+round numbers and an idle link does not magnify noise; hovering marks the nearest
+sample as on the CPU charts. **Adapters**: a tile per listed adapter with its own
+chart on its own scale, tagged with its type ("Virtual" for virtual ones) and
+link speed. **Adapter details**: type, link speed, counters since the adapter
+started, MAC, MTU and the IP configuration (addresses one per line). The chart
+history is kept as for CPU and RAM (an hour, `NetworkHistory`; a point is ~90
+bytes plus 24 per adapter). Settings › Refresh › Network: update speed (as the
+System view's).
+
+**Applications › Network** lists the applications of the CPU sample taken in the
+same pass: the network sample is grouped by it (sockets and traffic carry PIDs,
+which `network::instance_of_pid` resolves to the running instance, or the latest
+exited one). A network part (`AppPart::Network`) is therefore always taken with a
+CPU sample; the trace session is started before that CPU sample, so the first
+traffic figures cover its moment, and the first sample after starting waits until
+the session has run 200 ms. Columns: total, received and sent per second
+(elevated), TCP connections, listening ports, UDP endpoints; the detail panel adds
+processes and up to 30 sockets (remote end, or local port; state; PID). Remote
+ends are shown as addresses: names would take a DNS lookup each. Unelevated, the
+page shows sockets only, with the "Restart as administrator" link; Summary shows a
+Network column only where traffic is measured (it demands the network part only
+when elevated). Traffic of PIDs not in the CPU sample (processes that started and
+exited between samples) is reported as unattributed; closed connections waiting
+out `TIME_WAIT` (PID 0) as owned by no process. Loopback traffic is in the trace's
+figures but not in the adapters' counters.
+
+**Over a period** ("Since clear", the Period switch shared with Summary and CPU):
+Windows keeps no running total of traffic per process, as it does for processor
+time, so `AppNetworkCollector` adds up what the trace counts
+(`network::NetworkPeriod`, per process instance) from the period's start (the
+app's start, or Clear, which resets it with the CPU period). Every drain of the
+trace feeds both the last-refresh rates and the period; PIDs are resolved by the
+CPU period's processes, which include those that exited during it. With
+Settings › Scanning › "Count traffic: Always" (the default) the session runs as
+long as the app does, so the period counts traffic while the pages are hidden;
+with "Only while shown" it stops (`pause`) and the period says for how much of
+it traffic was counted (`NetworkPeriod::covered`). The page then lists the
+period's applications (exited ones included) with data received, sent and in
+total and the average rate over the counted time; Summary's Network column
+becomes the data since the clear and its CPU column the average over the period.
+Unelevated, there is no traffic over a period: the Network page shows only a
+notice with the "Restart as administrator" link, and Summary says that network
+use per application needs administrator rights. Tested end to end, elevated:
+`app_network::imp::tests::period_counts_traffic_while_paused_only_when_always`.
+
+Cost, release build, unelevated, 2 listed adapters: a throughput reading ~0.6 ms
+(two `GetIfEntry2`), listing again ~13–35 ms on a change notification, a full
+sample the same plus nothing (addresses are cached). The app used ~9 ms of CPU per
+second with the Network view shown at the normal speed and ~10 ms on
+Applications › Network refreshing every 5 s (CPU sample plus sockets); Overview
+3.6 ms/s with and without the always-on throughput sampling.
+
+Cost of the trace session, release build, elevated, measured in a probe that
+holds the session as RWPI does, with traffic from a separate process:
+
+| Traffic | CPU in RWPI | Effect on the process doing it |
+|---|---|---|
+| Ordinary background (~30–40 KB/s), read every 15 s / every 1 s | ~0 / ~1 ms per second | none measurable |
+| Loopback TCP at 2.6 GB/s (39,000 sends/s) | 6.2 ms per second | 5 % less throughput, +3 % CPU |
+| Loopback UDP, 194,000 datagrams/s of 200 bytes | 32 ms per second | same throughput, +6 % CPU |
+
+Starting the session takes ~1 ms; buffers are 64 KB (~1,300 events each), up to
+64 of them; decoding is a fixed-offset read and a hash-map update per event. The
+trace counted the bytes moved exactly (sent and received, loopback included).
 
 ### Per-application attribution
 
@@ -648,9 +766,13 @@ at once, a 200 ms loop.
 
 #### CPU use over a period
 
-The CPU page's "Period" switch shows either the last refresh (rates, threads) or
-CPU use since the period started ("Since clear", `views/applications/period.rs`):
-when the app started, or when the user last clicked Clear. The process list's
+The "Period" switch, one choice shared by Summary, CPU and Network
+(`views/applications/period.rs`: controls and status lines), shows either the
+last refresh (rates, threads, sockets) or use since the period started ("Since
+clear"; Summary `summary_period.rs`, Network `network_period.rs`, CPU
+`period.rs`): when the app started, or when the user last clicked Clear, which
+restarts CPU and network together. Network traffic over the period is described
+under "Network data sources". The process list's
 counters are running totals, so a period is just the difference between its
 first reading and the latest one: no sampling in between. The view takes one CPU
 reading when the app starts (whatever is shown) and `AppCpuCollector` keeps it as
@@ -877,8 +999,8 @@ are from release builds; measure new collectors and views the same way.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System) and Applications (Summary, CPU,
-Memory) views with live data. Not yet: other collectors, `Store` wiring, Shared modules
+Overview (Windows version), CPU, RAM (System), Network and Applications (Summary,
+CPU, Memory, Network) views with live data. Not yet: other collectors, `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do

@@ -1,7 +1,8 @@
 //! Summary page: what closing each application would free in RAM, next to its
-//! processor use. Lists the applications of the latest CPU sample (taken every
-//! second or so); RAM comes from the latest memory scan, matched by application
-//! key and process ID.
+//! processor use and (elevated) network traffic. Lists the applications of the
+//! latest CPU sample (taken every refresh); RAM comes from the latest memory scan,
+//! matched by application key and process ID; network use from the network sample
+//! of the CPU sample's pass.
 
 use std::cmp::Ordering;
 
@@ -10,6 +11,7 @@ use rwpi_core::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu
 use rwpi_core::apps::AppKind;
 use rwpi_core::attribution::Noticeable;
 use rwpi_core::memory::format_bytes;
+use rwpi_core::network::{format_throughput, AppsNetwork};
 use rwpi_core::process_map::ProcessId;
 
 use super::{
@@ -24,13 +26,14 @@ use crate::{
     theme,
 };
 
-const COL_RAM: f32 = 104.;
-const COL_CPU: f32 = 104.;
+pub(super) const COL_RAM: f32 = 104.;
+pub(super) const COL_CPU: f32 = 104.;
+pub(super) const COL_NETWORK: f32 = 104.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
-const UNKNOWN: &str = "–";
+pub(super) const UNKNOWN: &str = "–";
 
-const CORES_TOOLTIP: &str = "Processor time per second over the last update, in \
+pub(super) const CORES_TOOLTIP: &str = "Processor time per second over the last update, in \
                              cores: 1 core is one logical processor busy all the \
                              time, user mode and kernel together.";
 
@@ -45,7 +48,7 @@ pub(super) enum Values {
 
 /// Formats amounts as `values` asks.
 #[derive(Debug, Clone, Copy)]
-struct Units {
+pub(super) struct Units {
     values: Values,
     /// RAM Windows can use, the base of RAM shares; bytes are shown without it.
     usable_ram: Option<u64>,
@@ -54,14 +57,19 @@ struct Units {
 
 impl Units {
     fn of(view: &ApplicationsView, cpu: &AppsCpu) -> Self {
+        Self::with(view, cpu.logical_processors)
+    }
+
+    /// The view's choice, with CPU shares of `logical_processors`.
+    pub(super) fn with(view: &ApplicationsView, logical_processors: usize) -> Self {
         Self {
             values: view.values,
             usable_ram: view.usable_ram,
-            logical_processors: cpu.logical_processors,
+            logical_processors,
         }
     }
 
-    fn ram(self, bytes: u64) -> String {
+    pub(super) fn ram(self, bytes: u64) -> String {
         match (self.values, self.usable_ram) {
             (Values::Percent, Some(total)) if total > 0 => {
                 format_share(bytes as f64 / total as f64)
@@ -71,7 +79,7 @@ impl Units {
     }
 
     /// `share` of all logical processors' time.
-    fn cpu(self, share: f64) -> String {
+    pub(super) fn cpu(self, share: f64) -> String {
         match self.values {
             Values::Percent => format_share(share),
             Values::Exact => format_cores(share * self.logical_processors as f64),
@@ -81,7 +89,7 @@ impl Units {
 
 impl Units {
     /// [`Units::cpu`] with its unit, for figures without a column header.
-    fn cpu_with_unit(self, share: f64) -> String {
+    pub(super) fn cpu_with_unit(self, share: f64) -> String {
         match self.values {
             Values::Percent => self.cpu(share),
             Values::Exact => format!("{} cores", self.cpu(share)),
@@ -90,7 +98,7 @@ impl Units {
 }
 
 /// Header of CPU figures: in cores the unit is named once, not in every row.
-fn units_label(values: Values) -> &'static str {
+pub(super) fn units_label(values: Values) -> &'static str {
     match values {
         Values::Exact => "CPU (cores)",
         Values::Percent => "CPU",
@@ -119,9 +127,18 @@ pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsVie
 struct Source<'a> {
     cpu: &'a AppsCpu,
     memory: Option<&'a MemoryData>,
+    /// Only with traffic per process (elevated).
+    network: Option<&'a AppsNetwork>,
 }
 
 impl Source<'_> {
+    /// Bytes received and sent per second by `processes`; 0 without traffic.
+    fn traffic(&self, processes: &[usize]) -> f64 {
+        self.network
+            .and_then(|n| super::network::use_of(self.cpu, n, processes).throughput)
+            .map_or(0., |t| t.total())
+    }
+
     fn app_freed(&self, app: usize) -> Option<u64> {
         let app = self.memory?.app(&self.cpu.apps[app].key)?;
         Some(app.freed_if_closed())
@@ -158,6 +175,9 @@ impl TableSource for Source<'_> {
                 .usage
                 .total()
                 .total_cmp(&self.cpu.apps[b].usage.total()),
+            Column::Network => self
+                .traffic(&self.cpu.apps[a].processes)
+                .total_cmp(&self.traffic(&self.cpu.apps[b].processes)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -168,15 +188,22 @@ impl TableSource for Source<'_> {
                 .usage
                 .total()
                 .total_cmp(&self.cpu.processes[b].usage.total()),
+            Column::Network => self.traffic(&[a]).total_cmp(&self.traffic(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
     }
+}
+
+/// The network data, if it has traffic per process.
+fn traffic_data(view: &ApplicationsView) -> Option<&AppsNetwork> {
+    view.network.as_deref().filter(|n| n.traffic)
 }
 
 pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
     let source = Source {
         cpu: view.cpu.as_ref()?,
         memory: view.memory.as_ref(),
+        network: traffic_data(view),
     };
     Some(table_rows(
         &source,
@@ -187,16 +214,34 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     ))
 }
 
-pub(super) fn columns(values: Values) -> Vec<ColumnSpec> {
+/// The columns; network only where traffic per process is measured (elevated).
+pub(super) fn columns(values: Values, traffic: bool) -> Vec<ColumnSpec> {
     use super::col;
-    vec![
+    let mut columns = vec![
         col(Column::Processes, "Proc.", super::COL_PROCESSES),
         col(Column::Freed, "RAM", COL_RAM).tip(super::memory::FREED_TOOLTIP),
         col(Column::Cpu, units_label(values), COL_CPU).tip(match values {
             Values::Exact => CORES_TOOLTIP,
             Values::Percent => super::cpu::CPU_TOOLTIP,
         }),
-    ]
+    ];
+    if traffic {
+        columns.push(
+            col(Column::Network, "Network", COL_NETWORK).tip(super::network::NETWORK_TOOLTIP),
+        );
+    }
+    columns
+}
+
+/// Unelevated: that network use per application needs administrator rights
+/// (Windows counts it for no one else).
+pub(super) fn network_note(view: &ApplicationsView) -> Option<Div> {
+    (!view.elevated).then(|| {
+        muted(
+            "Network use per application needs administrator rights: restart as \
+             administrator (the shield in the toolbar) to see it here.",
+        )
+    })
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
@@ -222,7 +267,14 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             rwpi_core::cpu_period::format_period(cpu.interval)
         )));
         lines.push(super::cpu::system_line(cpu));
+        if traffic_data(view).is_some() {
+            lines.push(muted(
+                "Network: data received and sent per second over the last update, in \
+                 bits per second.",
+            ));
+        }
     }
+    lines.extend(super::summary::network_note(view));
     if let Some(memory) = view
         .memory
         .as_ref()
@@ -243,6 +295,14 @@ pub(super) fn row(
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
     let units = Units::of(view, cpu);
+    // Bytes per second as bits per second, whatever the "Values" switch says:
+    // there is no meaningful whole to take a share of.
+    let network = |processes: &[usize]| {
+        traffic_data(view).map(|n| {
+            let t = super::network::use_of(cpu, n, processes).throughput;
+            format_throughput(t.unwrap_or_default().total())
+        })
+    };
     Some(match row {
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
@@ -251,6 +311,7 @@ pub(super) fn row(
                 view.app_row(i, app.into(), cx),
                 ram,
                 units.cpu(app.usage.total()),
+                network(&app.processes),
             )
             .into_any_element()
         }
@@ -261,15 +322,24 @@ pub(super) fn row(
                 row,
                 process_ram(memory, p, units),
                 units.cpu(p.usage.total()),
+                network(&[process]),
             )
             .into_any_element()
         }
         TableRow::Exited { app } => {
-            let (images, usage) = super::cpu::exited_of(cpu, cpu.apps.get(app)?);
+            let app = cpu.apps.get(app)?;
+            let (images, usage) = super::cpu::exited_of(cpu, app);
+            let exited: Vec<usize> = app
+                .processes
+                .iter()
+                .copied()
+                .filter(|&p| cpu.processes[p].exit.is_some())
+                .collect();
             cells(
                 exited_row(i, &images),
                 UNKNOWN.into(),
                 units.cpu(usage.total()),
+                network(&exited),
             )
             .into_any_element()
         }
@@ -284,9 +354,20 @@ fn app_ram(
     marks: Option<Noticeable>,
     units: Units,
 ) -> String {
+    ram_of_app(memory, &app.key, app.exited, marks, units)
+}
+
+/// "Freed if closed" of the application with `key`; see [`app_ram`].
+pub(super) fn ram_of_app(
+    memory: Option<&MemoryData>,
+    key: &str,
+    ended: bool,
+    marks: Option<Noticeable>,
+    units: Units,
+) -> String {
     memory
-        .filter(|_| !app.exited)
-        .and_then(|m| m.app(&app.key))
+        .filter(|_| !ended)
+        .and_then(|m| m.app(key))
         .map_or_else(
             || UNKNOWN.to_string(),
             |app| super::memory::freed_as(app, marks, |bytes| units.ram(bytes)),
@@ -304,22 +385,33 @@ fn instance(p: &ProcessCpu) -> ProcessId {
 /// What ending only `p` frees, from the latest memory scan; "–" as for
 /// applications.
 fn process_ram(memory: Option<&MemoryData>, p: &ProcessCpu, units: Units) -> String {
+    ram_of_process(memory, instance(p), p.exit.is_some(), units)
+}
+
+/// What ending only process `id` frees; see [`process_ram`].
+pub(super) fn ram_of_process(
+    memory: Option<&MemoryData>,
+    id: ProcessId,
+    exited: bool,
+    units: Units,
+) -> String {
     memory
-        .filter(|_| p.exit.is_none())
-        .and_then(|m| m.process(instance(p)))
+        .filter(|_| !exited)
+        .and_then(|m| m.process(id))
         .map_or_else(
             || UNKNOWN.to_string(),
             |p| super::memory::process_freed_as(p, |bytes| units.ram(bytes)),
         )
 }
 
-fn cells(row: Stateful<Div>, ram: String, cpu: String) -> Stateful<Div> {
+fn cells(row: Stateful<Div>, ram: String, cpu: String, network: Option<String>) -> Stateful<Div> {
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
+        .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
 }
 
 /// A link to another page, for the selected application.
-fn page_link(
+pub(super) fn page_link(
     label: &'static str,
     page: Page,
     cx: &mut Context<ApplicationsView>,
@@ -379,14 +471,19 @@ pub(super) fn detail(
                         "RAM freed if closed",
                         app_ram(memory, app, marks, units),
                     ))
-                    .child(big_number("CPU", units.cpu_with_unit(app.usage.total()))),
+                    .child(big_number("CPU", units.cpu_with_unit(app.usage.total())))
+                    .children(traffic_data(view).map(|n| {
+                        let t = super::network::use_of(cpu, n, &app.processes).throughput;
+                        big_number("Network", format_throughput(t.unwrap_or_default().total()))
+                    })),
             )
             .child(
                 div()
                     .flex()
                     .gap_6()
                     .child(page_link("Memory details", Page::Memory, cx))
-                    .child(page_link("CPU and kernel time", Page::Cpu, cx)),
+                    .child(page_link("CPU and kernel time", Page::Cpu, cx))
+                    .child(page_link("Network", Page::Network, cx)),
             )
             .child(heading("Processes"))
             .child(small_header(

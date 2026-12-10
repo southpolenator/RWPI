@@ -33,22 +33,22 @@ use crate::{
 
 /// Time per pixel of the charts: the fastest update speed, so the scale stays the
 /// same whatever speed is set.
-const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
-const CHART_HEIGHT: f32 = 140.;
+pub(super) const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
+pub(super) const CHART_HEIGHT: f32 = 140.;
 /// Height of a chart's header line: title, and the legend if it fits beside it.
-const HEADER_HEIGHT: f32 = 20.;
+pub(super) const HEADER_HEIGHT: f32 = 20.;
 /// Width of the y-axis labels ("100%").
 const Y_LABEL_WIDTH: f32 = 36.;
 /// A logical processor's tile, and the height of its chart.
-const TILE_WIDTH: f32 = 176.;
-const TILE_CHART_HEIGHT: f32 = 44.;
+pub(super) const TILE_WIDTH: f32 = 176.;
+pub(super) const TILE_CHART_HEIGHT: f32 = 44.;
 /// Space between a tile's chart and its hover tooltip, below it.
 const TILE_TOOLTIP_GAP: f32 = 6.;
 /// Charts take integers: loads are drawn in hundredths of a percent.
 const SCALE: f32 = 100.;
 const CHART_MAX: u64 = 100 * SCALE as u64;
 /// Width of an entry in the processor details.
-const DETAIL_WIDTH: f32 = 340.;
+pub(super) const DETAIL_WIDTH: f32 = 340.;
 
 const USER_COLOR: u32 = theme::SERIES[0];
 const KERNEL_COLOR: u32 = theme::SERIES[1];
@@ -227,7 +227,7 @@ fn track_hover(
 
 /// A vertical line marking the hovered sample, `from_right` pixels from the
 /// chart's right edge.
-fn marker(from_right: f32) -> Div {
+pub(super) fn marker(from_right: f32) -> Div {
     div()
         .absolute()
         .top_0()
@@ -242,9 +242,9 @@ fn from_right(p: &CpuUsePoint, latest: Instant) -> f32 {
     latest.saturating_duration_since(p.at).as_secs_f32() / CHART_PER_PX.as_secs_f32()
 }
 
-/// The frame of a hover tooltip: the sample's time over `entries`.
-fn tooltip_box(p: &CpuUsePoint, title: Option<String>, entries: Vec<Div>) -> Div {
-    let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(p.at));
+/// The frame of a hover tooltip: the time of the sample taken `at` over `entries`.
+pub(super) fn tooltip_box(at: Instant, title: Option<String>, entries: Vec<Div>) -> Div {
+    let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(at));
     let heading = match title {
         Some(title) => format!("{title} · {}", time.with_millis()),
         None => time.with_millis(),
@@ -310,7 +310,7 @@ fn percent(value: f32) -> String {
 }
 
 /// A key figure: small label over a large value.
-fn stat(label: &'static str, value: String) -> Div {
+pub(super) fn stat(label: &'static str, value: String) -> Div {
     div().flex().flex_col().gap_0p5().child(muted(label)).child(
         div()
             .text_xl()
@@ -351,7 +351,7 @@ fn chart_values(load: Load) -> [u64; 2] {
 const COLORS: [Option<u32>; 2] = [Some(KERNEL_COLOR), Some(USER_COLOR)];
 
 /// A series' swatch, label and value, aligned on the text's baseline.
-fn legend_entry(label: &'static str, key: Option<Div>, value: String) -> Div {
+pub(super) fn legend_entry(label: &'static str, key: Option<Div>, value: String) -> Div {
     div()
         .flex()
         .items_baseline()
@@ -563,7 +563,7 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
 /// chart's right edge: on the left, unless the chart is known to have more room on
 /// the right.
 fn chart_tooltip(p: &CpuUsePoint, from_right: f32, chart_width: Option<Pixels>) -> Div {
-    let tooltip = tooltip_box(p, None, point_entries(p.total, p.mhz, true))
+    let tooltip = tooltip_box(p.at, None, point_entries(p.total, p.mhz, true))
         .absolute()
         .top_1();
     match chart_width.map(f32::from) {
@@ -651,7 +651,7 @@ fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>
                 let processor = point.processors.get(i).copied().unwrap_or_default();
                 let entries = point_entries(processor.load, processor.mhz.map(f64::from), true);
                 chart.child(marker(from_right)).children(tile_tooltip(
-                    tooltip_box(point, Some(label.clone()), entries),
+                    tooltip_box(point.at, Some(label.clone()), entries),
                     &bounds,
                     from_right,
                 ))
@@ -693,7 +693,11 @@ fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>
 /// A tile chart's hover tooltip, centred under the marker `from_right` pixels from
 /// the chart's right edge. Deferred, so it draws over the neighbouring tiles, and
 /// kept inside the window; `None` until the chart has been painted.
-fn tile_tooltip(content: Div, bounds: &ChartBounds, from_right: f32) -> Option<AnyElement> {
+pub(super) fn tile_tooltip(
+    content: Div,
+    bounds: &ChartBounds,
+    from_right: f32,
+) -> Option<AnyElement> {
     let painted = bounds.bounds()?;
     let at = point(
         painted.right() - px(from_right),
@@ -722,7 +726,7 @@ fn socket_label(index: usize, name: Option<&str>) -> Div {
 }
 
 /// A horizontal line above a group, setting it apart from the one before.
-fn separated(group: Div) -> Div {
+pub(super) fn separated(group: Div) -> Div {
     group.pt_3().border_t_1().border_color(rgb(theme::BORDER))
 }
 
@@ -798,7 +802,7 @@ fn processor_tile(
 }
 
 /// A label and value, sized to sit in columns.
-fn detail(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
+pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
     div()
         .w(px(DETAIL_WIDTH))
         .flex()

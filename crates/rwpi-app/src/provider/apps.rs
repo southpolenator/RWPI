@@ -1,31 +1,39 @@
 //! Per-application data: CPU use since the previous sample, CPU use over a period
-//! (since the app started or the user cleared), and the memory scan with "freed if
-//! closed". One worker takes them all, the CPU sample first (cheap; it ends the
-//! interval) and then the scan, so parts taken in one pass describe the same moment.
+//! (since the app started or the user cleared), the memory scan with "freed if
+//! closed", and sockets and traffic per process. One worker takes them all, the CPU
+//! sample first (cheap; it ends the interval, and the network sample is grouped by
+//! it), then the network sample and the scan, so parts taken in one pass describe
+//! the same moment.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
 use rwpi_collectors::app_cpu::AppCpuCollector;
+use rwpi_collectors::app_network::AppNetworkCollector;
 use rwpi_collectors::working_set::{ScanDetail, WorkingSetCollector};
 use rwpi_core::app_cpu::AppsCpu;
 use rwpi_core::attribution::{attribute, Attribution};
+use rwpi_core::network::{AppsNetwork, NetworkPeriod};
 use rwpi_core::process_map::ProcessMap;
 
 use super::channel;
 use super::worker::{self, Demand, Pass, Schedule, Worker};
-use crate::settings::Settings;
+use crate::settings::{NetworkTrace, Settings};
 
 /// A part of the per-application data, sampled on its own schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPart {
     /// CPU use since the previous CPU sample.
     Cpu = 0,
-    /// CPU use since the period started; every such sample is a CPU sample too.
+    /// CPU use and (elevated) traffic since the period started; every such sample
+    /// is a CPU sample too.
     Period = 1,
     /// The working-set scan.
     Memory = 2,
+    /// Sockets and (elevated) traffic per process; every such sample is a CPU
+    /// sample too, whose process list it is grouped by.
+    Network = 3,
 }
 
 /// Data of one part, from pass `seq`.
@@ -55,10 +63,13 @@ impl<T> Clone for Part<T> {
     }
 }
 
-/// CPU use over the period, and its start (FILETIME units).
-pub struct PeriodCpu {
+/// Use over the period, and its start (FILETIME units).
+pub struct PeriodData {
     pub cpu: AppsCpu,
     pub since: u64,
+    /// Traffic per process instance; `None` where it is not counted (not
+    /// elevated).
+    pub network: Option<NetworkPeriod>,
 }
 
 /// Set by the UI, read by the worker before each pass.
@@ -70,12 +81,15 @@ struct Options {
     inspect: Option<String>,
     recheck: Option<Duration>,
     detail: ScanDetail,
+    /// Count network traffic as long as the app runs, not only while shown.
+    network_always: bool,
 }
 
 impl Options {
     fn scan_settings(&mut self, settings: &Settings) {
         self.recheck = settings.recheck.every();
         self.detail = settings.scan_detail();
+        self.network_always = settings.network_trace == NetworkTrace::Always;
     }
 }
 
@@ -89,6 +103,7 @@ struct Collectors {
     map: ProcessMap,
     cpu: AppCpuCollector,
     memory: Option<WorkingSetCollector>,
+    network: AppNetworkCollector,
 }
 
 /// One pass: what was asked for at the time.
@@ -96,8 +111,9 @@ struct Reading {
     taken: Instant,
     cpu: Option<AppsCpu>,
     /// `None` when not asked for or the period has a single reading yet.
-    period: Option<PeriodCpu>,
+    period: Option<PeriodData>,
     memory: Option<Attribution>,
+    network: Option<AppsNetwork>,
     /// The period was started afresh.
     reset: bool,
 }
@@ -106,8 +122,9 @@ pub struct AppsData {
     worker: Worker,
     options: Arc<Mutex<Options>>,
     cpu: Option<Part<AppsCpu>>,
-    period: Option<Part<PeriodCpu>>,
+    period: Option<Part<PeriodData>>,
     memory: Option<Part<Attribution>>,
+    network: Option<Part<AppsNetwork>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -124,16 +141,20 @@ impl AppsData {
         let (tx, rx) = channel::channel();
         let worker = worker::spawn(
             "applications",
-            3,
+            4,
             || {
                 Ok(Collectors {
                     cpu: AppCpuCollector::new()?,
                     map: ProcessMap::new(),
                     memory: None,
+                    network: AppNetworkCollector::new(),
                 })
             },
             move |collectors, pass| collect(collectors, pass, &shared),
-            |collectors| collectors.cpu.pause(),
+            |collectors| {
+                collectors.cpu.pause();
+                collectors.network.pause();
+            },
             tx,
         );
         // The period starts with the app: its first reading is taken now, whatever
@@ -162,6 +183,7 @@ impl AppsData {
             cpu: None,
             period: None,
             memory: None,
+            network: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -187,6 +209,9 @@ impl AppsData {
         }
         if let Some(memory) = reading.memory {
             self.memory = Some(Part::new(memory, taken, seq));
+        }
+        if let Some(network) = reading.network {
+            self.network = Some(Part::new(network, taken, seq));
         }
     }
 
@@ -223,8 +248,12 @@ impl AppsData {
         self.cpu.as_ref()
     }
 
-    pub fn period(&self) -> Option<&Part<PeriodCpu>> {
+    pub fn period(&self) -> Option<&Part<PeriodData>> {
         self.period.as_ref()
+    }
+
+    pub fn network(&self) -> Option<&Part<AppsNetwork>> {
+        self.network.as_ref()
     }
 
     pub fn memory(&self) -> Option<&Part<Attribution>> {
@@ -254,7 +283,18 @@ fn collect(
     };
     let wants_cpu = pass.due.contains(AppPart::Cpu as usize);
     let wants_period = pass.due.contains(AppPart::Period as usize);
-    let cpu = if wants_cpu || wants_period || reset {
+    let wants_network = pass.due.contains(AppPart::Network as usize);
+    collectors.network.set_always(options.network_always);
+    if wants_network || wants_period {
+        // Traffic is counted from here on, so it covers the CPU sample's moment.
+        collectors.network.prepare();
+    } else if !pass.demanded.contains(AppPart::Network as usize)
+        && !pass.demanded.contains(AppPart::Period as usize)
+    {
+        // Unless it counts always.
+        collectors.network.pause();
+    }
+    let cpu = if wants_cpu || wants_period || wants_network || reset {
         pass.also.insert(AppPart::Cpu as usize);
         Some(
             collectors
@@ -272,14 +312,24 @@ fn collect(
     };
     if reset {
         collectors.cpu.reset_period();
+        collectors.network.reset_period();
         // The period has one reading now; whoever shows it needs a second.
         pass.invalidated.insert(AppPart::Period as usize);
     }
+    // Grouped by the CPU sample just taken: the same processes, the same moment.
+    let network = match (&cpu, wants_network) {
+        (Some(cpu), true) => Some(collectors.network.sample(cpu)?),
+        _ => None,
+    };
     let period = if wants_period && !reset {
-        collectors
-            .cpu
-            .period(&mut collectors.map)
-            .map(|(cpu, since)| PeriodCpu { cpu, since })
+        let cpu_period = collectors.cpu.period(&mut collectors.map);
+        cpu_period.map(|(cpu, since)| PeriodData {
+            // Resolved by the period's processes, which include those that
+            // exited during it.
+            network: collectors.network.period(&cpu),
+            cpu,
+            since,
+        })
     } else {
         None
     };
@@ -300,6 +350,7 @@ fn collect(
         cpu,
         period,
         memory,
+        network,
         reset,
     })
 }

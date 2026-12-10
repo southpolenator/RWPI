@@ -15,15 +15,14 @@ use rwpi_core::cpu::format_count;
 use rwpi_core::cpu_period::format_period;
 
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
-    labeled_toggle, legend, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, Part, Period, ProcessIdentity, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::{
         tooltip,
-        widgets::{heading, kv, muted, segment, segmented},
+        widgets::{heading, kv, muted},
     },
     theme,
 };
@@ -125,30 +124,6 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
         col(Column::Io, "I/O/s", COL_COUNT).tip(IO_TOOLTIP),
         col(Column::CpuTime, "CPU time", COL_TIME).tip(TIME_TOOLTIP),
     ]
-}
-
-/// "Period: Last refresh / Since clear", and Clear while adding up.
-pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
-    let option = |period: Period, label: &'static str| {
-        segment(("period", period as usize), label, view.period == period)
-            .on_click(cx.listener(move |this, _, _, cx| this.set_period(period, cx)))
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(labeled_toggle(
-            "Period",
-            [
-                option(Period::LastRefresh, "Last refresh"),
-                option(Period::SinceClear, "Since clear"),
-            ],
-        ))
-        .when(view.period == Period::SinceClear, |d| {
-            d.child(segmented([segment("clear", "Clear", false)
-                .tooltip(tooltip::text("Start adding up again from now"))
-                .on_click(cx.listener(|this, _, _, cx| this.clear(cx)))]))
-        })
 }
 
 /// How busy the processors were and how much of it no process was charged for.
