@@ -436,8 +436,8 @@ impl Default for Settings {
             bluetooth_update: UpdateSpeed::Normal,
             power_update: UpdateSpeed::Normal,
             toolbar_position: ToolbarPosition::Top,
-            toolbar_buttons: ToolbarButtons::Text,
-            toolbar_usage: ToolbarUsage::SameLine,
+            toolbar_buttons: ToolbarButtons::ShortText,
+            toolbar_usage: ToolbarUsage::NextLine,
         }
     }
 }

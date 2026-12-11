@@ -180,7 +180,7 @@ impl SettingsDialog {
                         .child(self.toolbar_section(cx))
                         .child(self.uncertainty_section(cx)),
                     format!(
-                        "Defaults: toolbar at the top, icon + text, usage on the same line; \
+                        "Defaults: toolbar at the top, icon + short text, usage on the next line; \
                          marks on, {}% and {} MiB.",
                         marks.fraction * 100.,
                         marks.min_bytes / MIB

@@ -221,11 +221,11 @@ CPU tab's total load are the same readings.
   `components::toolbar::Layout`), so it can take less room: **position** top
   (default), left, right or bottom (the views strip and pop-up sit between
   toolbar and page: a row under or over a horizontal toolbar, a column beside a
-  vertical one, level with the area's tab); **buttons** icon + text (default),
-  icon + short text (`Area::short_label`, at most four letters: "Net", "Apps"),
+  vertical one, level with the area's tab); **buttons** icon + text,
+  icon + short text (default; `Area::short_label`, at most four letters: "Net", "Apps"),
   text under the icon, or icon only (the shortened names in the tab's tooltip;
   the administrator indicator follows); **usage** (the live figure) on the same
-  line (default, as above), on a line of its own under the name (the meter
+  line (as above), on a line of its own under the name (default; the meter
   fills from the left), as the tab's background only (the meter fills the
   whole tab from the bottom, the figure in the tooltip), or off. A tab with a
   views pop-up (Applications) gets no tooltip: the pop-up shows instead. When
