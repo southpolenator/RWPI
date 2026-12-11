@@ -1,9 +1,8 @@
 //! Application bootstrap: GPUI app and main window.
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, relative, rgb, size, Anchor, AnyElement, App,
-    Bounds, Context, Div, Entity, Focusable, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
+    Focusable, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -22,14 +21,14 @@ use crate::{
     },
     components::{
         toolbar::{
-            admin_indicator, area_tab, icon_button, spacer, toolbar, view_strip, views_group,
-            TabFigure, TAB_UNDERLINE,
+            admin_indicator, area_tab, controls, icon_button, place_views, spacer, tab_list,
+            toolbar, view_strip, views_group, AreaTab, Layout, TabFigure,
         },
         widgets::segment,
     },
     provider::{DataProvider, Present},
     restore::{Placement, Restore},
-    settings::Settings,
+    settings::{Settings, ToolbarPosition},
     theme,
     views::{
         applications::{ApplicationsView, Page, RestartElevated, ShowPage},
@@ -166,6 +165,22 @@ impl Area {
             Area::Bluetooth => "Bluetooth",
             Area::Power => "Power",
             Area::Applications => "Applications",
+        }
+    }
+
+    /// The label on a toolbar with short text: at most four letters.
+    fn short_label(self) -> &'static str {
+        match self {
+            Area::Overview => "Home",
+            Area::Cpu => "CPU",
+            Area::Memory => "RAM",
+            Area::Network => "Net",
+            Area::Disk => "Disk",
+            Area::Gpu => "GPU",
+            Area::Npu => "NPU",
+            Area::Bluetooth => "BT",
+            Area::Power => "Pwr",
+            Area::Applications => "Apps",
         }
     }
 
@@ -442,6 +457,8 @@ impl RootView {
         cx.observe(&power_data, |_, _, cx| cx.notify()).detach();
         let bluetooth_data = DataProvider::global(cx).bluetooth.clone();
         cx.observe(&bluetooth_data, |_, _, cx| cx.notify()).detach();
+        // The toolbar follows Settings › Display › Toolbar.
+        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         let present = Present::of(cx);
         let applications = cx.new(ApplicationsView::new);
         cx.subscribe_in(
@@ -806,74 +823,75 @@ impl RootView {
         }
     }
 
-    /// Area tab. Under the shown area's tab sit its views (the strip); hovering
+    /// Area tab. Next to the shown area's tab sit its views (the strip); hovering
     /// another area's tab pops up that area's views in the same place.
-    fn tab(&self, area: Area, cx: &mut Context<Self>) -> AnyElement {
+    fn tab(&self, area: Area, layout: Layout, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.screen.area() == area;
         let open = self.open_menu() == Some(area);
         let views = if shown && !area.screens().is_empty() {
-            Some(self.views_row(area, false, cx))
+            Some(self.views_row(area, layout, false, cx))
         } else if open {
-            Some(self.views_row(area, true, cx))
+            Some(self.views_row(area, layout, true, cx))
         } else {
             None
         };
-        area_tab(
-            area.label(),
-            area.icon(),
-            area.label(),
-            self.figure(area, cx),
-            shown,
+        let tab = AreaTab {
+            icon: area.icon(),
+            label: area.label(),
+            short_label: area.short_label(),
+            figure: self.figure(area, cx),
+            selected: shown,
             open,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
-        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-            if *hovered {
-                this.hovered_area = Some(area);
-                // The shown area's views are already in the strip.
-                if !area.screens().is_empty() && area != this.screen.area() {
-                    this.menu_area = Some(area);
+            has_views: !area.screens().is_empty(),
+        };
+        area_tab(area.label(), layout, tab)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered_area = Some(area);
+                    // The shown area's views are already in the strip.
+                    if !area.screens().is_empty() && area != this.screen.area() {
+                        this.menu_area = Some(area);
+                    }
+                } else if this.hovered_area == Some(area) {
+                    this.hovered_area = None;
+                    this.schedule_menu_close(cx);
                 }
-            } else if this.hovered_area == Some(area) {
-                this.hovered_area = None;
-                this.schedule_menu_close(cx);
-            }
-            cx.notify();
-        }))
-        .when_some(views, |tab, views| {
-            // Centred under the tab and starting on the toolbar's bottom border,
-            // over the strip, snapped inside the window near its edges. Deferred
-            // so the pop-up draws over the page; the pop-up above the strip.
-            tab.child(
-                div().absolute().top_full().left(relative(0.5)).child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::TopCenter)
-                            // Absolute positions exclude the tab's underline border.
-                            .offset(point(px(0.), TAB_UNDERLINE))
-                            .snap_to_window_with_margin(px(8.))
-                            .child(views),
-                    )
-                    .with_priority(if open { 2 } else { 1 }),
-                ),
-            )
-        })
-        .into_any_element()
+                cx.notify();
+            }))
+            .when_some(views, |tab, views| {
+                tab.child(place_views(
+                    layout.position,
+                    views,
+                    if open { 2 } else { 1 },
+                ))
+            })
+            .into_any_element()
     }
 
-    /// `area`'s views as a row; `popup` adds the pop-up frame and hover tracking.
-    fn views_row(&self, area: Area, popup: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        views_group(if popup { "views-popup" } else { "views" }, popup)
-            .when(popup, |d| {
-                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.menu_hovered = *hovered;
-                    if !*hovered {
-                        this.schedule_menu_close(cx);
-                    }
-                    cx.notify();
-                }))
-            })
-            .children(self.view_buttons(area, if popup { "popup-view" } else { "view" }, cx))
+    /// `area`'s views; `popup` adds the pop-up frame and hover tracking.
+    fn views_row(
+        &self,
+        area: Area,
+        layout: Layout,
+        popup: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        views_group(
+            if popup { "views-popup" } else { "views" },
+            layout.position,
+            popup,
+        )
+        .when(popup, |d| {
+            d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.menu_hovered = *hovered;
+                if !*hovered {
+                    this.schedule_menu_close(cx);
+                }
+                cx.notify();
+            }))
+        })
+        .children(self.view_buttons(area, if popup { "popup-view" } else { "view" }, cx))
     }
 
     /// Buttons for `area`'s views, as shown in the strip and the hover pop-up.
@@ -893,10 +911,10 @@ impl RootView {
             .collect()
     }
 
-    /// Space under the toolbar for the shown area's views (drawn by its tab);
+    /// Space next to the toolbar for the shown area's views (drawn by its tab);
     /// none for single-page areas.
-    fn view_strip(&self) -> Option<Div> {
-        (!self.screen.area().screens().is_empty()).then(view_strip)
+    fn view_strip(&self, layout: Layout) -> Option<Div> {
+        (!self.screen.area().screens().is_empty()).then(|| view_strip(layout.position))
     }
 }
 
@@ -909,13 +927,18 @@ impl Render for RootView {
             } => Some(pid),
             _ => None,
         };
-        let admin = admin_indicator("administrator", self.elevated, service, self.relaunching)
-            .when(
-                !self.elevated && service.is_none() && !self.relaunching,
-                |d| {
-                    d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx)))
-                },
-            );
+        let layout = Layout::of(cx.global::<Settings>());
+        let admin = admin_indicator(
+            "administrator",
+            layout,
+            self.elevated,
+            service,
+            self.relaunching,
+        )
+        .when(
+            !self.elevated && service.is_none() && !self.relaunching,
+            |d| d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx))),
+        );
         let settings_button = icon_button(
             "settings",
             SETTINGS_ICON,
@@ -923,34 +946,55 @@ impl Render for RootView {
             self.settings.is_some(),
         )
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
-        let tabs = div().h_full().flex().gap_0p5().children(
+        let tabs = tab_list(layout).children(
             Area::ALL
                 .into_iter()
                 .filter(|area| area.default_screen().shown(self.present))
-                .map(|area| self.tab(area, cx)),
+                .map(|area| self.tab(area, layout, cx)),
         );
+        let bar = toolbar(layout)
+            .child(tabs)
+            .child(spacer())
+            .child(controls(layout).child(admin).child(settings_button));
+        let page = div()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .map(|d| {
+                if layout.vertical() {
+                    d.h_full()
+                } else {
+                    d.w_full()
+                }
+            })
+            .child(self.active_view());
+        let strip = self.view_strip(layout);
+        // Toolbar, strip and page in order from the toolbar's edge.
+        let (bar, page) = (bar.into_any_element(), page.into_any_element());
+        let parts = match layout.position {
+            ToolbarPosition::Top | ToolbarPosition::Left => {
+                vec![
+                    Some(bar),
+                    strip.map(IntoElement::into_any_element),
+                    Some(page),
+                ]
+            }
+            ToolbarPosition::Bottom | ToolbarPosition::Right => {
+                vec![
+                    Some(page),
+                    strip.map(IntoElement::into_any_element),
+                    Some(bar),
+                ]
+            }
+        };
         div()
             .size_full()
             .flex()
-            .flex_col()
+            .when(!layout.vertical(), |d| d.flex_col())
             .bg(rgb(theme::BACKGROUND))
             .text_color(rgb(theme::TEXT))
             .relative()
-            .child(
-                toolbar()
-                    .child(tabs)
-                    .child(spacer())
-                    .child(admin)
-                    .child(settings_button),
-            )
-            .children(self.view_strip())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(self.active_view()),
-            )
+            .children(parts.into_iter().flatten())
             // Deferred above the views strip and pop-up (priorities 1 and 2), which
             // are deferred too and would otherwise draw over the modal dialog.
             .children(

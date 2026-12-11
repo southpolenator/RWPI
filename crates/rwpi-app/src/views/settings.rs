@@ -173,9 +173,15 @@ impl SettingsDialog {
             Tab::Display => {
                 let marks = Noticeable::default();
                 (
-                    self.uncertainty_section(cx),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(self.toolbar_section(cx))
+                        .child(self.uncertainty_section(cx)),
                     format!(
-                        "Defaults: marks on, {}% and {} MiB.",
+                        "Defaults: toolbar at the top, icon + text, usage on the same line; \
+                         marks on, {}% and {} MiB.",
                         marks.fraction * 100.,
                         marks.min_bytes / MIB
                     ),
@@ -575,6 +581,39 @@ impl SettingsDialog {
                  keeps no running total of either, so \"Since clear\" includes only what \
                  the traces counted: always, or only while an Applications page shows \
                  them. Their cost grows with activity; see PROJECT.md for measurements.",
+            ))
+    }
+
+    fn toolbar_section(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Toolbar"))
+            .child(row(
+                "Position",
+                self.choices(cx, "toolbar-position", settings.toolbar_position, |s, v| {
+                    s.toolbar_position = v
+                }),
+            ))
+            .child(row(
+                "Buttons",
+                self.choices(cx, "toolbar-buttons", settings.toolbar_buttons, |s, v| {
+                    s.toolbar_buttons = v
+                }),
+            ))
+            .child(row(
+                "Usage",
+                self.choices(cx, "toolbar-usage", settings.toolbar_usage, |s, v| {
+                    s.toolbar_usage = v
+                }),
+            ))
+            .child(muted(
+                "Usage is the live figure on the CPU, RAM, Network, Disk, GPU, NPU, \
+                 Bluetooth and Power tabs. \"Background\" shows it only as a meter filling \
+                 the tab, with the figure in the tab's tooltip. Short text and icons alone \
+                 leave the full name in the tooltip.",
             ))
     }
 

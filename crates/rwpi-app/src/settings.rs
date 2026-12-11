@@ -33,6 +33,9 @@ const GPU_UPDATE_KEY: &str = "gpu_update";
 const NPU_UPDATE_KEY: &str = "npu_update";
 const BLUETOOTH_UPDATE_KEY: &str = "bluetooth_update";
 const POWER_UPDATE_KEY: &str = "power_update";
+const TOOLBAR_POSITION_KEY: &str = "toolbar_position";
+const TOOLBAR_BUTTONS_KEY: &str = "toolbar_buttons";
+const TOOLBAR_USAGE_KEY: &str = "toolbar_usage";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -272,6 +275,111 @@ impl Choice for Traces {
     }
 }
 
+/// Which window edge the toolbar is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarPosition {
+    Top,
+    Left,
+    Right,
+    Bottom,
+}
+
+impl Choice for ToolbarPosition {
+    const ALL: &'static [Self] = &[Self::Top, Self::Left, Self::Right, Self::Bottom];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Bottom => "Bottom",
+        }
+    }
+}
+
+impl ToolbarPosition {
+    /// Left and right toolbars stack their buttons in a column.
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// How the toolbar's buttons (area tabs, the administrator indicator) show
+/// what they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarButtons {
+    Text,
+    ShortText,
+    TextBelow,
+    IconOnly,
+}
+
+impl Choice for ToolbarButtons {
+    const ALL: &'static [Self] = &[Self::Text, Self::ShortText, Self::TextBelow, Self::IconOnly];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Text => "icon-text",
+            Self::ShortText => "icon-short-text",
+            Self::TextBelow => "icon-text-below",
+            Self::IconOnly => "icon",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Icon + text",
+            Self::ShortText => "Icon + short text",
+            Self::TextBelow => "Text under icon",
+            Self::IconOnly => "Icon only",
+        }
+    }
+}
+
+/// How an area tab shows its live figure (the CPU tab's load, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarUsage {
+    /// After the label, over a meter rising from the tab's edge.
+    SameLine,
+    /// On a line of its own under the label, over a meter filling from the left.
+    NextLine,
+    /// Only as a meter filling the tab's background; the figure is in the
+    /// tab's tooltip.
+    Background,
+    Off,
+}
+
+impl Choice for ToolbarUsage {
+    const ALL: &'static [Self] = &[Self::SameLine, Self::NextLine, Self::Background, Self::Off];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::SameLine => "same-line",
+            Self::NextLine => "next-line",
+            Self::Background => "background",
+            Self::Off => "off",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SameLine => "Same line",
+            Self::NextLine => "Next line",
+            Self::Background => "Background",
+            Self::Off => "Off",
+        }
+    }
+}
+
 impl Settings {
     /// What working-set scans collect.
     pub fn scan_detail(&self) -> ScanDetail {
@@ -300,6 +408,9 @@ pub struct Settings {
     pub npu_update: UpdateSpeed,
     pub bluetooth_update: UpdateSpeed,
     pub power_update: UpdateSpeed,
+    pub toolbar_position: ToolbarPosition,
+    pub toolbar_buttons: ToolbarButtons,
+    pub toolbar_usage: ToolbarUsage,
 }
 
 impl Default for Settings {
@@ -324,6 +435,9 @@ impl Default for Settings {
             npu_update: UpdateSpeed::Normal,
             bluetooth_update: UpdateSpeed::Normal,
             power_update: UpdateSpeed::Normal,
+            toolbar_position: ToolbarPosition::Top,
+            toolbar_buttons: ToolbarButtons::Text,
+            toolbar_usage: ToolbarUsage::SameLine,
         }
     }
 }
@@ -401,6 +515,9 @@ impl Settings {
                 (NPU_UPDATE_KEY, _) => parse_into(&mut settings.npu_update, value),
                 (BLUETOOTH_UPDATE_KEY, _) => parse_into(&mut settings.bluetooth_update, value),
                 (POWER_UPDATE_KEY, _) => parse_into(&mut settings.power_update, value),
+                (TOOLBAR_POSITION_KEY, _) => parse_into(&mut settings.toolbar_position, value),
+                (TOOLBAR_BUTTONS_KEY, _) => parse_into(&mut settings.toolbar_buttons, value),
+                (TOOLBAR_USAGE_KEY, _) => parse_into(&mut settings.toolbar_usage, value),
                 _ => {}
             }
         }
@@ -429,7 +546,10 @@ impl Settings {
              {GPU_UPDATE_KEY} = {}\n\
              {NPU_UPDATE_KEY} = {}\n\
              {BLUETOOTH_UPDATE_KEY} = {}\n\
-             {POWER_UPDATE_KEY} = {}\n",
+             {POWER_UPDATE_KEY} = {}\n\
+             {TOOLBAR_POSITION_KEY} = {}\n\
+             {TOOLBAR_BUTTONS_KEY} = {}\n\
+             {TOOLBAR_USAGE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -451,6 +571,9 @@ impl Settings {
             self.npu_update.key(),
             self.bluetooth_update.key(),
             self.power_update.key(),
+            self.toolbar_position.key(),
+            self.toolbar_buttons.key(),
+            self.toolbar_usage.key(),
         )
     }
 }
@@ -492,6 +615,9 @@ mod tests {
             npu_update: UpdateSpeed::High,
             bluetooth_update: UpdateSpeed::Low,
             power_update: UpdateSpeed::High,
+            toolbar_position: ToolbarPosition::Right,
+            toolbar_buttons: ToolbarButtons::TextBelow,
+            toolbar_usage: ToolbarUsage::Background,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -530,6 +656,9 @@ mod tests {
         check::<ContentBreakdown>();
         check::<Traces>();
         check::<UpdateSpeed>();
+        check::<ToolbarPosition>();
+        check::<ToolbarButtons>();
+        check::<ToolbarUsage>();
     }
 
     #[test]

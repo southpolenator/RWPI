@@ -206,7 +206,7 @@ CPU tab's total load are the same readings.
   the Power tab the processor's and memory's power ("5.8W",
   `power::format_watts_short`; without energy meters the battery's discharge),
   from the Power charts' samples; each
-  over a meter rising from the tab's underline to that share of its height (the
+  over a meter rising from the tab's bottom to that share of its height (the
   Network tab's: the busiest physical link's share of its speed; the Bluetooth
   tab's: the share of Classic Bluetooth's 3 Mbps air rate,
   `bluetooth::MAX_AIR_RATE`; the Power tab's: the share of the highest total
@@ -214,15 +214,29 @@ CPU tab's total load are the same readings.
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
   unfilled share; both opaque and dark enough for `TEXT` on them on any tab
   background) (experimental: area tabs with live totals may replace the
-  Overview page). Toolbar right: a shield +
+  Overview page). Toolbar end: a shield +
   "Administrator" indicator, green when elevated,
   red (click to restart elevated) when not, and a gear button opening Settings.
+- The toolbar's look is the user's (Settings › Display › Toolbar,
+  `components::toolbar::Layout`), so it can take less room: **position** top
+  (default), left, right or bottom (the views strip and pop-up sit between
+  toolbar and page: a row under or over a horizontal toolbar, a column beside a
+  vertical one, level with the area's tab); **buttons** icon + text (default),
+  icon + short text (`Area::short_label`, at most four letters: "Net", "Apps"),
+  text under the icon, or icon only (the shortened names in the tab's tooltip;
+  the administrator indicator follows); **usage** (the live figure) on the same
+  line (default, as above), on a line of its own under the name (the meter
+  fills from the left), as the tab's background only (the meter fills the
+  whole tab from the bottom, the figure in the tooltip), or off. A tab with a
+  views pop-up (Applications) gets no tooltip: the pop-up shows instead. When
+  the tabs do not fit, they scroll (Shift+wheel on a horizontal toolbar) and the
+  administrator indicator and Settings stay in view.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
   depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)
   is a modal overlay owned by `RootView` while open; Escape, a click outside or
   "Close" dismisses it. GPUI has no text input, so options are segmented choices.
-  Options are grouped into tabs (currently Refresh, Scanning, Display; to be
+  Options are grouped into tabs (currently Refresh, Scanning, Display, Service; to be
   regrouped by view once there are more). The dialog has a fixed size, shrunk to
   fit a small window, and its tab's content scrolls. It is `deferred` above the
   views strip and pop-up, which are deferred too.
