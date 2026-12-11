@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, Entity, MouseMoveEvent, Pixels, Point, Stateful, Window,
+    div, prelude::*, px, rgb, Context, Div, ElementId, Entity, MouseMoveEvent, Pixels, Point,
+    Stateful, Window,
 };
 use rwpi_data::collectors::power;
 use rwpi_data::model::power::{
@@ -22,6 +23,7 @@ use crate::{
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
         scrollbar::{scroll_y, ScrollState},
+        tooltip,
         widgets::{heading, muted, panel, swatch},
     },
     provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, PowerData, Schedule},
@@ -72,6 +74,8 @@ pub struct PowerView {
 const ENERGY_EVERY: Duration = Duration::from_secs(5);
 /// Applications listed in the energy estimate, the most power first.
 const TOP_APPLICATIONS: usize = 12;
+/// Width of an application's row in the energy estimate, as the RAM view's.
+const APPLICATION_WIDTH: f32 = 300.;
 
 impl PowerView {
     /// Power is sampled as long as the app runs, for the charts and the
@@ -739,32 +743,39 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
     if let Some(unknown) = estimate.unknown.and_then(|u| u.watts()) {
         stats = stats.child(stat("Unattributed", format_watts(unknown)));
     }
-    let applications: Vec<Div> = cycle
-        .applications()
-        .into_iter()
+    let ms = cycle.duration_ms.max(1) as f64;
+    let all = cycle.applications();
+    let mut applications: Vec<Stateful<Div>> = all
+        .iter()
         .take(TOP_APPLICATIONS)
-        .map(|(record, watts)| {
-            let ms = cycle.duration_ms.max(1) as f64;
-            let part_of = |mj: u64| mj as f64 / ms;
-            let mut parts = Vec::new();
+        .enumerate()
+        .map(|(i, (record, watts))| {
+            let mut tip = format!("{}\n{}", record.app, format_watts(*watts));
             for (label, mj) in [
                 ("CPU", record.cpu),
                 ("GPU", record.gpu),
-                ("display", record.display),
-                ("network", record.network),
-                ("disk", record.disk),
+                ("Display", record.display),
+                ("Network", record.network),
+                ("Disk", record.disk),
                 ("NPU", record.npu),
             ] {
                 if mj > 0 {
-                    parts.push(format!("{label} {}", format_watts(part_of(mj))));
+                    tip.push_str(&format!("\n{label}: {}", format_watts(mj as f64 / ms)));
                 }
             }
-            detail(
-                record.name().to_string(),
-                format!("{} ({})", format_watts(watts), parts.join(", ")),
-            )
+            application_row(("energy-app", i), record.name().to_string(), *watts)
+                .tooltip(tooltip::text(tip))
         })
         .collect();
+    let rest = all.len().saturating_sub(TOP_APPLICATIONS);
+    if rest > 0 {
+        let rest_watts = all.iter().skip(TOP_APPLICATIONS).map(|(_, w)| w).sum();
+        applications.push(application_row(
+            "energy-rest",
+            format!("{rest} more applications"),
+            rest_watts,
+        ));
+    }
     panel()
         .child(header("Windows' energy estimate".into(), Vec::new()))
         .child(muted(format!(
@@ -778,7 +789,7 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
                     .flex()
                     .flex_wrap()
                     .gap_x_10()
-                    .gap_y_2()
+                    .gap_y_1()
                     .children(applications),
             )
         })
@@ -790,6 +801,28 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
                  \"Unattributed\" is what the battery delivered beyond the estimates, \
                  reported now and then on battery.",
         ))
+}
+
+/// One application of the energy estimate, as the RAM view lists programs: its
+/// name (cut short if long) and power, at a fixed width so the figures line up.
+fn application_row(id: impl Into<ElementId>, name: String, watts: f64) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(APPLICATION_WIDTH))
+        .flex()
+        .justify_between()
+        .gap_3()
+        .text_sm()
+        .child(
+            div()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(name),
+        )
+        .child(div().flex_none().child(format_watts(watts)))
 }
 
 /// Thermal zones; `None` without one.
