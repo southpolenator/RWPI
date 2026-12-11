@@ -24,13 +24,14 @@ use crate::collectors::npu;
 use crate::collectors::privileged::{Privileged, ScanRequest};
 use crate::collectors::working_set::ScanDetail;
 use crate::model::app_cpu::AppsCpu;
+use crate::model::app_energy::{split_energy, AppsEnergy, EnergyProcess};
 use crate::model::attribution::Attribution;
 use crate::model::disk::{AppsDisk, DiskPeriod};
 use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
 use crate::model::power::EnergyEstimate;
-use crate::model::process_map::ProcessMap;
+use crate::model::process_map::{ProcessId, ProcessMap};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::channel::Sender;
@@ -140,6 +141,9 @@ pub struct Reading {
     pub gpu_memory: Option<Vec<GpuAllocation>>,
     /// A new energy estimate, when one arrived.
     pub energy: Option<EnergyEstimate>,
+    /// The latest estimate shared out between processes, when a new estimate
+    /// or CPU sample arrived while energy is demanded.
+    pub apps_energy: Option<AppsEnergy>,
     /// The period was started afresh.
     pub reset: bool,
 }
@@ -165,6 +169,9 @@ struct Collectors {
     /// count in what the memory scan cannot see.
     ram_adapters: Vec<u64>,
     energy: EnergyEstimator,
+    /// Each process's processor time in the latest CPU sample: how a record
+    /// naming several processes is shared between them.
+    cpu_weights: std::collections::HashMap<ProcessId, f64>,
     privileged: Box<dyn Privileged>,
 }
 
@@ -206,6 +213,7 @@ pub fn spawn(
                 npu_memory,
                 ram_adapters,
                 energy: EnergyEstimator::new(),
+                cpu_weights: Default::default(),
                 privileged: privileged(),
             })
         },
@@ -400,6 +408,34 @@ fn collect(
         }
         None
     };
+    if let Some(cpu) = &cpu {
+        collectors.cpu_weights = cpu
+            .processes
+            .iter()
+            .map(|p| {
+                let id = ProcessId {
+                    pid: p.pid,
+                    create_time: p.create_time,
+                };
+                (id, p.usage.total())
+            })
+            .collect();
+    }
+    // Shared out again with each new estimate, and with each CPU sample (new
+    // processes, new weights).
+    let apps_energy = match collectors.energy.latest() {
+        Some(latest)
+            if pass.demanded.contains(AppPart::Energy as usize)
+                && (energy.is_some() || cpu.is_some()) =>
+        {
+            Some(apps_energy(
+                &latest.cycle,
+                &collectors.map,
+                &collectors.cpu_weights,
+            ))
+        }
+        _ => None,
+    };
     Ok(Reading {
         taken: Instant::now(),
         cpu,
@@ -411,6 +447,28 @@ fn collect(
         gpu,
         gpu_memory,
         energy,
+        apps_energy,
         reset,
     })
+}
+
+/// `cycle` shared out between the processes `map` knows, by `weights`.
+fn apps_energy(
+    cycle: &crate::model::power::EnergyCycle,
+    map: &ProcessMap,
+    weights: &std::collections::HashMap<ProcessId, f64>,
+) -> AppsEnergy {
+    let known = map.known();
+    let processes: Vec<EnergyProcess> = known
+        .iter()
+        .map(|info| EnergyProcess {
+            info,
+            weight: weights.get(&ProcessId::of(info)).copied().unwrap_or(0.),
+        })
+        .collect();
+    #[cfg(windows)]
+    let to_dos = crate::collectors::identity::nt_to_dos_paths();
+    #[cfg(not(windows))]
+    let to_dos = |_: &str| None;
+    split_energy(cycle, &processes, to_dos)
 }

@@ -63,6 +63,11 @@ impl EnergyEstimator {
         std::mem::take(&mut self.fresh).then(|| self.latest.clone())
     }
 
+    /// The latest estimate received, handed out before or not.
+    pub fn latest(&self) -> Option<&EnergyEstimate> {
+        Some(&self.latest).filter(|e| !e.cycle.records.is_empty())
+    }
+
     /// Stops the trace until the next sample.
     pub fn pause(&mut self, privileged: &mut dyn Privileged) {
         self.trace.stop(privileged);

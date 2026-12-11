@@ -15,7 +15,7 @@ pub mod etw;
 mod exits;
 pub mod gpu;
 pub mod graphics;
-mod identity;
+pub(crate) mod identity;
 pub mod memory;
 pub mod network;
 pub mod npu;

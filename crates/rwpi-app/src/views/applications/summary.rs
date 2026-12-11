@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
 use rwpi_data::model::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
+use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::attribution::Noticeable;
 use rwpi_data::model::disk::{format_rate, AppsDisk};
@@ -15,6 +16,7 @@ use rwpi_data::model::gpu::AppsGpu;
 use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::network::{format_throughput, AppsNetwork};
 use rwpi_data::model::npu::AppsNpu;
+use rwpi_data::model::power::format_watts;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{
@@ -35,9 +37,16 @@ pub(super) const COL_NETWORK: f32 = 104.;
 pub(super) const COL_DISK: f32 = 104.;
 pub(super) const COL_GPU: f32 = 88.;
 pub(super) const COL_NPU: f32 = 88.;
+pub(super) const COL_POWER: f32 = 88.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
 pub(super) const UNKNOWN: &str = "–";
+
+const POWER_TOOLTIP: &str = "Windows' own estimate of the power used, averaged over the \
+                             minute its latest estimate covers: processor and graphics \
+                             (the energy counters shared out by processor time), display \
+                             (charged to the application in front), network and disk. \
+                             \"–\": not in that estimate (started since, or too little).";
 
 pub(super) const CORES_TOOLTIP: &str = "Processor time per second over the last update, in \
                              cores: 1 core is one logical processor busy all the \
@@ -141,6 +150,14 @@ struct Source<'a> {
     gpu: Option<&'a AppsGpu>,
     /// NPU use per process, on a machine with an NPU.
     npu: Option<&'a AppsNpu>,
+    /// Windows' energy estimate per process (elevated).
+    energy: Option<&'a AppsEnergy>,
+}
+
+/// The power of `processes` (indices into `cpu`'s) in `energy`; `None` when
+/// the estimate names none of them.
+fn power_of(cpu: &AppsCpu, energy: Option<&AppsEnergy>, processes: &[usize]) -> Option<f64> {
+    energy?.of(processes.iter().map(|&p| instance(&cpu.processes[p])))
 }
 
 impl Source<'_> {
@@ -174,6 +191,12 @@ impl Source<'_> {
         self.npu
             .map(|n| super::npu::npu_of(self.cpu, n, processes).busy)
             .unwrap_or_default()
+    }
+
+    /// Power of `processes` for sorting; those the estimate does not name below
+    /// any it does.
+    fn power(&self, processes: &[usize]) -> f64 {
+        power_of(self.cpu, self.energy, processes).unwrap_or(-1.)
     }
 
     fn app_freed(&self, app: usize) -> Option<u64> {
@@ -222,6 +245,9 @@ impl TableSource for Source<'_> {
             Column::Npu => self
                 .npu_busy(&self.cpu.apps[a].processes)
                 .cmp(&self.npu_busy(&self.cpu.apps[b].processes)),
+            Column::Power => self
+                .power(&self.cpu.apps[a].processes)
+                .total_cmp(&self.power(&self.cpu.apps[b].processes)),
             _ => self.app_freed(a).cmp(&self.app_freed(b)),
         }
     }
@@ -236,6 +262,7 @@ impl TableSource for Source<'_> {
             Column::Disk | Column::FileIo => self.process_io(a).total_cmp(&self.process_io(b)),
             Column::Gpu => self.gpu_share(&[a]).total_cmp(&self.gpu_share(&[b])),
             Column::Npu => self.npu_busy(&[a]).cmp(&self.npu_busy(&[b])),
+            Column::Power => self.power(&[a]).total_cmp(&self.power(&[b])),
             _ => self.process_freed(a).cmp(&self.process_freed(b)),
         }
     }
@@ -254,6 +281,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         disk: view.disk.as_deref(),
         gpu: view.gpu.as_deref(),
         npu: view.npu.as_deref(),
+        energy: view.energy.as_deref(),
     };
     Some(table_rows(
         &source,
@@ -265,13 +293,15 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 }
 
 /// The columns; network only where traffic per process is measured (elevated),
-/// GPU and NPU only on a machine with them.
+/// GPU and NPU only on a machine with them, power only where Windows' energy
+/// estimate can be read (elevated).
 pub(super) fn columns(
     values: Values,
     traffic: bool,
     disk: bool,
     gpu: bool,
     npu: bool,
+    power: bool,
 ) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
@@ -294,6 +324,9 @@ pub(super) fn columns(
     if npu {
         columns.push(col(Column::Npu, "NPU", COL_NPU).tip(super::npu::NPU_TOOLTIP));
     }
+    if power {
+        columns.push(col(Column::Power, "Power", COL_POWER).tip(POWER_TOOLTIP));
+    }
     columns
 }
 
@@ -313,8 +346,9 @@ pub(super) fn disk_column(disk: bool, width: f32) -> ColumnSpec {
 pub(super) fn network_note(view: &ApplicationsView) -> Option<Div> {
     (!view.elevated).then(|| {
         muted(
-            "Network use per application needs administrator rights: restart as \
-             administrator (the shield in the toolbar) to see it here.",
+            "Network use and power per application need administrator rights: restart \
+             as administrator (the shield in the toolbar), or install the RWPI service \
+             (Settings › Service), to see them here.",
         )
     })
 }
@@ -348,6 +382,20 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
                  bits per second.",
             ));
         }
+    }
+    if view.elevated {
+        lines.push(muted(match view.energy.as_deref() {
+            None => "Power: waiting for Windows' energy estimate (it makes one about once a \
+                     minute)."
+                .to_string(),
+            Some(energy) => format!(
+                "Power: Windows' latest energy estimate, over {} s; {} of the {} it \
+                 estimated is of no running process (exited since, or interrupts).",
+                energy.duration_ms / 1000,
+                format_watts(energy.unmatched),
+                format_watts(energy.total)
+            ),
+        }));
     }
     lines.extend(super::summary::network_note(view));
     if let Some(memory) = view
@@ -390,6 +438,14 @@ pub(super) fn row(
             .as_deref()
             .map(|n| format_share(n.share(super::npu::npu_of(cpu, n, processes).busy)))
     };
+    // Windows' estimate, where it can be read; "–" where it names none of the
+    // processes (or has not arrived yet).
+    let power = |processes: &[usize]| {
+        view.elevated.then(|| {
+            power_of(cpu, view.energy.as_deref(), processes)
+                .map_or_else(|| UNKNOWN.to_string(), format_watts)
+        })
+    };
     let io = |usage: &rwpi_data::model::app_cpu::CpuUse, processes: &[usize]| {
         format_rate(super::disk::io_rate(
             cpu,
@@ -404,12 +460,15 @@ pub(super) fn row(
             let ram = app_ram(memory, app, marks, units);
             cells(
                 view.app_row(i, app.into(), cx),
-                ram,
-                units.cpu(app.usage.total()),
-                network(&app.processes),
-                io(&app.usage, &app.processes),
-                gpu(&app.processes),
-                npu(&app.processes),
+                Figures {
+                    ram,
+                    cpu: units.cpu(app.usage.total()),
+                    network: network(&app.processes),
+                    io: io(&app.usage, &app.processes),
+                    gpu: gpu(&app.processes),
+                    npu: npu(&app.processes),
+                    power: power(&app.processes),
+                },
             )
             .into_any_element()
         }
@@ -418,12 +477,15 @@ pub(super) fn row(
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
             cells(
                 row,
-                process_ram(memory, p, units),
-                units.cpu(p.usage.total()),
-                network(&[process]),
-                io(&p.usage, &[process]),
-                gpu(&[process]),
-                npu(&[process]),
+                Figures {
+                    ram: process_ram(memory, p, units),
+                    cpu: units.cpu(p.usage.total()),
+                    network: network(&[process]),
+                    io: io(&p.usage, &[process]),
+                    gpu: gpu(&[process]),
+                    npu: npu(&[process]),
+                    power: power(&[process]),
+                },
             )
             .into_any_element()
         }
@@ -438,12 +500,15 @@ pub(super) fn row(
                 .collect();
             cells(
                 exited_row(i, &images),
-                UNKNOWN.into(),
-                units.cpu(usage.total()),
-                network(&exited),
-                io(&usage, &exited),
-                gpu(&exited),
-                npu(&exited),
+                Figures {
+                    ram: UNKNOWN.into(),
+                    cpu: units.cpu(usage.total()),
+                    network: network(&exited),
+                    io: io(&usage, &exited),
+                    gpu: gpu(&exited),
+                    npu: npu(&exited),
+                    power: power(&exited),
+                },
             )
             .into_any_element()
         }
@@ -508,21 +573,35 @@ pub(super) fn ram_of_process(
         )
 }
 
-fn cells(
-    row: Stateful<Div>,
+/// A row's figures; the optional columns' are `None` where the column is
+/// not shown.
+struct Figures {
     ram: String,
     cpu: String,
     network: Option<String>,
     io: String,
     gpu: Option<String>,
     npu: Option<String>,
-) -> Stateful<Div> {
+    power: Option<String>,
+}
+
+fn cells(row: Stateful<Div>, figures: Figures) -> Stateful<Div> {
+    let Figures {
+        ram,
+        cpu,
+        network,
+        io,
+        gpu,
+        npu,
+        power,
+    } = figures;
     row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
         .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
         .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
         .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
         .children(gpu.map(|g| cell(COL_GPU, g).font_weight(FontWeight::SEMIBOLD)))
         .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
+        .children(power.map(|p| cell(COL_POWER, p).font_weight(FontWeight::SEMIBOLD)))
 }
 
 /// A link to another page, for the selected application.
@@ -591,6 +670,10 @@ pub(super) fn detail(
                         let t = super::network::use_of(cpu, n, &app.processes).throughput;
                         big_number("Network", format_throughput(t.unwrap_or_default().total()))
                     }))
+                    .children(
+                        power_of(cpu, view.energy.as_deref(), &app.processes)
+                            .map(|watts| big_number("Power", format_watts(watts))),
+                    )
                     // Only for applications with an NPU open: most have none.
                     .children(view.npu.as_deref().and_then(|n| {
                         let opened = app
@@ -672,13 +755,16 @@ mod tests {
     fn optional_columns_only_where_measured() {
         let has =
             |columns: Vec<ColumnSpec>, column: Column| columns.iter().any(|c| c.column == column);
-        let all = |traffic, npu| columns(Values::Exact, traffic, false, false, npu);
+        let all = |traffic, npu| columns(Values::Exact, traffic, false, false, npu, false);
         assert!(!has(all(false, false), Column::Npu));
         assert!(has(all(false, true), Column::Npu));
-        let gpu = |gpu| columns(Values::Exact, false, false, gpu, false);
+        let gpu = |gpu| columns(Values::Exact, false, false, gpu, false, false);
         assert!(!has(gpu(false), Column::Gpu));
         assert!(has(gpu(true), Column::Gpu));
         assert!(!has(all(false, false), Column::Network));
         assert!(has(all(true, false), Column::Network));
+        let power = |power| columns(Values::Exact, false, false, false, false, power);
+        assert!(!has(power(false), Column::Power));
+        assert!(has(power(true), Column::Power));
     }
 }

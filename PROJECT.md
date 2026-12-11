@@ -15,6 +15,7 @@ crates/
   rwpi-data/            the data library the UI and the service share
     src/model/            platform-independent data model (no Windows calls)
       app_cpu.rs          per-application CPU use from two process-list readings
+      app_energy.rs       Windows' energy estimate per process: E3's application names matched to processes (AppsEnergy, split_energy)
       apps.rs             grouping of processes into apps, services, Windows components, kernel
       attribution.rs      fair attribution of shared pages to processes / applications
       bluetooth.rs        Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
@@ -177,7 +178,7 @@ CPU tab's total load are the same readings.
   NPU, Bluetooth, Power, Applications); RAM shows the System view. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
   has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
-  network traffic per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
+  network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
   are single pages (the strip under the toolbar costs height). Summary, CPU,
   Network, Disk, GPU and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
@@ -990,6 +991,27 @@ E3's CPU and GPU are RAPL's PP0 and PP1 shared out by processor time; display
 (from brightness, charged to the application in front), network and disk are
 models. The panel shows the components, the unattributed power and the
 applications using the most; unelevated it says what it needs.
+
+**Power per application** (Applications › Summary's Power column, elevated or
+through the service): E3 names applications, not processes, so
+`model::app_energy::split_energy` matches each record to the processes it
+names, on the Applications worker (which has their image paths, services and
+command lines): an image path (E3's NT path converted to the drive's,
+`identity::nt_to_dos_paths`); a service host's `[group] [service]` by the
+service it runs, else by `-k <group>` on its command line; a package's full
+name by the package's folder in the image path (`WindowsApps\<full name>`, or
+`SystemApps\<name>_<publisher ID>`); `System`, `Registry` and `MemCompression`
+by kernel process name. A record naming several processes (several
+`firefox.exe`, or `msedgewebview2.exe` in several applications) is shared by
+their processor time in the latest CPU sample, evenly without any. Records of
+one name add up (E3 sometimes gives two). Shared out again with each new
+estimate and each CPU sample while Summary shows it (`AppPart::Energy` at the
+Applications refresh, `AppsEnergy`). "–": the estimate names none of the
+application's processes (started since, or too little to list). Measured on
+the development machine: 213 applications got a figure; of 11.8 W estimated,
+3.8 W matched no running process: interrupts (0.9 W, no process's) and
+programs that had exited (compilers of a build, 2.4 W). Tested:
+`app_energy::tests` (every kind of name, sharing by processor time).
 
 Rates are computed between readings as for the other charts: over a fresh
 200 ms span the first time or after more than 30 s.
@@ -1810,8 +1832,9 @@ and per-process memory views.
       `UnknownEnergy` event: ~7.6 W over 191 s it could not attribute, the
       same gap. SRUM (`powercfg /srumutil`, elevated) keeps the same per
       application, hourly. Now read by the Power view (see "Power data
-      sources"); left: matching its applications (image paths) to RWPI's
-      process map, for an Applications › Power page.
+      sources") and matched to RWPI's applications for Summary's Power
+      column (see there); left: an Applications › Power page with the
+      components per application.
     - **Intel Innovation Platform Framework** (`ipfsvc`, DTT) has primitives
       `GET_INSTANTANEOUS_POWER`, `GET_PLATFORM_REST_OF_POWER`,
       `GET_BATTERY_STATUS`, `GET_ADAPTER_POWER_RATING`, `GET_RAPL_ENERGY`,

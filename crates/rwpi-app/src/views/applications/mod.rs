@@ -30,6 +30,7 @@ use gpui::{
 };
 use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
+use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::apps::{service_name, AppKind, Service};
 use rwpi_data::model::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
 use rwpi_data::model::cpu_period::CpuPeriod;
@@ -158,6 +159,8 @@ enum Column {
     /// GPU memory allocated per application, shared allocations split (elevated).
     GpuAllocated,
     Npu,
+    /// Power from Windows' energy estimate (W).
+    Power,
     /// GPU and NPU memory held in RAM (the Memory and NPU pages).
     DeviceMemory,
     /// NPU running time over a period.
@@ -431,11 +434,13 @@ struct Parts {
     gpu_memory: bool,
     /// NPU use per process.
     npu: bool,
+    /// Windows' energy estimate, shared out between processes (elevated).
+    energy: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 8] {
+    fn each(self) -> [(AppPart, bool); 9] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
@@ -445,6 +450,7 @@ impl Parts {
             (AppPart::Gpu, self.gpu),
             (AppPart::GpuMemory, self.gpu_memory),
             (AppPart::Npu, self.npu),
+            (AppPart::Energy, self.energy),
         ]
     }
 }
@@ -548,6 +554,8 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
             // The memory scan takes an allocation trace of its own (elevated).
             gpu_memory: false,
             npu: present.npu && !since_clear,
+            // A use over the last estimate, not over a period.
+            energy: elevated && !since_clear,
             period: since_clear,
         },
         Some(Page::Cpu) => Parts {
@@ -635,6 +643,8 @@ pub struct ApplicationsView {
     gpu: Option<Arc<AppsGpu>>,
     /// NPU use per process, resolved by `cpu` of its pass.
     npu: Option<Arc<AppsNpu>>,
+    /// Windows' latest energy estimate, per process (elevated).
+    energy: Option<Arc<AppsEnergy>>,
     /// Optional hardware: the GPU and NPU pages and columns exist only with it.
     present: Present,
     /// Every GPU engine, in the order per-process GPU figures index them: its
@@ -681,7 +691,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 8],
+    demands: [Option<Demand>; 9],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -748,6 +758,7 @@ impl ApplicationsView {
             disk: None,
             gpu: None,
             npu: None,
+            energy: None,
             present,
             gpu_engines,
             discrete_gpu,
@@ -845,6 +856,9 @@ impl ApplicationsView {
         }
         if let Some(part) = data.npu().filter(|p| p.seq > seen) {
             self.npu = Some(part.value.clone());
+        }
+        if let Some(part) = data.apps_energy().filter(|p| p.seq > seen) {
+            self.energy = Some(part.value.clone());
         }
         if let Some(part) = data.disk().filter(|p| p.seq > seen) {
             self.disk = Some(part.value.clone());
@@ -1318,6 +1332,7 @@ impl Render for ApplicationsView {
                     self.disk.is_some(),
                     self.gpu.is_some(),
                     self.npu.is_some(),
+                    self.elevated,
                 ),
                 false,
             ),
@@ -2069,17 +2084,19 @@ mod tests {
             gpu: false,
             gpu_memory: false,
             npu: false,
+            energy: false,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;
         let summary = |elevated| needs(Some(Page::Summary), last, elevated, NONE);
         assert_eq!(summary(false), parts(true, true, false, false));
-        // Summary shows network and disk use per process only where measured
-        // (file I/O comes with the CPU sample).
+        // Summary shows network and disk use and power per process only where
+        // measured (file I/O comes with the CPU sample).
         assert_eq!(
             summary(true),
             Parts {
                 disk: true,
+                energy: true,
                 ..parts(true, true, false, true)
             }
         );

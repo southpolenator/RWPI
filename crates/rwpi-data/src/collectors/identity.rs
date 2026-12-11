@@ -10,7 +10,7 @@
 //! get for their own processes.
 
 #[cfg(windows)]
-pub(crate) use imp::{command_line, IdentityResolver};
+pub(crate) use imp::{command_line, nt_to_dos_paths, IdentityResolver};
 
 #[cfg(windows)]
 mod imp {
@@ -391,6 +391,13 @@ mod imp {
             // SAFETY: the handle was returned by OpenSCManagerW and is closed only here.
             let _ = unsafe { CloseServiceHandle(self.0) };
         }
+    }
+
+    /// Converts NT paths (`\Device\HarddiskVolume3\…`) into Win32 paths, with
+    /// the drives as they are now.
+    pub(crate) fn nt_to_dos_paths() -> impl Fn(&str) -> Option<String> {
+        let devices = dos_devices();
+        move |nt_path| nt_to_dos(nt_path, &devices)
     }
 
     /// Converts an NT path (`\Device\HarddiskVolume3\…`) into a Win32 path.

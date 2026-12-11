@@ -1,4 +1,5 @@
 pub mod app_cpu;
+pub mod app_energy;
 pub mod apps;
 pub mod attribution;
 pub mod bluetooth;
