@@ -129,6 +129,13 @@ impl Frame {
     }
 }
 
+impl crate::views::MinSize for GpuView {
+    // Placeholder until the view gets a layout for small windows.
+    fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
+        gpui::size(gpui::px(100.), gpui::px(100.))
+    }
+}
+
 impl Render for GpuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.data.read(cx);

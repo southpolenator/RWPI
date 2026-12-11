@@ -1266,6 +1266,13 @@ impl ApplicationsView {
     }
 }
 
+impl crate::views::MinSize for ApplicationsView {
+    // Placeholder until the view gets a layout for small windows.
+    fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
+        gpui::size(gpui::px(100.), gpui::px(100.))
+    }
+}
+
 impl Render for ApplicationsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()

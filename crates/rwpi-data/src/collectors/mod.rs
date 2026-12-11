@@ -28,4 +28,5 @@ pub mod process;
 pub mod service_control;
 pub mod shm;
 pub mod system;
+pub mod window;
 pub mod working_set;

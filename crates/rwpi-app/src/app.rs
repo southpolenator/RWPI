@@ -21,8 +21,8 @@ use crate::{
     },
     components::{
         toolbar::{
-            admin_indicator, area_tab, controls, icon_button, place_views, spacer, tab_list,
-            toolbar, view_strip, views_group, AreaTab, Layout, TabFigure,
+            admin_indicator, area_tab, controls, icon_button, place_views, spacer, strip_thickness,
+            tab_list, toolbar, view_strip, views_group, AreaTab, Layout, TabFigure,
         },
         widgets::segment,
     },
@@ -43,7 +43,9 @@ use crate::{
         power::PowerView,
         service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
+        MinSize,
     },
+    window_size::{MinWindowSize, ViewNeed},
 };
 
 const WINDOW_TITLE: &str = "Windows Performance Insights";
@@ -428,6 +430,8 @@ struct RootView {
     service_update: Option<Entity<ServiceUpdatePrompt>>,
     /// Receives the elevated copy this instance hands over to; read by `run`.
     handoff: HandoffSlot,
+    /// Measures the toolbar and keeps the window's minimum size.
+    min_size: Rc<MinWindowSize>,
 }
 
 impl RootView {
@@ -507,6 +511,7 @@ impl RootView {
             settings: None,
             service_update: None,
             handoff,
+            min_size: Rc::default(),
         };
         // Overview first, unless an elevated restart carries on from another screen.
         let screen = screen.filter(|s| s.shown(present));
@@ -911,6 +916,38 @@ impl RootView {
             .collect()
     }
 
+    /// What each screen shown on this machine needs of the window.
+    fn view_needs(&self, cx: &App) -> Vec<ViewNeed> {
+        Screen::ALL
+            .into_iter()
+            .filter(|s| s.shown(self.present))
+            .map(|screen| {
+                let page = match screen {
+                    Screen::Overview => self.overview.read(cx).min_size(cx),
+                    Screen::Cpu => self.cpu.read(cx).min_size(cx),
+                    Screen::Memory => self.memory.read(cx).min_size(cx),
+                    Screen::Network => self.network.read(cx).min_size(cx),
+                    Screen::Disk => self.disk.read(cx).min_size(cx),
+                    Screen::Gpu => self.gpu.read(cx).min_size(cx),
+                    Screen::Npu => self.npu.read(cx).min_size(cx),
+                    Screen::Bluetooth => self.bluetooth.read(cx).min_size(cx),
+                    Screen::Power => self.power.read(cx).min_size(cx),
+                    Screen::ApplicationsSummary
+                    | Screen::ApplicationsCpu
+                    | Screen::ApplicationsMemory
+                    | Screen::ApplicationsNetwork
+                    | Screen::ApplicationsDisk
+                    | Screen::ApplicationsGpu
+                    | Screen::ApplicationsNpu => self.applications.read(cx).min_size(cx),
+                };
+                ViewNeed {
+                    page,
+                    strip: !screen.area().screens().is_empty(),
+                }
+            })
+            .collect()
+    }
+
     /// Space next to the toolbar for the shown area's views (drawn by its tab);
     /// none for single-page areas.
     fn view_strip(&self, layout: Layout) -> Option<Div> {
@@ -928,17 +965,13 @@ impl Render for RootView {
             _ => None,
         };
         let layout = Layout::of(cx.global::<Settings>());
-        let admin = admin_indicator(
-            "administrator",
-            layout,
-            self.elevated,
-            service,
-            self.relaunching,
-        )
-        .when(
-            !self.elevated && service.is_none() && !self.relaunching,
-            |d| d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx))),
-        );
+        let admin = admin_indicator("administrator", self.elevated, service, self.relaunching)
+            .when(
+                !self.elevated && service.is_none() && !self.relaunching,
+                |d| {
+                    d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx)))
+                },
+            );
         let settings_button = icon_button(
             "settings",
             SETTINGS_ICON,
@@ -946,13 +979,16 @@ impl Render for RootView {
             self.settings.is_some(),
         )
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
-        let tabs = tab_list(layout).children(
+        let vertical = layout.vertical();
+        let tabs = tab_list(layout, self.min_size.on_tabs(vertical)).children(
             Area::ALL
                 .into_iter()
                 .filter(|area| area.default_screen().shown(self.present))
                 .map(|area| self.tab(area, layout, cx)),
         );
+        // `MinWindowSize::on_toolbar` relies on this order of children.
         let bar = toolbar(layout)
+            .on_children_prepainted(self.min_size.on_toolbar(vertical))
             .child(tabs)
             .child(spacer())
             .child(controls(layout).child(admin).child(settings_button));
@@ -987,7 +1023,20 @@ impl Render for RootView {
                 ]
             }
         };
+        let toolbar_index = match layout.position {
+            ToolbarPosition::Top | ToolbarPosition::Left => 0,
+            ToolbarPosition::Bottom | ToolbarPosition::Right => {
+                parts.iter().flatten().count().saturating_sub(1)
+            }
+        };
+        let on_root = self.min_size.on_root(
+            vertical,
+            toolbar_index,
+            strip_thickness(layout.position),
+            self.view_needs(cx),
+        );
         div()
+            .on_children_prepainted(on_root)
             .size_full()
             .flex()
             .when(!layout.vertical(), |d| d.flex_col())

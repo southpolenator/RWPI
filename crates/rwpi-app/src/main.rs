@@ -11,6 +11,7 @@ mod restore;
 mod settings;
 mod theme;
 mod views;
+mod window_size;
 
 use rwpi_data::collectors::elevation;
 

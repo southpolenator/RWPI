@@ -5,12 +5,12 @@
 //! drawn as Settings › Display › Toolbar says ([`Layout`]).
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, relative, rgb, svg, Anchor, Div, ElementId,
-    Pixels, Stateful,
+    anchored, deferred, div, point, prelude::*, px, relative, rgb, svg, Anchor, App, Bounds, Div,
+    ElementId, Pixels, Stateful, Window,
 };
 
 use crate::{
-    assets::SHIELD_ICON,
+    assets::{KIND_SERVICE_ICON, SHIELD_ICON},
     components::tooltip,
     settings::{Settings, ToolbarButtons, ToolbarPosition, ToolbarUsage},
     theme,
@@ -111,8 +111,16 @@ pub fn toolbar(layout: Layout) -> Div {
 /// The area tabs, in a row or, on a vertical toolbar, a column. When the window is
 /// too small for them they scroll (Shift+wheel on a horizontal toolbar) rather
 /// than push the controls, Settings among them, out of the window.
-pub fn tab_list(layout: Layout) -> Stateful<Div> {
-    let list = div().id("area-tabs").flex().gap_0p5();
+/// `on_tabs` gets the tabs' bounds while they are drawn, scrolled out of view or not.
+pub fn tab_list(
+    layout: Layout,
+    on_tabs: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let list = div()
+        .on_children_prepainted(on_tabs)
+        .id("area-tabs")
+        .flex()
+        .gap_0p5();
     if layout.vertical() {
         list.flex_col().min_h(px(0.)).overflow_y_scroll()
     } else {
@@ -346,16 +354,26 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
 const VIEWS_HEIGHT: f32 = 34.;
 const VIEWS_WIDTH: f32 = 92.;
 
+/// Size of the [`view_strip`] across it: its height next to a horizontal toolbar,
+/// its width next to a vertical one.
+pub fn strip_thickness(position: ToolbarPosition) -> Pixels {
+    px(if position.vertical() {
+        VIEWS_WIDTH
+    } else {
+        VIEWS_HEIGHT
+    } - 1.)
+}
+
 /// Space between the toolbar and the page for the shown area's views. The views
 /// themselves are a [`views_group`] placed next to the area's tab, over this strip.
 pub fn view_strip(position: ToolbarPosition) -> Div {
     // The group overlaps the toolbar's 1 px border, so the strip is 1 px less.
     let strip = div().flex_none().border_color(rgb(theme::BORDER));
     match position {
-        ToolbarPosition::Top => strip.w_full().h(px(VIEWS_HEIGHT - 1.)).border_b_1(),
-        ToolbarPosition::Bottom => strip.w_full().h(px(VIEWS_HEIGHT - 1.)).border_t_1(),
-        ToolbarPosition::Left => strip.h_full().w(px(VIEWS_WIDTH - 1.)).border_r_1(),
-        ToolbarPosition::Right => strip.h_full().w(px(VIEWS_WIDTH - 1.)).border_l_1(),
+        ToolbarPosition::Top => strip.w_full().h(strip_thickness(position)).border_b_1(),
+        ToolbarPosition::Bottom => strip.w_full().h(strip_thickness(position)).border_t_1(),
+        ToolbarPosition::Left => strip.h_full().w(strip_thickness(position)).border_r_1(),
+        ToolbarPosition::Right => strip.h_full().w(strip_thickness(position)).border_l_1(),
     }
 }
 
@@ -466,57 +484,52 @@ pub fn icon_button(
         )
 }
 
-/// Shield icon with an "Administrator" label: green when running elevated, red
-/// otherwise; "Service", green, when not elevated but the elevated RWPI service
-/// (`service`, its process ID) collects what needs those rights. The label
-/// follows the toolbar's button style. The caller attaches `on_click` when
-/// neither (restart elevated).
+/// Where what needs administrator rights is collected, as an icon the size of
+/// [`icon_button`]'s, whatever the toolbar's button style, its meaning in the
+/// tooltip: a green shield when running elevated, the service icon (green) when
+/// not elevated but the elevated RWPI service (`service`, its process ID)
+/// collects it, a red shield otherwise. The caller attaches `on_click` in the
+/// last case (restart elevated).
 pub fn admin_indicator(
     id: impl Into<ElementId>,
-    layout: Layout,
     elevated: bool,
     service: Option<u32>,
     waiting: bool,
 ) -> Stateful<Div> {
-    let by_service = !elevated && service.is_some();
+    let (icon, color) = indicator_icon(elevated, service);
     let tip: gpui::SharedString = match (elevated, service, waiting) {
         (true, _, _) => "Running as administrator".into(),
         (false, Some(pid), _) => format!(
             "Data that needs administrator rights comes from the RWPI service (process {pid})"
         )
         .into(),
-        (false, None, false) => "Restart as administrator".into(),
+        (false, None, false) => {
+            "Not running as administrator: some data is missing. Click to restart as administrator"
+                .into()
+        }
         (false, None, true) => "Waiting for permission to restart as administrator…".into(),
-    };
-    let color = if elevated || by_service {
-        theme::GOOD
-    } else {
-        theme::BAD
-    };
-    let name = if by_service {
-        layout.name("Service", "Service")
-    } else {
-        layout.name("Administrator", "Admin")
     };
     div()
         .id(id)
         .flex()
         .items_center()
-        .gap_1p5()
-        .when(layout.buttons == ToolbarButtons::TextBelow, |d| {
-            d.flex_col().gap_0p5()
-        })
-        .px_2()
-        .py_0p5()
+        .justify_center()
+        .size(px(26.))
         .rounded_md()
-        .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
-        .when(!elevated && !by_service && !waiting, |d| {
+        .when(service.is_none() && !elevated && !waiting, |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(theme::PANEL)))
         })
         .tooltip(tooltip::text(tip))
-        .child(svg().path(SHIELD_ICON).size(px(14.)).text_color(rgb(color)))
-        .children(name)
+        .child(svg().path(icon).size(px(ICON_SIZE)).text_color(rgb(color)))
+}
+
+/// The administrator indicator's icon and colour.
+fn indicator_icon(elevated: bool, service: Option<u32>) -> (&'static str, u32) {
+    match (elevated, service) {
+        (true, _) => (SHIELD_ICON, theme::GOOD),
+        (false, Some(_)) => (KIND_SERVICE_ICON, theme::GOOD),
+        (false, None) => (SHIELD_ICON, theme::BAD),
+    }
 }
 
 #[cfg(test)]
@@ -545,6 +558,18 @@ mod tests {
             layout(ToolbarButtons::TextBelow, ToolbarUsage::NextLine).tab_height(),
             TEXT_BELOW_HEIGHT + FIGURE_LINE_HEIGHT
         );
+    }
+
+    #[test]
+    fn the_indicator_tells_where_privileged_data_comes_from() {
+        assert_eq!(indicator_icon(true, None), (SHIELD_ICON, theme::GOOD));
+        // Elevated, the UI reads it itself even if the service runs.
+        assert_eq!(indicator_icon(true, Some(4)), (SHIELD_ICON, theme::GOOD));
+        assert_eq!(
+            indicator_icon(false, Some(4)),
+            (KIND_SERVICE_ICON, theme::GOOD)
+        );
+        assert_eq!(indicator_icon(false, None), (SHIELD_ICON, theme::BAD));
     }
 
     #[test]

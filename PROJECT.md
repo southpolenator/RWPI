@@ -59,6 +59,7 @@ crates/
       pipe.rs             the service's pipe: instances, client identity (token), security descriptor
       shm.rs              the service's shared sections: one per client, read-only for it
       service_control.rs  the service in Windows: state, install, start, stop, uninstall; running as a service
+      window.rs           the main window's minimum size, changeable while it runs (subclass answering WM_GETMINMAXINFO)
     src/provider/         worker threads without GPUI (see "Data provider")
       worker.rs           worker thread, demands, scheduling
       channel.rs          worker → consumer channel (a future, or blocking)
@@ -84,6 +85,7 @@ crates/
     src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
+    src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
@@ -231,6 +233,27 @@ CPU tab's total load are the same readings.
   views pop-up (Applications) gets no tooltip: the pop-up shows instead. When
   the tabs do not fit, they scroll (Shift+wheel on a horizontal toolbar) and the
   administrator indicator and Settings stay in view.
+- **Minimum window size** (`window_size.rs`): the toolbar's minimum along it is
+  what it needs to show every tab, the administrator indicator and Settings,
+  measured as laid out (`on_children_prepainted` on the tab list, toolbar and
+  root: the toolbar's length less what its tab list and spacer got, plus the
+  tabs' full length), so every toolbar look has its own without its sizes
+  repeated. Across it, the toolbar adds its thickness, and the views strip for
+  areas with several views. Each view implements `views::MinSize`, the smallest
+  page it can be drawn on (a 100 × 100 px placeholder in every view until the
+  views get layouts for small windows); the window's minimum fits the toolbar
+  and every view shown on the machine, not only the current one, so switching
+  views does not resize the window. It is recomputed on every frame and set
+  only when it changes (a toolbar setting, the indicator's label, the display's
+  scale), capped to the screen (the tabs scroll beyond it); a window smaller
+  than a new minimum is enlarged, unless maximized. GPUI takes a minimum size
+  only when it creates the window, so `collectors::window::set_min_client_size`
+  subclasses it and raises `WM_GETMINMAXINFO`'s minimum tracking size; it is
+  called from a spawned task, since enlarging the window re-enters GPUI's window
+  procedure. Measured (release, 175 % scale, top toolbar): icon + short text,
+  usage on its own line 926 × 188 px; icon + text, usage on the same line
+  ~1446–1481 px wide (capped to the screen's 1463); icon only, usage off
+  447 × 172; left, icon + text, same line 348 × 468.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
   depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)

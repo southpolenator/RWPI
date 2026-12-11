@@ -158,6 +158,13 @@ fn from_right(p: &NetworkUsePoint, latest: Instant) -> f32 {
     latest.saturating_duration_since(p.at).as_secs_f32() / CHART_PER_PX.as_secs_f32()
 }
 
+impl crate::views::MinSize for NetworkView {
+    // Placeholder until the view gets a layout for small windows.
+    fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
+        gpui::size(gpui::px(100.), gpui::px(100.))
+    }
+}
+
 impl Render for NetworkView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.data.read(cx);
