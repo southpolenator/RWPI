@@ -15,11 +15,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::{format_share, AppsCpu, ProcessCpu};
-use rwpi_core::cpu_period::format_period;
-use rwpi_core::gpu::{split, AppsGpu, EngineKind, GpuAllocation, GpuMemoryShare, GpuProcess};
-use rwpi_core::memory::format_bytes;
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
+use rwpi_data::model::cpu_period::format_period;
+use rwpi_data::model::gpu::{
+    split, AppsGpu, EngineKind, GpuAllocation, GpuMemoryShare, GpuProcess,
+};
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,

@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
-use rwpi_collectors::bluetooth::{self, BluetoothCollector};
-use rwpi_core::bluetooth::{
+use rwpi_data::collectors::bluetooth::{self, BluetoothCollector};
+use rwpi_data::model::bluetooth::{
     BluetoothHistory, BluetoothUsage, BluetoothUsePoint, ClassicDevice, RadioInfo,
 };
+
+use rwpi_data::service::history::Recorded;
 
 use super::channel;
 use super::worker::{self, Demand, Pass, Schedule, Worker};
@@ -85,6 +87,19 @@ impl BluetoothData {
             _worker: worker,
             _receive: receive,
         }
+    }
+
+    /// Puts the RWPI service's history (taken before this process sampled) in
+    /// front of the chart's own points; `now` is when it arrived.
+    pub fn merge_service_history(&mut self, records: Vec<Recorded<BluetoothUsage>>, now: Instant) {
+        let points = records.into_iter().filter_map(|r| {
+            Some(BluetoothUsePoint {
+                at: now.checked_sub(r.age)?,
+                interval: r.interval,
+                usage: r.usage,
+            })
+        });
+        Rc::make_mut(&mut self.history).merge_older(points);
     }
 
     fn receive(&mut self, reading: Reading) {

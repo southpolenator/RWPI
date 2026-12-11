@@ -1,0 +1,208 @@
+//! The RWPI service: makes the [`Privileged`](crate::collectors::privileged::Privileged)
+//! calls for UIs that run without administrator rights.
+//!
+//! - [`server`]: the service's side ([`server::serve`]).
+//! - [`client`]: the UI's side ([`client::ServiceClient`], a `Privileged`).
+//! - [`source`]: the UI's choice between the service and this process.
+//! - [`protocol`]: the messages, rkyv-encoded: requests over the pipe,
+//!   answers through a shared section per client.
+
+pub mod client;
+pub mod history;
+pub mod protocol;
+pub mod server;
+pub mod source;
+
+pub use crate::collectors::pipe::PIPE_NAME;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::client::ServiceClient;
+    use super::history::HistoryKeeper;
+    use super::server::{serve, Access};
+    use crate::collectors::pipe::{current_user, Listener};
+    use crate::collectors::privileged::{Host, Privileged, ScanRequest, ThreadQuery};
+    use crate::model::process_map::ProcessId;
+    use std::sync::Arc;
+
+    fn pipe_name(test: &str) -> String {
+        format!(r"\\.\pipe\RWPI-test-service-{test}-{}", std::process::id())
+    }
+
+    fn start(test: &str, access: Access) -> String {
+        let name = pipe_name(test);
+        let listener = Listener::create(&name).expect("create the pipe");
+        std::thread::spawn(move || {
+            serve(
+                listener,
+                access,
+                Host::new(),
+                Arc::new(HistoryKeeper::new()),
+            )
+        });
+        name
+    }
+
+    fn this_process() -> ProcessId {
+        let reading = crate::collectors::process::ProcessLister::default()
+            .entries()
+            .expect("process list");
+        let me = reading
+            .iter()
+            .find(|e| e.memory.pid == std::process::id())
+            .expect("this process is listed");
+        ProcessId {
+            pid: me.memory.pid,
+            create_time: me.create_time,
+        }
+    }
+
+    #[test]
+    fn calls_are_answered_through_the_service() {
+        let name = start(
+            "calls",
+            Access {
+                users: vec![current_user().expect("user")],
+                administrators: false,
+            },
+        );
+        let mut client = ServiceClient::connect(&name, Some(std::process::id()))
+            .expect("connect")
+            .expect("the service is listening");
+        let me = this_process();
+        assert_eq!(client.open_processes(&[me]).expect("open"), vec![true]);
+        assert_eq!(
+            client.process_ends(&[me]).expect("ends"),
+            vec![None],
+            "running"
+        );
+        client.close_processes(&[me]).expect("close");
+        let lines = client.command_lines(&[me]).expect("command lines");
+        assert!(lines[0].as_deref().is_some_and(|l| !l.is_empty()));
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let details = client
+            .thread_details(&[ThreadQuery {
+                pid: me.pid,
+                tid,
+                start_address: 0,
+            }])
+            .expect("thread details");
+        assert_eq!(details.len(), 1);
+        // A whole scan: larger than the first section, so it grows.
+        let attribution = client
+            .scan(&ScanRequest {
+                processes: Vec::new(),
+                recheck: None,
+                match_contents: true,
+                classify_private: true,
+            })
+            .expect("scan");
+        assert!(attribution.processes.iter().any(|p| p.pid == me.pid));
+        // Another client at the same time.
+        let mut second = ServiceClient::connect(&name, None)
+            .expect("connect")
+            .expect("a second client is served");
+        assert_eq!(second.open_processes(&[me]).expect("open"), vec![true]);
+    }
+
+    #[test]
+    fn the_service_keeps_chart_history_when_asked() {
+        let name = start(
+            "history",
+            Access {
+                users: vec![current_user().expect("user")],
+                administrators: false,
+            },
+        );
+        let mut client = ServiceClient::connect(&name, None)
+            .expect("connect")
+            .expect("the service is listening");
+        assert!(!client.keeps_history().expect("settings"), "off by default");
+        assert!(client.chart_history().expect("history").cpu.is_empty());
+        client.keep_history(true).expect("switch on");
+        assert!(client.keeps_history().expect("settings"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let history = loop {
+            let history = client.chart_history().expect("history");
+            if history.cpu.len() >= 2 || std::time::Instant::now() > deadline {
+                break history;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        assert!(history.cpu.len() >= 2, "sampled every second");
+        assert!(history.cpu[0].age > history.cpu[1].age, "oldest first");
+        client.keep_history(false).expect("switch off");
+        assert!(client.chart_history().expect("history").cpu.is_empty());
+    }
+
+    #[test]
+    fn users_not_admitted_and_impostors_are_refused() {
+        let name = start(
+            "refused",
+            Access {
+                users: vec!["S-1-5-21-0-0-0-1001".into()],
+                administrators: false,
+            },
+        );
+        let refused = ServiceClient::connect(&name, None).err().expect("refused");
+        assert!(
+            format!("{refused:#}").contains("may not use"),
+            "{refused:#}"
+        );
+        // The server is not the process the client expects.
+        let wrong = ServiceClient::connect(&name, Some(std::process::id() + 1))
+            .err()
+            .expect("wrong server");
+        assert!(
+            format!("{wrong:#}").contains("not by the RWPI service"),
+            "{wrong:#}"
+        );
+    }
+
+    #[test]
+    fn a_service_of_another_version_is_told_apart() {
+        use super::client::OtherVersion;
+        use super::protocol::{other_version, read_hello, VERSION};
+        // A newer service answers in the fixed handshake; one from before it
+        // could not read the hello and hangs up.
+        for (test, reply) in [("newer", Some(VERSION + 1)), ("older", None)] {
+            let name = pipe_name(test);
+            let mut listener = Listener::create(&name).expect("create the pipe");
+            let server = std::thread::spawn(move || {
+                let mut connection = listener.accept().expect("accept").expect("a client");
+                let hello = connection.reader.read().expect("read").expect("hello");
+                assert_eq!(read_hello(hello), Some(VERSION));
+                if let Some(version) = reply {
+                    connection
+                        .writer
+                        .write(&other_version(version))
+                        .expect("reply");
+                }
+            });
+            let error = ServiceClient::connect(&name, None).err().expect("refused");
+            assert_eq!(
+                error.downcast_ref::<OtherVersion>(),
+                Some(&OtherVersion { service: reply }),
+                "{error:#}"
+            );
+            server.join().expect("server");
+        }
+        // And the real service tells a UI of another version its own.
+        let name = start(
+            "version",
+            Access {
+                users: vec![current_user().expect("user")],
+                administrators: true,
+            },
+        );
+        let (mut reader, mut writer, _) = crate::collectors::pipe::connect(&name)
+            .expect("connect")
+            .expect("served");
+        writer
+            .write(&super::protocol::hello(VERSION + 1))
+            .expect("hello");
+        let reply = reader.read().expect("read").expect("a reply");
+        assert_eq!(super::protocol::read_other_version(reply), Some(VERSION));
+    }
+}

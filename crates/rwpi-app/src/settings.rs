@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use gpui::Global;
-use rwpi_collectors::power::PowerSource;
-use rwpi_collectors::working_set::ScanDetail;
-use rwpi_core::attribution::Noticeable;
+use rwpi_data::collectors::power::PowerSource;
+use rwpi_data::collectors::working_set::ScanDetail;
+use rwpi_data::model::attribution::Noticeable;
 
 use crate::provider::Schedule;
 

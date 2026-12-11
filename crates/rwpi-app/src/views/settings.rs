@@ -7,14 +7,18 @@ use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Div, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, Stateful, Window,
 };
-use rwpi_core::attribution::Noticeable;
+use rwpi_data::collectors::service_control::{self, Status};
+use rwpi_data::collectors::{elevation, pipe};
+use rwpi_data::model::attribution::Noticeable;
+use rwpi_data::service::protocol;
+use rwpi_data::service::source::{with_running_service, Origin};
 
 use crate::{
     components::{
         scrollbar::{scroll_y, ScrollState},
         widgets::{heading, muted, segment, segmented},
     },
-    provider::Present,
+    provider::{DataProvider, Present},
     settings::{Choice, Settings},
     theme,
 };
@@ -44,16 +48,18 @@ enum Tab {
     Refresh,
     Scanning,
     Display,
+    Service,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Refresh, Tab::Scanning, Tab::Display];
+    const ALL: [Tab; 4] = [Tab::Refresh, Tab::Scanning, Tab::Display, Tab::Service];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Refresh => "Refresh",
             Tab::Scanning => "Scanning",
             Tab::Display => "Display",
+            Tab::Service => "Service",
         }
     }
 }
@@ -64,6 +70,16 @@ pub struct Dismissed;
 pub struct SettingsDialog {
     focus: FocusHandle,
     tab: Tab,
+    /// The RWPI service's state, read when the Service tab is shown and after
+    /// each action.
+    service: Option<Status>,
+    /// Whether the running service keeps the charts' history; `None` until read
+    /// (or without a running service).
+    keep_history: Option<bool>,
+    /// A service action is running (its label).
+    busy: Option<&'static str>,
+    /// How the last service action ended.
+    outcome: Option<String>,
     /// Scroll position of the shown tab's content.
     scroll: ScrollState,
 }
@@ -81,6 +97,10 @@ impl SettingsDialog {
         Self {
             focus: cx.focus_handle(),
             tab: Tab::Refresh,
+            service: None,
+            keep_history: None,
+            busy: None,
+            outcome: None,
             scroll: ScrollState::default(),
         }
     }
@@ -98,6 +118,10 @@ impl SettingsDialog {
     fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
+            if tab == Tab::Service {
+                self.read_service();
+                self.read_keep_history(cx);
+            }
             // Each tab opens at its top.
             self.scroll = ScrollState::default();
             cx.notify();
@@ -138,6 +162,12 @@ impl SettingsDialog {
                  and disk I/O counted always."
                     .to_owned(),
             ),
+            Tab::Service => (
+                self.service_section(cx),
+                "Installing and removing the service ask for administrator rights once. 
+                 The service program is copied to Program Files and starts with Windows."
+                    .to_owned(),
+            ),
             Tab::Display => {
                 let marks = Noticeable::default();
                 (
@@ -158,6 +188,185 @@ impl SettingsDialog {
             .py_4()
             .child(section)
             .child(muted(defaults))
+    }
+
+    /// Asks the running service, off the UI thread, whether it keeps history.
+    fn read_keep_history(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async { with_running_service(|s| s.keeps_history()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.keep_history = match read {
+                    Ok(on) => on,
+                    Err(e) => {
+                        tracing::warn!("cannot read the service's settings: {e:#}");
+                        None
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switches the service's chart history, off the UI thread.
+    fn set_keep_history(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.keep_history = Some(on);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let set = cx
+                .background_spawn(async move { with_running_service(|s| s.keep_history(on)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = set {
+                    this.outcome = Some(format!("Chart history: {e:#}"));
+                }
+                this.read_keep_history(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn read_service(&mut self) {
+        self.service = match service_control::status() {
+            Ok(status) => Some(status),
+            Err(e) => {
+                tracing::warn!("cannot read the RWPI service's state: {e:#}");
+                None
+            }
+        };
+    }
+
+    /// The RWPI service: its state, where the data comes from, and what can be
+    /// done with it.
+    fn service_section(&self, cx: &mut Context<Self>) -> Div {
+        let origin = DataProvider::global(cx).apps.read(cx).origin();
+        let state = match self.service {
+            None => "Unknown".to_string(),
+            Some(Status::NotInstalled) => "Not installed".to_string(),
+            Some(Status::Stopped) => "Installed, stopped".to_string(),
+            Some(Status::Changing) => "Starting or stopping".to_string(),
+            Some(Status::Running { pid }) => format!("Running (process {pid})"),
+        };
+        let used = match origin {
+            Origin::Service { elevated: true, .. } => {
+                "The service, with administrator rights".to_string()
+            }
+            Origin::Service { .. } => "The service, without administrator rights".to_string(),
+            Origin::Local { elevated: true } => "This app (running as administrator)".to_string(),
+            Origin::Local { elevated: false } => {
+                "This app, without administrator rights: per-application data is limited"
+                    .to_string()
+            }
+        };
+        let mut actions: Vec<(&'static str, ServiceAction)> = Vec::new();
+        match self.service {
+            Some(Status::NotInstalled) => actions.push(("Install", ServiceAction::Install)),
+            Some(Status::Stopped) => {
+                actions.push(("Start", ServiceAction::Start));
+                actions.push(("Update", ServiceAction::Install));
+                actions.push(("Remove", ServiceAction::Uninstall));
+            }
+            Some(Status::Running { .. }) => {
+                actions.push(("Stop", ServiceAction::Stop));
+                actions.push(("Update", ServiceAction::Install));
+                actions.push(("Remove", ServiceAction::Uninstall));
+            }
+            Some(Status::Changing) | None => {}
+        }
+        // Running but not used: most likely another build of RWPI installed it.
+        let mismatch = matches!(self.service, Some(Status::Running { .. }))
+            && matches!(origin, Origin::Local { .. });
+        let controls = match self.busy {
+            Some(label) => div().text_sm().child(format!("{label}…")),
+            None => {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(actions.into_iter().enumerate().map(|(i, (label, action))| {
+                        button(("service-action", i), label).on_click(cx.listener(
+                            move |this, _, _, cx| this.run_service_action(action, label, cx),
+                        ))
+                    }))
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("RWPI service"))
+            .child(muted(
+                "Collects what needs administrator rights (memory of every process, network and 
+                 disk use per process, short-lived processes), so this app runs without them.",
+            ))
+            .child(row("State", div().text_sm().child(state)))
+            .child(row("Data from", div().text_sm().child(used)))
+            .when(mismatch, |d| {
+                d.child(muted(
+                    "The service runs but this app does not use it: it may be from another 
+                     build of RWPI. Update it.",
+                ))
+            })
+            .child(row("Service", controls))
+            .when_some(self.keep_history, |d, on| {
+                d.child(row(
+                    "Chart history",
+                    segmented([false, true].map(|value| {
+                        segment(
+                            ("keep-history", usize::from(value)),
+                            if value { "On" } else { "Off" },
+                            on == value,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_keep_history(value, cx)),
+                        )
+                    })),
+                ))
+                .child(muted(
+                    "On, the service samples the charts every second (about 2-3 ms of CPU per \
+                     second, from Windows' start) and keeps the last hour; RWPI shows it when \
+                     it starts. Off forgets it.",
+                ))
+            })
+            .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome)))
+    }
+
+    /// Runs `action` off the UI thread (installing waits for the UAC prompt),
+    /// then reads the service's state again and has the data use it.
+    fn run_service_action(
+        &mut self,
+        action: ServiceAction,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = Some(match action {
+            ServiceAction::Install => "Installing",
+            ServiceAction::Uninstall => "Removing",
+            ServiceAction::Start => "Starting",
+            ServiceAction::Stop => "Stopping",
+        });
+        self.outcome = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { action.run() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                this.outcome = Some(match result {
+                    Ok(Some(done)) => done.to_string(),
+                    Ok(None) => format!("{label}: cancelled."),
+                    Err(e) => format!("{label} failed: {e:#}"),
+                });
+                this.read_service();
+                this.read_keep_history(cx);
+                // The data moves to the service at its next call; leaving it is
+                // noticed at the next call too.
+                DataProvider::global(cx).apps.read(cx).reconnect_service();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
@@ -510,7 +719,73 @@ fn tab_button(
         .child(label)
 }
 
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
+/// What can be done with the RWPI service.
+#[derive(Clone, Copy)]
+pub(crate) enum ServiceAction {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+}
+
+impl ServiceAction {
+    /// Does it, blocking; `Ok(None)` when the user declined the UAC prompt.
+    pub(crate) fn run(self) -> anyhow::Result<Option<&'static str>> {
+        let elevated =
+            |mut args: Vec<String>, done: &'static str| -> anyhow::Result<Option<&'static str>> {
+                let program = std::env::current_exe()?
+                    .parent()
+                    .map(|dir| dir.join(service_control::PROGRAM))
+                    .filter(|program| program.exists())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{} is not next to this program", service_control::PROGRAM)
+                    })?;
+                // So that this window can come back to the front when it ends.
+                args.extend(["--return-focus".into(), std::process::id().to_string()]);
+                match elevation::run_elevated(&program, args)? {
+                    None => Ok(None),
+                    Some(0) => Ok(Some(done)),
+                    Some(code) if code == u32::from(service_control::EXIT_OTHER_BUILD) => {
+                        anyhow::bail!(
+                            "{} next to this program is another build of RWPI; build both \
+                             (cargo build --release -p rwpi-app -p rwpi-service)",
+                            service_control::PROGRAM
+                        )
+                    }
+                    Some(code) => anyhow::bail!(
+                        "{} ended with exit code {code}; run it from an administrator terminal 
+                     to see why",
+                        service_control::PROGRAM
+                    ),
+                }
+            };
+        match self {
+            ServiceAction::Install => elevated(
+                vec![
+                    "install".into(),
+                    "--user".into(),
+                    pipe::current_user()?,
+                    "--protocol".into(),
+                    protocol::VERSION.to_string(),
+                ],
+                "The service is installed and running.",
+            ),
+            ServiceAction::Uninstall => {
+                elevated(vec!["uninstall".into()], "The service is removed.")
+            }
+            ServiceAction::Start => {
+                service_control::start()?;
+                Ok(Some("The service is running."))
+            }
+            ServiceAction::Stop => {
+                service_control::stop()?;
+                Ok(Some("The service is stopped."))
+            }
+        }
+    }
+}
+
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .px_4()

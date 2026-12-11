@@ -10,7 +10,7 @@ pub struct OverviewView {
 
 impl OverviewView {
     pub fn new() -> Self {
-        let os_version = match rwpi_collectors::system::windows_version() {
+        let os_version = match rwpi_data::collectors::system::windows_version() {
             Ok(v) => v.to_string(),
             Err(e) => {
                 tracing::warn!("failed to query Windows version: {e:#}");

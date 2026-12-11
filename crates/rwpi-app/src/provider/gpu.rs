@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
-use rwpi_collectors::gpu::{self, GpuCollector};
-use rwpi_core::gpu::{GpuHistory, GpuInfo, GpuUsage, GpuUsePoint};
+use rwpi_data::collectors::gpu::{self, GpuCollector};
+use rwpi_data::model::gpu::{GpuHistory, GpuInfo, GpuUsage, GpuUsePoint};
+
+use rwpi_data::service::history::Recorded;
 
 use super::channel;
 use super::worker::{self, Demand, Pass, Schedule, Worker};
@@ -88,6 +90,19 @@ impl GpuData {
             _worker: worker,
             _receive: receive,
         }
+    }
+
+    /// Puts the RWPI service's history (taken before this process sampled) in
+    /// front of the chart's own points; `now` is when it arrived.
+    pub fn merge_service_history(&mut self, records: Vec<Recorded<GpuUsage>>, now: Instant) {
+        let points = records.into_iter().filter_map(|r| {
+            Some(GpuUsePoint {
+                at: now.checked_sub(r.age)?,
+                interval: r.interval,
+                usage: r.usage,
+            })
+        });
+        Rc::make_mut(&mut self.history).merge_older(points);
     }
 
     fn receive(&mut self, reading: Reading) {

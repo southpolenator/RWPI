@@ -11,9 +11,9 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
     Stateful, Window,
 };
-use rwpi_core::gpu::{format_temperature, GpuHistory, GpuInfo, GpuUse, GpuUsePoint};
-use rwpi_core::memory::format_bytes;
-use rwpi_core::npu::{format_frequency, memory_scale};
+use rwpi_data::model::gpu::{format_temperature, GpuHistory, GpuInfo, GpuUse, GpuUsePoint};
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::npu::{format_frequency, memory_scale};
 
 use super::cpu::{
     detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,

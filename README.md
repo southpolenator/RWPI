@@ -6,8 +6,8 @@ Windows performance monitoring app written in Rust, with a GPUI front end.
 
 | Crate | Role |
 |-------|------|
-| `rwpi-core` | Platform-independent data model and computations (grouping into applications, attribution, CPU use, histories) |
-| `rwpi-collectors` | Windows data sources (PDH counters, process list, working sets, network adapters and sockets, disks and volumes, GPUs and NPUs, Bluetooth, ETW) |
+| `rwpi-data` | The data library: data model and computations (`model`), Windows data sources (`collectors`), worker threads (`provider`), the RWPI service's protocol (`service`) |
+| `rwpi-service` | The RWPI service: makes the calls that need administrator rights for the UI |
 | `rwpi-app` | GPUI application: window, views, reusable components, theme |
 
 Data flow: `collectors` (worker threads) -> (channel) -> data provider cache -> `app` views
@@ -23,6 +23,32 @@ cargo run --release -p rwpi-app
 
 Run and profile the release build; debug builds are much slower and only meant for
 debugging.
+
+### The RWPI service: elevated data without running the UI as administrator
+
+Settings › Service › Install installs the RWPI service (one UAC prompt): it copies
+`rwpi-service.exe` from next to `rwpi.exe` to `%ProgramFiles%\RWPI` and starts it
+with Windows. From then on the UI finds it at startup, shows "Service" (green)
+instead of "Administrator" in the toolbar, and gets what needs administrator
+rights from it (memory of every process, network and disk use per process,
+short-lived processes, GPU memory split). Without the service, or if it stops,
+the UI does that itself, as far as its own rights allow. After rebuilding (build both
+`rwpi-app` and `rwpi-service`), RWPI notices at startup that the installed service
+is another build and offers to update it (one click and the UAC prompt); Settings ›
+Service › Update does the same. With Chart history on (Settings › Service, off by
+default), the service also keeps the last hour of every chart, so the charts are
+not empty when RWPI starts. See [PROJECT.md](PROJECT.md), "The RWPI service".
+
+While developing, the service can also run from a console:
+
+```sh
+cargo build --release -p rwpi-app -p rwpi-service
+target/release/rwpi-service.exe     # in an administrator terminal
+RWPI_SERVICE_CONSOLE=1 target/release/rwpi.exe
+```
+
+The UI uses a service it did not find installed only with `RWPI_SERVICE_CONSOLE`
+set.
 
 The first build takes several minutes because GPUI is compiled from the Zed repository
 (pinned to a fixed commit in `Cargo.toml`).

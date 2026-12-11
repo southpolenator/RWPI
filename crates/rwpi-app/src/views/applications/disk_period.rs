@@ -6,10 +6,10 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::cpu_period::{CpuPeriod, CpuTotals, ProcessTotals};
-use rwpi_core::disk::{DiskBytes, DiskPeriod};
-use rwpi_core::memory::format_bytes;
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::cpu_period::{CpuPeriod, CpuTotals, ProcessTotals};
+use rwpi_data::model::disk::{DiskBytes, DiskPeriod};
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::process_map::ProcessId;
 
 use super::disk::{READ_COLOR, WRITE_COLOR};
 use super::summary_period::instance;
@@ -179,7 +179,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
                     text.push_str(&format!(
                         " It was counted for {} of the period: the trace runs only while \
                          an Applications page shows it (Settings › Scanning).",
-                        rwpi_core::cpu_period::format_period(disk.covered)
+                        rwpi_data::model::cpu_period::format_period(disk.covered)
                     ));
                 }
                 lines.push(muted(text));

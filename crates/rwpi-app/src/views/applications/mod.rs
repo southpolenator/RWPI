@@ -28,18 +28,17 @@ use gpui::{
     Entity, EventEmitter, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText,
     Task, UnderlineStyle, Window,
 };
-use rwpi_collectors::elevation;
-use rwpi_collectors::power::{self, ClockTime, PowerSource};
-use rwpi_core::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
-use rwpi_core::apps::{service_name, AppKind, Service};
-use rwpi_core::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
-use rwpi_core::cpu_period::CpuPeriod;
-use rwpi_core::disk::{AppsDisk, DiskPeriod};
-use rwpi_core::gpu::{AppsGpu, EngineKind, GpuInfo, GpuPeriod};
-use rwpi_core::network::{AppsNetwork, NetworkPeriod};
-use rwpi_core::npu::{AppsNpu, NpuPeriod};
-use rwpi_core::process_map::ProcessId;
-use rwpi_core::roles::MAIN_ROLE;
+use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
+use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
+use rwpi_data::model::apps::{service_name, AppKind, Service};
+use rwpi_data::model::attribution::{AppAttribution, Attribution, ProcessAttribution, SharedMode};
+use rwpi_data::model::cpu_period::CpuPeriod;
+use rwpi_data::model::disk::{AppsDisk, DiskPeriod};
+use rwpi_data::model::gpu::{AppsGpu, EngineKind, GpuInfo, GpuPeriod};
+use rwpi_data::model::network::{AppsNetwork, NetworkPeriod};
+use rwpi_data::model::npu::{AppsNpu, NpuPeriod};
+use rwpi_data::model::process_map::ProcessId;
+use rwpi_data::model::roles::MAIN_ROLE;
 
 use crate::{
     assets::{
@@ -497,7 +496,7 @@ impl MemoryData {
     }
 }
 
-/// Every engine of `gpus`, in the order of [`rwpi_core::gpu::AppsGpu::engines`]:
+/// Every engine of `gpus`, in the order of [`rwpi_data::model::gpu::AppsGpu::engines`]:
 /// its display name, with the GPU's when there are several, and kind.
 fn gpu_engines(gpus: &[GpuInfo]) -> Vec<(String, EngineKind)> {
     gpus.iter()
@@ -644,6 +643,8 @@ pub struct ApplicationsView {
     /// A GPU is discrete: per-process dedicated GPU memory means something (an
     /// integrated GPU's is always empty).
     discrete_gpu: bool,
+    /// An integrated GPU, whose memory is RAM.
+    integrated_gpu: bool,
     /// How Applications › Memory labels the GPU and NPU memory it counts ("GPU &
     /// NPU"); `None` where it counts none.
     device_memory: Option<&'static str>,
@@ -704,15 +705,16 @@ impl ApplicationsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
-        let elevated = elevation::is_elevated();
         let present = Present::of(cx);
         let gpus = DataProvider::global(cx).gpu.read(cx).gpus();
         let gpu_engines = gpu_engines(&gpus);
         let discrete_gpu = gpus.iter().any(|g| !g.integrated);
-        let device_memory =
-            device_memory_label(elevated, gpus.iter().any(|g| g.integrated), present.npu);
-        let gpu_ids = gpus.iter().map(|g| g.id).collect();
+        let integrated_gpu = gpus.iter().any(|g| g.integrated);
         let data = DataProvider::global(cx).apps.clone();
+        // Collected with administrator rights: by this process, or by the helper.
+        let elevated = data.read(cx).elevated();
+        let device_memory = device_memory_label(elevated, integrated_gpu, present.npu);
+        let gpu_ids = gpus.iter().map(|g| g.id).collect();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
             cx.notify();
@@ -749,6 +751,7 @@ impl ApplicationsView {
             present,
             gpu_engines,
             discrete_gpu,
+            integrated_gpu,
             device_memory,
             gpu_ids,
             gpu_memory: None,
@@ -795,7 +798,7 @@ impl ApplicationsView {
             elevated,
             values: Values::Exact,
             // Static; read once.
-            usable_ram: rwpi_collectors::system::usable_memory()
+            usable_ram: rwpi_data::collectors::system::usable_memory()
                 .inspect_err(|e| tracing::warn!("cannot read the usable RAM: {e:#}"))
                 .ok(),
             _power_watch: power_watch,
@@ -805,6 +808,14 @@ impl ApplicationsView {
     /// Takes in the parts of the provider's data that are newer than those shown.
     fn take_data(&mut self, cx: &App) {
         let data = self.data.read(cx);
+        // The helper went away and this process took over, or the other way round.
+        let elevated = data.elevated();
+        if elevated != self.elevated {
+            self.elevated = elevated;
+            self.device_memory =
+                device_memory_label(elevated, self.integrated_gpu, self.present.npu);
+            self.update_demands(cx);
+        }
         let seen = self.seen;
         if data.seq() == seen {
             return;
@@ -923,8 +934,8 @@ impl ApplicationsView {
 
     /// Has CPU samples describe the threads of `key`'s application from the next
     /// one on; returns whether that changed.
-    fn inspect(&self, key: Option<&str>, cx: &App) -> bool {
-        self.data.read(cx).inspect(key)
+    fn inspect(&self, key: Option<&str>, cx: &mut App) -> bool {
+        self.data.update(cx, |data, _| data.inspect(key))
     }
 
     /// The network data shown has traffic per process (elevated).
@@ -1500,7 +1511,7 @@ const EXITED_OPACITY: f32 = 0.5;
 
 /// "exited 12:44:17", next to an exited process's name.
 fn exit_label(exit: &ExitInfo) -> String {
-    match rwpi_collectors::power::clock_time_of(exit.time) {
+    match rwpi_data::collectors::power::clock_time_of(exit.time) {
         Some(at) => format!("exited {at}"),
         None => "exited".into(),
     }
@@ -1508,7 +1519,7 @@ fn exit_label(exit: &ExitInfo) -> String {
 
 /// When and how a process ended, and whether its processor time is estimated.
 fn exit_description(exit: &ExitInfo) -> String {
-    let mut text = match rwpi_collectors::power::clock_time_of(exit.time) {
+    let mut text = match rwpi_data::collectors::power::clock_time_of(exit.time) {
         Some(at) => format!("Exited at {at}"),
         None => "Exited".into(),
     };
@@ -1964,7 +1975,7 @@ mod tests {
     /// One application with a running process using `running` and exited
     /// processes using `exited` each.
     fn cpu_with_exited(running: f64, exited: &[f64]) -> AppsCpu {
-        use rwpi_core::app_cpu::CpuUse;
+        use rwpi_data::model::app_cpu::CpuUse;
         let process = |pid: u32, user: f64, exit: bool| ProcessCpu {
             pid,
             name: format!("p{pid}.exe"),

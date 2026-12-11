@@ -9,8 +9,7 @@ name = "rwpi"
 path = "src/main.rs"
 
 [dependencies]
-rwpi-core.workspace = true
-rwpi-collectors.workspace = true
+rwpi-data.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 anyhow.workspace = true

@@ -9,12 +9,12 @@ use gpui::{
     anchored, deferred, div, point, prelude::*, px, rgb, Anchor, AnyElement, Context, Div, Entity,
     FontWeight, MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
-use rwpi_collectors::{cpu::cpu_info, power};
-use rwpi_core::cpu::{
+use rwpi_data::collectors::{cpu::cpu_info, power};
+use rwpi_data::model::cpu::{
     format_count, format_mhz, format_uptime, speed_scale, CpuHistory, CpuInfo, CpuSample,
     CpuUsePoint, Load, MaxSpeed,
 };
-use rwpi_core::memory::format_bytes;
+use rwpi_data::model::memory::format_bytes;
 
 use crate::{
     components::{

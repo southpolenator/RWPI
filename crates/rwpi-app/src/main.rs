@@ -12,7 +12,7 @@ mod settings;
 mod theme;
 mod views;
 
-use rwpi_collectors::elevation;
+use rwpi_data::collectors::elevation;
 
 fn main() {
     let restore = restore::Restore::parse(std::env::args().skip(1));

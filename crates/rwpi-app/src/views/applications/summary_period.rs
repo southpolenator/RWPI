@@ -6,15 +6,15 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::format_share;
-use rwpi_core::apps::AppKind;
-use rwpi_core::cpu_period::{CpuPeriod, ProcessTotals};
-use rwpi_core::disk::DiskPeriod;
-use rwpi_core::gpu::GpuPeriod;
-use rwpi_core::memory::format_bytes;
-use rwpi_core::network::{NetworkPeriod, Traffic};
-use rwpi_core::npu::NpuPeriod;
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::format_share;
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::cpu_period::{CpuPeriod, ProcessTotals};
+use rwpi_data::model::disk::DiskPeriod;
+use rwpi_data::model::gpu::GpuPeriod;
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::network::{NetworkPeriod, Traffic};
+use rwpi_data::model::npu::NpuPeriod;
+use rwpi_data::model::process_map::ProcessId;
 
 use super::summary::{
     disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK, COL_GPU,

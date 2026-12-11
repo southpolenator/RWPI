@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/rwpi-core", "crates/rwpi-collectors", "crates/rwpi-app"]
+members = [
+    "crates/rwpi-data",
+    "crates/rwpi-service",
+    "crates/rwpi-app",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,8 +12,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-rwpi-core = { path = "crates/rwpi-core" }
-rwpi-collectors = { path = "crates/rwpi-collectors" }
+rwpi-data = { path = "crates/rwpi-data" }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -18,6 +21,18 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "1a3f9de444956e28a
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1a3f9de444956e28a311aba3ed87ccc0086626eb" }
 windows = "0.61"
 embed-resource = "3"
+# What the RWPI service and the UI exchange: rkyv (validated), over the pipe and
+# shared memory.
+rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck"] }
+# serde derives on the model types, and the other encodings: for the benchmarks
+# only (rwpi-data's examples/wire_cost.rs and remote_cost.rs), which compare
+# them with rkyv. bincode 3 is an empty tombstone release; 2.0 is the last
+# working one.
+serde = { version = "1", default-features = false, features = ["std", "derive", "rc"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+bincode = { version = "=2.0.1", default-features = false, features = ["std", "serde"] }
+rmp-serde = "1"
+serde_json = "1"
 
 # In debug builds gpui_windows tries to enable the DirectX debug layer, which needs
 # the optional Windows "Graphics Tools" feature; without it, it logs a spurious ERROR.

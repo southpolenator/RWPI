@@ -6,11 +6,11 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::{format_share, AppsCpu, ProcessCpu};
-use rwpi_core::cpu_period::format_period;
-use rwpi_core::memory::format_bytes;
-use rwpi_core::npu::{format_busy, AppsNpu, NpuProcess};
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
+use rwpi_data::model::cpu_period::format_period;
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::npu::{format_busy, AppsNpu, NpuProcess};
+use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,

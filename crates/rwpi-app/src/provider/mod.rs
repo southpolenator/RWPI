@@ -12,16 +12,21 @@
 
 pub mod apps;
 pub mod bluetooth;
-mod channel;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;
 pub mod memory;
 pub mod network;
 pub mod npu;
-pub mod worker;
+
+use rwpi_data::provider::channel;
+pub use rwpi_data::provider::worker;
+
+use std::time::Instant;
 
 use gpui::{App, AppContext, Entity, Global};
+use rwpi_data::service::client::OtherVersion;
+use rwpi_data::service::source::installed_chart_history;
 
 pub use apps::AppsData;
 pub use bluetooth::BluetoothData;
@@ -42,6 +47,15 @@ pub struct DataProvider {
     pub npu: Entity<NpuData>,
     pub bluetooth: Entity<BluetoothData>,
     pub apps: Entity<AppsData>,
+    /// What connecting at startup found out about the installed RWPI service.
+    pub service: Entity<ServiceCheck>,
+}
+
+/// What connecting at startup found out about the installed RWPI service.
+#[derive(Default)]
+pub struct ServiceCheck {
+    /// The service is another build of RWPI, which this one cannot use.
+    pub other_version: Option<OtherVersion>,
 }
 
 impl Global for DataProvider {}
@@ -58,8 +72,82 @@ impl DataProvider {
             npu: cx.new(NpuData::new),
             bluetooth: cx.new(BluetoothData::new),
             apps: cx.new(AppsData::new),
+            service: cx.new(|_| ServiceCheck::default()),
         };
+        let charts = (
+            provider.cpu.clone(),
+            provider.memory.clone(),
+            provider.network.clone(),
+            provider.disk.clone(),
+            provider.gpu.clone(),
+            provider.npu.clone(),
+            provider.bluetooth.clone(),
+        );
+        let service = provider.service.clone();
         cx.set_global(provider);
+        // The RWPI service's chart history, if it keeps one, for the time before
+        // this process started; fetched once, off the UI thread. Connecting also
+        // tells whether the service is another build (`ServiceCheck`).
+        cx.spawn(async move |cx| {
+            let fetched = cx
+                .background_spawn(async { installed_chart_history() })
+                .await;
+            let history = match fetched {
+                Ok(Some(history)) => history,
+                Ok(None) => return,
+                Err(e) => {
+                    if let Some(&other) = e.downcast_ref::<OtherVersion>() {
+                        tracing::info!("the installed RWPI service is another build: {other}");
+                        cx.update(|cx| {
+                            service.update(cx, |check, cx| {
+                                check.other_version = Some(other);
+                                cx.notify();
+                            })
+                        });
+                    } else {
+                        tracing::warn!("cannot fetch the service's chart history: {e:#}");
+                    }
+                    return;
+                }
+            };
+            let now = Instant::now();
+            tracing::info!(
+                "chart history from the RWPI service: {} s",
+                history.cpu.first().map_or(0, |r| r.age.as_secs())
+            );
+            let (cpu, memory, network, disk, gpu, npu, bluetooth) = charts;
+            cx.update(|cx| {
+                cpu.update(cx, |d, cx| {
+                    d.merge_service_history(history.cpu, now);
+                    cx.notify();
+                });
+                memory.update(cx, |d, cx| {
+                    d.merge_service_history(history.memory, now);
+                    cx.notify();
+                });
+                network.update(cx, |d, cx| {
+                    d.merge_service_history(history.network, now);
+                    cx.notify();
+                });
+                disk.update(cx, |d, cx| {
+                    d.merge_service_history(history.disk, now);
+                    cx.notify();
+                });
+                gpu.update(cx, |d, cx| {
+                    d.merge_service_history(history.gpu, now);
+                    cx.notify();
+                });
+                npu.update(cx, |d, cx| {
+                    d.merge_service_history(history.npu, now);
+                    cx.notify();
+                });
+                bluetooth.update(cx, |d, cx| {
+                    d.merge_service_history(history.bluetooth, now);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn global(cx: &App) -> &Self {

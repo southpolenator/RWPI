@@ -1,0 +1,15 @@
+[package]
+name = "rwpi-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rwpi-service"
+path = "src/main.rs"
+
+[dependencies]
+rwpi-data.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

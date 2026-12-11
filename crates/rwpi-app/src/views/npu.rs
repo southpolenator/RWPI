@@ -9,8 +9,10 @@ use std::time::Instant;
 use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, MouseMoveEvent, Pixels, Point, Stateful, Window,
 };
-use rwpi_core::memory::format_bytes;
-use rwpi_core::npu::{format_frequency, memory_scale, NpuHistory, NpuInfo, NpuUse, NpuUsePoint};
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::npu::{
+    format_frequency, memory_scale, NpuHistory, NpuInfo, NpuUse, NpuUsePoint,
+};
 
 use super::cpu::{
     detail, legend_entry, line_swatch, marker, separated, stat, tooltip_box, CHART_HEIGHT,

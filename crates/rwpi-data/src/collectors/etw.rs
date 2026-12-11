@@ -1,0 +1,1121 @@
+//! Event tracing (ETW) in real-time sessions, which need administrator rights:
+//!
+//! - process start and exit events from `Microsoft-Windows-Kernel-Process`, so
+//!   processes that start and exit between two readings of the process list are
+//!   not missed ([`ProcessEvents`]);
+//! - bytes read from and written to physical disks per issuing process, from
+//!   `Microsoft-Windows-Kernel-Disk` ([`DiskEvents`]);
+//! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
+//!   ([`NetworkEvents`]).
+//!
+//! Real-time sessions hand events to their consumer in buffers, at least once a
+//! second (`FlushTimer`) or when `flush` asks; the consumer runs `ProcessTrace` on
+//! its own thread, which sleeps until events arrive.
+
+/// A process start or exit, as the kernel reports it.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum ProcessEvent {
+    Started {
+        pid: u32,
+        /// FILETIME units, as in the process list.
+        create_time: u64,
+        parent_pid: u32,
+        /// NT path of the image (`\Device\HarddiskVolume3\…`).
+        image: String,
+    },
+    Stopped {
+        pid: u32,
+        create_time: u64,
+        exit_time: u64,
+        exit_code: u32,
+        /// Processor cycles over its whole life; Windows reports no times here.
+        cycles: u64,
+        read_operations: u64,
+        write_operations: u64,
+        hard_faults: u32,
+        /// File name of the image.
+        image: String,
+    },
+}
+
+#[cfg(windows)]
+pub(crate) use imp::{gpu_allocations, DiskEvents, NetworkEvents, ProcessEvents};
+
+#[cfg(windows)]
+mod imp {
+    use std::collections::{HashMap, VecDeque};
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread::JoinHandle;
+
+    use crate::model::disk::DiskBytes;
+    use crate::model::network::Traffic;
+    use anyhow::{bail, Context as _};
+    use windows::core::{GUID, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, WIN32_ERROR};
+    use windows::Win32::System::Diagnostics::Etw::{
+        CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, QueryAllTracesW,
+        StartTraceW, TdhGetProperty, TdhGetPropertySize, CONTROLTRACE_HANDLE,
+        EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
+        EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
+        TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    use super::ProcessEvent;
+
+    /// Sessions are named `RWPI-<kind>-<PID>-<process creation time>-<n>`: one per
+    /// collector, so instances (and tests) do not share one, and a session whose
+    /// process is gone (crashed, killed: sessions outlive their process) is
+    /// recognised and stopped.
+    const SESSION_PREFIX: &str = "RWPI-";
+    /// Most sessions Windows runs at once.
+    const MAX_SESSIONS: usize = 64;
+    /// Room for a session name in the properties block (`MAX_PATH`, as
+    /// `QueryAllTracesW` may return any session's name).
+    const NAME_LEN: usize = 260;
+    /// `Microsoft-Windows-Kernel-Process`.
+    const KERNEL_PROCESS: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+    /// `WINEVENT_KEYWORD_PROCESS`: process start and stop, no threads or images.
+    const KEYWORD_PROCESS: u64 = 0x10;
+    const EVENT_STARTED: u16 = 1;
+    const EVENT_STOPPED: u16 = 2;
+    /// `Microsoft-Windows-Kernel-Network`.
+    const KERNEL_NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
+    /// `KERNEL_NETWORK_KEYWORD_IPV4 | KERNEL_NETWORK_KEYWORD_IPV6`.
+    const KEYWORD_IP: u64 = 0x10 | 0x20;
+    /// Data sent: TCP over IPv4 and IPv6, UDP over IPv4 and IPv6. Every one of
+    /// these events starts with the owning process's ID and the bytes (`%1`, `%2`
+    /// of their messages), so they are read at fixed offsets: decoding by name
+    /// (TDH) costs ~6 µs per event, and busy links send thousands per second.
+    const NETWORK_SENT: [u16; 4] = [10, 26, 42, 58];
+    /// Data received, likewise. (Event 18, "copied on behalf of user", repeats
+    /// received data and is left out.)
+    const NETWORK_RECEIVED: [u16; 4] = [11, 27, 43, 59];
+    /// `Microsoft-Windows-Kernel-Disk`.
+    const KERNEL_DISK: GUID = GUID::from_u128(0xc7bde69a_e1e0_4177_b6ef_283ad1525271);
+    /// The provider declares no keywords; its events (read, write, flush) carry
+    /// this one.
+    const KEYWORD_DISK_IO: u64 = 0x8000_0000_0000_0000;
+    /// "%3 bytes read from disk %1", "%3 bytes written to disk %1".
+    const DISK_READ: u16 = 10;
+    const DISK_WRITE: u16 = 11;
+    /// Fixed layout of both events (no manifest templates, as with network):
+    /// DiskNumber, IrpFlags, TransferSize, Reserved (u32 each), ByteOffset (u64),
+    /// FileObject, Irp (pointers), HighResResponseTime (u64): 48 bytes, measured.
+    /// The header names the issuing process and thread (measured: a thread's
+    /// unbuffered I/O came with its own process and thread ID; the cache
+    /// manager's write-back with System's).
+    const DISK_SIZE_OFFSET: usize = 8;
+    /// Queued events kept while nobody drains them; older ones are dropped.
+    const MAX_QUEUED: usize = 50_000;
+    /// `INVALID_PROCESSTRACE_HANDLE`.
+    const INVALID_TRACE: u64 = u64::MAX;
+
+    /// Handles the events of a session on its consumer thread.
+    trait Consumer: Send + Sync + 'static {
+        fn on_event(&self, record: &EVENT_RECORD);
+    }
+
+    /// A provider to enable, with the keywords that select its events.
+    struct Provider {
+        guid: GUID,
+        keywords: u64,
+        level: u8,
+    }
+
+    /// A running session with its consumer thread; stopped when dropped.
+    struct Session<C: Consumer> {
+        /// NUL-terminated.
+        name: Vec<u16>,
+        session: CONTROLTRACE_HANDLE,
+        trace: PROCESSTRACE_HANDLE,
+        consumer: Arc<C>,
+        /// The `Arc` handed to the callback as its context; reclaimed on drop,
+        /// after the consumer thread has ended.
+        context: *const C,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    // SAFETY: `context` is the raw form of an `Arc<C>` the consumer thread already
+    // shares; the session is only started, flushed and stopped through its handles,
+    // which any thread may use. Moving it is sound when the consumer may be shared.
+    unsafe impl<C: Consumer + Send + Sync> Send for Session<C> {}
+
+    /// `EVENT_TRACE_PROPERTIES` followed by room for the session and log file
+    /// names, as `StartTraceW`, `ControlTraceW` and `QueryAllTracesW` want it.
+    #[repr(C)]
+    struct Properties {
+        header: EVENT_TRACE_PROPERTIES,
+        name: [u16; NAME_LEN],
+        log_file: [u16; NAME_LEN],
+    }
+
+    impl Properties {
+        fn new() -> Box<Self> {
+            let mut p = Box::new(Properties {
+                header: EVENT_TRACE_PROPERTIES::default(),
+                name: [0; NAME_LEN],
+                log_file: [0; NAME_LEN],
+            });
+            p.header.Wnode.BufferSize = size_of::<Properties>() as u32;
+            p.header.LoggerNameOffset = std::mem::offset_of!(Properties, name) as u32;
+            p.header.LogFileNameOffset = std::mem::offset_of!(Properties, log_file) as u32;
+            p
+        }
+
+        /// For starting a session with buffers of `buffer_kb` KB, at most
+        /// `max_buffers` of them.
+        fn for_session(buffer_kb: u32, max_buffers: u32) -> Box<Self> {
+            let mut p = Self::new();
+            p.header.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            // Query performance counter timestamps.
+            p.header.Wnode.ClientContext = 1;
+            p.header.LogFileMode =
+                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+            p.header.BufferSize = buffer_kb;
+            p.header.MinimumBuffers = 2;
+            p.header.MaximumBuffers = max_buffers;
+            p.header.FlushTimer = 1;
+            // A real-time session has no log file.
+            p.header.LogFileNameOffset = 0;
+            p
+        }
+
+        /// The session name `QueryAllTracesW` filled in.
+        fn name(&self) -> String {
+            let end = self.name.iter().position(|&u| u == 0).unwrap_or(NAME_LEN);
+            String::from_utf16_lossy(&self.name[..end])
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Creation time of a process (FILETIME units).
+    fn creation_time(process: HANDLE) -> Option<u64> {
+        let (mut create, mut exit, mut kernel, mut user) = Default::default();
+        // SAFETY: the handle is valid and the out-pointers are writable FILETIMEs.
+        unsafe { GetProcessTimes(process, &mut create, &mut exit, &mut kernel, &mut user) }.ok()?;
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(ticks(create))
+    }
+
+    /// Whether the process that named a session `<pid>-<creation time>-…` still
+    /// runs.
+    fn owner_runs(pid: u32, create_time: u64) -> bool {
+        // SAFETY: OpenProcess has no memory-safety preconditions.
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let runs = creation_time(process) == Some(create_time);
+        // SAFETY: opened above, closed only here.
+        let _ = unsafe { CloseHandle(process) };
+        runs
+    }
+
+    /// A new session name of `kind` for this process.
+    fn session_name(kind: &str) -> String {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        // SAFETY: the pseudo handle of the current process needs no closing.
+        let created = creation_time(unsafe { GetCurrentProcess() }).unwrap_or(0);
+        format!(
+            "{SESSION_PREFIX}{kind}-{}-{created}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Stops sessions of ours whose process is gone.
+    fn stop_leftovers() {
+        let mut properties: Vec<Box<Properties>> =
+            (0..MAX_SESSIONS).map(|_| Properties::new()).collect();
+        let mut pointers: Vec<*mut EVENT_TRACE_PROPERTIES> = properties
+            .iter_mut()
+            .map(|p| std::ptr::from_mut(&mut p.header))
+            .collect();
+        let mut count = 0u32;
+        // SAFETY: every pointer is a valid properties block with room for both
+        // names at the offsets it states; `count` is a valid out-pointer.
+        let status = unsafe { QueryAllTracesW(&mut pointers, &mut count) };
+        if status != ERROR_SUCCESS {
+            tracing::debug!("cannot list trace sessions: {status:?}");
+            return;
+        }
+        for p in properties.iter().take(count as usize) {
+            let name = p.name();
+            // `<kind>-<pid>-<creation time>-<n>`
+            let Some(owner) = name
+                .strip_prefix(SESSION_PREFIX)
+                .and_then(|rest| rest.split_once('-'))
+                .map(|(_, owner)| owner)
+            else {
+                continue;
+            };
+            let mut parts = owner.split('-').map(str::parse::<u64>);
+            let (Some(Ok(pid)), Some(Ok(created))) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !owner_runs(pid as u32, created) {
+                tracing::info!("stopping trace session {name}, left behind by an ended process");
+                let _ = control(
+                    CONTROLTRACE_HANDLE::default(),
+                    &wide(&name),
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+        }
+    }
+
+    fn check(error: WIN32_ERROR, what: &str) -> anyhow::Result<()> {
+        if error == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(windows::core::Error::from(error.to_hresult())).context(what.to_string())
+        }
+    }
+
+    /// `name` is NUL-terminated; it identifies the session when `session` is the
+    /// default (zero) handle.
+    fn control(
+        session: CONTROLTRACE_HANDLE,
+        name: &[u16],
+        code: EVENT_TRACE_CONTROL,
+    ) -> WIN32_ERROR {
+        let mut properties = Properties::new();
+        // SAFETY: `properties` is a valid EVENT_TRACE_PROPERTIES with room for the
+        // names; `name` is NUL-terminated and outlives the call.
+        unsafe { ControlTraceW(session, PCWSTR(name.as_ptr()), &mut properties.header, code) }
+    }
+
+    impl<C: Consumer> Session<C> {
+        /// Starts a session of `kind` with `providers`, and its consumer thread
+        /// handing events to `consumer`. Fails without administrator rights.
+        fn start(
+            kind: &str,
+            providers: &[Provider],
+            buffer_kb: u32,
+            max_buffers: u32,
+            consumer: C,
+        ) -> anyhow::Result<Self> {
+            stop_leftovers();
+            let name = wide(&session_name(kind));
+            let mut session = CONTROLTRACE_HANDLE::default();
+            let mut properties = Properties::for_session(buffer_kb, max_buffers);
+            // SAFETY: `properties` is valid with room for the name; `name` is
+            // NUL-terminated and `session` a valid out-pointer.
+            let status =
+                unsafe { StartTraceW(&mut session, PCWSTR(name.as_ptr()), &mut properties.header) };
+            check(status, "StartTraceW")?;
+
+            // From here on the session exists; stop it if anything else fails.
+            let started = (|| {
+                for provider in providers {
+                    // SAFETY: `session` was just started; the GUID outlives the
+                    // call.
+                    check(
+                        unsafe {
+                            EnableTraceEx2(
+                                session,
+                                &provider.guid,
+                                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+                                provider.level,
+                                provider.keywords,
+                                0,
+                                0,
+                                None,
+                            )
+                        },
+                        "EnableTraceEx2",
+                    )?;
+                }
+                let consumer = Arc::new(consumer);
+                let context = Arc::into_raw(consumer.clone());
+                let mut logger_name = name.clone();
+                let mut logfile = EVENT_TRACE_LOGFILEW {
+                    LoggerName: PWSTR(logger_name.as_mut_ptr()),
+                    Context: context.cast_mut().cast(),
+                    ..Default::default()
+                };
+                logfile.Anonymous1.ProcessTraceMode =
+                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                logfile.Anonymous2.EventRecordCallback = Some(on_event::<C>);
+                // SAFETY: `logfile` is valid and its name outlives the call.
+                let trace = unsafe { OpenTraceW(&mut logfile) };
+                if trace.Value == INVALID_TRACE {
+                    // SAFETY: the context was made by Arc::into_raw above and was
+                    // not handed to any consumer.
+                    drop(unsafe { Arc::from_raw(context) });
+                    bail!("OpenTraceW: {}", windows::core::Error::from_win32());
+                }
+                let trace_value = trace.Value;
+                let spawned = std::thread::Builder::new()
+                    .name(format!("{kind}-events"))
+                    .spawn(move || {
+                        let trace = PROCESSTRACE_HANDLE { Value: trace_value };
+                        // SAFETY: the handle was opened by OpenTraceW; the call
+                        // returns when the session stops or the trace is closed.
+                        let status = unsafe { ProcessTrace(&[trace], None, None) };
+                        if status != ERROR_SUCCESS {
+                            tracing::debug!("ProcessTrace ended: {status:?}");
+                        }
+                    });
+                let thread = match spawned {
+                    Ok(thread) => thread,
+                    Err(e) => {
+                        // SAFETY: opened above; no consumer thread uses it.
+                        let _ = unsafe { CloseTrace(trace) };
+                        // SAFETY: made by Arc::into_raw above, used by no thread.
+                        drop(unsafe { Arc::from_raw(context) });
+                        return Err(e).context("starting the event consumer thread");
+                    }
+                };
+                Ok(Session {
+                    name: name.clone(),
+                    session,
+                    trace,
+                    consumer,
+                    context,
+                    thread: Some(thread),
+                })
+            })();
+            if started.is_err() {
+                let _ = control(session, &name, EVENT_TRACE_CONTROL_STOP);
+            }
+            started
+        }
+
+        /// Asks `provider` to replay the state it tracks (its "rundown" events,
+        /// opcode DCStart), as a snapshot of what exists now.
+        fn capture_state(&self, provider: &Provider) -> anyhow::Result<()> {
+            // SAFETY: the session is running; the GUID outlives the call.
+            check(
+                unsafe {
+                    EnableTraceEx2(
+                        self.session,
+                        &provider.guid,
+                        EVENT_CONTROL_CODE_CAPTURE_STATE.0,
+                        provider.level,
+                        provider.keywords,
+                        0,
+                        0,
+                        None,
+                    )
+                },
+                "EnableTraceEx2(capture state)",
+            )
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        fn flush(&self) {
+            let status = control(self.session, &self.name, EVENT_TRACE_CONTROL_FLUSH);
+            if status != ERROR_SUCCESS {
+                tracing::debug!("flushing a trace session failed: {status:?}");
+            }
+        }
+    }
+
+    impl<C: Consumer> Drop for Session<C> {
+        fn drop(&mut self) {
+            let _ = control(self.session, &self.name, EVENT_TRACE_CONTROL_STOP);
+            // SAFETY: the handle came from OpenTraceW and is closed only here;
+            // closing it ends ProcessTrace if stopping the session did not.
+            let _ = unsafe { CloseTrace(self.trace) };
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            // SAFETY: made by Arc::into_raw in `start`; the consumer thread, the
+            // only other user, has ended.
+            drop(unsafe { Arc::from_raw(self.context) });
+        }
+    }
+
+    /// Called by `ProcessTrace` on the consumer thread for every event.
+    unsafe extern "system" fn on_event<C: Consumer>(record: *mut EVENT_RECORD) {
+        // SAFETY: ETW passes a valid record for the duration of the call; its
+        // context is the consumer `Session::start` handed over, alive until the
+        // consumer thread (this one) has ended.
+        let (record, consumer) = unsafe { (&*record, &*(*record).UserContext.cast::<C>()) };
+        consumer.on_event(record);
+    }
+
+    /// Process start and exit events, queued for [`ProcessEvents::drain`].
+    pub(crate) struct ProcessEvents {
+        session: Session<ProcessQueue>,
+    }
+
+    #[derive(Default)]
+    struct ProcessQueue(Mutex<VecDeque<ProcessEvent>>);
+
+    impl Consumer for ProcessQueue {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            if record.EventHeader.ProviderId != KERNEL_PROCESS {
+                return;
+            }
+            let event = match record.EventHeader.EventDescriptor.Id {
+                EVENT_STARTED => started(record),
+                EVENT_STOPPED => stopped(record),
+                _ => None,
+            };
+            let Some(event) = event else { return };
+            let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.len() >= MAX_QUEUED {
+                queue.pop_front();
+            }
+            queue.push_back(event);
+        }
+    }
+
+    impl ProcessEvents {
+        /// Starts a session and its consumer thread. Fails without administrator
+        /// rights.
+        pub(crate) fn start() -> anyhow::Result<Self> {
+            let providers = [Provider {
+                guid: KERNEL_PROCESS,
+                keywords: KEYWORD_PROCESS,
+                level: TRACE_LEVEL_INFORMATION as u8,
+            }];
+            // KB; process events are rare and small.
+            let session = Session::start("Processes", &providers, 8, 16, ProcessQueue::default())?;
+            Ok(Self { session })
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        pub(crate) fn flush(&self) {
+            self.session.flush();
+        }
+
+        /// The events received so far, oldest first.
+        pub(crate) fn drain(&self) -> Vec<ProcessEvent> {
+            self.session
+                .consumer
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .collect()
+        }
+    }
+
+    /// Bytes sent and received per process ID, added up as events arrive, for
+    /// [`NetworkEvents::take`].
+    pub(crate) struct NetworkEvents {
+        session: Session<TrafficCounter>,
+    }
+
+    #[derive(Default)]
+    struct TrafficCounter {
+        by_pid: Mutex<HashMap<u32, Traffic>>,
+        /// Events counted, for measuring the session's cost.
+        events: std::sync::atomic::AtomicU64,
+    }
+
+    impl Consumer for TrafficCounter {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            if record.EventHeader.ProviderId != KERNEL_NETWORK {
+                return;
+            }
+            let id = record.EventHeader.EventDescriptor.Id;
+            let sent = NETWORK_SENT.contains(&id);
+            if !sent && !NETWORK_RECEIVED.contains(&id) {
+                return;
+            }
+            if record.UserDataLength < 8 || record.UserData.is_null() {
+                return;
+            }
+            // SAFETY: the record's user data holds `UserDataLength` (≥ 8) bytes,
+            // valid for this callback; read unaligned, as bytes.
+            let data = unsafe { std::slice::from_raw_parts(record.UserData.cast::<u8>(), 8) };
+            let [pid, size] =
+                [&data[..4], &data[4..]].map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            self.events.fetch_add(1, Ordering::Relaxed);
+            let mut by_pid = self.by_pid.lock().unwrap_or_else(PoisonError::into_inner);
+            let traffic = by_pid.entry(pid).or_default();
+            if sent {
+                traffic.sent += u64::from(size);
+            } else {
+                traffic.received += u64::from(size);
+            }
+        }
+    }
+
+    impl NetworkEvents {
+        /// Starts a session and its consumer thread. Fails without administrator
+        /// rights.
+        pub(crate) fn start() -> anyhow::Result<Self> {
+            let providers = [Provider {
+                guid: KERNEL_NETWORK,
+                keywords: KEYWORD_IP,
+                level: TRACE_LEVEL_INFORMATION as u8,
+            }];
+            // A busy link logs thousands of events per second; 64 KB buffers hold
+            // ~1,300 of them each.
+            let session = Session::start("Network", &providers, 64, 64, TrafficCounter::default())?;
+            Ok(Self { session })
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        pub(crate) fn flush(&self) {
+            self.session.flush();
+        }
+
+        /// The traffic per process ID since the previous call, and the number of
+        /// events it came from.
+        pub(crate) fn take(&self) -> (HashMap<u32, Traffic>, u64) {
+            let counter = &self.session.consumer;
+            let traffic = std::mem::take(
+                &mut *counter
+                    .by_pid
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            (traffic, counter.events.swap(0, Ordering::Relaxed))
+        }
+    }
+
+    /// Bytes read from and written to physical disks per issuing process ID,
+    /// added up as events arrive, for [`DiskEvents::take`].
+    pub(crate) struct DiskEvents {
+        session: Session<DiskCounter>,
+    }
+
+    #[derive(Default)]
+    struct DiskCounter {
+        by_process: Mutex<HashMap<u32, DiskBytes>>,
+        /// Events counted, for measuring the session's cost.
+        events: std::sync::atomic::AtomicU64,
+    }
+
+    impl Consumer for DiskCounter {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            if record.EventHeader.ProviderId != KERNEL_DISK {
+                return;
+            }
+            let read = match record.EventHeader.EventDescriptor.Id {
+                DISK_READ => true,
+                DISK_WRITE => false,
+                _ => return,
+            };
+            if usize::from(record.UserDataLength) < DISK_SIZE_OFFSET + 4
+                || record.UserData.is_null()
+            {
+                return;
+            }
+            // SAFETY: the record's user data holds `UserDataLength` bytes (checked
+            // above to reach the size), valid for this callback.
+            let data = unsafe {
+                std::slice::from_raw_parts(record.UserData.cast::<u8>().add(DISK_SIZE_OFFSET), 4)
+            };
+            let size = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+            self.events.fetch_add(1, Ordering::Relaxed);
+            let mut by_process = self
+                .by_process
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let bytes = by_process.entry(record.EventHeader.ProcessId).or_default();
+            if read {
+                bytes.read += size;
+            } else {
+                bytes.written += size;
+            }
+        }
+    }
+
+    impl DiskEvents {
+        /// Starts a session and its consumer thread. Fails without administrator
+        /// rights.
+        pub(crate) fn start() -> anyhow::Result<Self> {
+            let providers = [Provider {
+                guid: KERNEL_DISK,
+                keywords: KEYWORD_DISK_IO,
+                level: TRACE_LEVEL_INFORMATION as u8,
+            }];
+            // One event per disk operation; a fast NVMe disk does tens of
+            // thousands per second under load.
+            let session = Session::start("Disk", &providers, 64, 64, DiskCounter::default())?;
+            Ok(Self { session })
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        pub(crate) fn flush(&self) {
+            self.session.flush();
+        }
+
+        /// The I/O per process ID since the previous call, and the number of events
+        /// it came from.
+        pub(crate) fn take(&self) -> (HashMap<u32, DiskBytes>, u64) {
+            let counter = &self.session.consumer;
+            let by_process = std::mem::take(
+                &mut *counter
+                    .by_process
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            (by_process, counter.events.swap(0, Ordering::Relaxed))
+        }
+    }
+
+    const DXGKRNL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
+    /// A replayed allocation (`AdapterAllocation`): global handle, size, creator,
+    /// adapter.
+    const DXG_ADAPTER_ALLOCATION: u16 = 35;
+    /// A process's (device's) replayed reference to an allocation
+    /// (`DeviceAllocation`), shared ones opened by other processes included.
+    const DXG_DEVICE_ALLOCATION: u16 = 38;
+    /// A replayed resident allocation (`VidMmMakeResident`).
+    const DXG_MAKE_RESIDENT: u16 = 374;
+    /// An adapter's pointer and LUID (`DpiReportAdapter`).
+    const DXG_REPORT_ADAPTER: u16 = 110;
+    /// `win:DC_Start`: the opcode of replayed (rundown) events.
+    const OPCODE_DC_START: u8 = 3;
+
+    /// What the graphics kernel's replay says about allocations.
+    #[derive(Default)]
+    struct GpuState {
+        /// By global allocation handle: size, creator PID, adapter pointer.
+        allocations: HashMap<u64, (u64, u32, u64)>,
+        /// By global allocation handle: the PIDs referencing it.
+        users: HashMap<u64, std::collections::BTreeSet<u32>>,
+        /// A device's allocation handle and the global one it stands for.
+        device_allocations: HashMap<u64, u64>,
+        /// Handles (device or global) reported resident.
+        resident: std::collections::HashSet<u64>,
+        /// Adapter pointer to LUID.
+        adapters: HashMap<u64, u64>,
+    }
+
+    #[derive(Default)]
+    struct GpuRundown {
+        state: Mutex<GpuState>,
+        /// Replayed events seen, to tell when the replay is over.
+        events: std::sync::atomic::AtomicU64,
+    }
+
+    impl Consumer for GpuRundown {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            let header = &record.EventHeader;
+            if header.ProviderId != DXGKRNL {
+                return;
+            }
+            let id = header.EventDescriptor.Id;
+            let replayed = header.EventDescriptor.Opcode == OPCODE_DC_START;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let u64_of = |name| property::<u64>(record, name);
+            match id {
+                DXG_ADAPTER_ALLOCATION if replayed => {
+                    if let (Some(global), Some(size)) =
+                        (u64_of("hVidMmGlobalAlloc"), u64_of("allocSize"))
+                    {
+                        let creator = u64_of("hProcessId").unwrap_or(0) as u32;
+                        let adapter = u64_of("pDxgAdapter").unwrap_or(0);
+                        state.allocations.insert(global, (size, creator, adapter));
+                    }
+                }
+                DXG_DEVICE_ALLOCATION if replayed => {
+                    if let Some(global) = u64_of("hVidMmGlobalAlloc") {
+                        let pid = u64_of("hProcessId").unwrap_or(0) as u32;
+                        state.users.entry(global).or_default().insert(pid);
+                        if let Some(device) = u64_of("hVidMmAlloc") {
+                            state.device_allocations.insert(device, global);
+                        }
+                    }
+                }
+                DXG_MAKE_RESIDENT if replayed => {
+                    if let Some(handle) = u64_of("pVidMmAlloc") {
+                        state.resident.insert(handle);
+                    }
+                }
+                DXG_REPORT_ADAPTER => {
+                    if let (Some(pointer), Some(luid)) =
+                        (u64_of("pDxgAdapter"), u64_of("AdapterLuid"))
+                    {
+                        state.adapters.insert(pointer, luid);
+                    }
+                    return;
+                }
+                _ => return,
+            }
+            self.events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Every GPU and NPU allocation with its size, creator, users and residency, from
+    /// the graphics kernel's replay of its state (`Microsoft-Windows-DxgKrnl`,
+    /// capture state). A session runs only for the snapshot: it ends once no
+    /// replayed event arrived for `quiet`, or after `limit`. Needs administrator
+    /// rights.
+    pub(crate) fn gpu_allocations(
+        quiet: std::time::Duration,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Vec<crate::model::gpu::GpuAllocation>> {
+        let provider = Provider {
+            guid: DXGKRNL,
+            keywords: u64::MAX,
+            level: TRACE_LEVEL_VERBOSE as u8,
+        };
+        // The replay is ~10,000 events per thousand allocations, in bursts.
+        let session = Session::start(
+            "Gpu",
+            std::slice::from_ref(&provider),
+            1024,
+            512,
+            GpuRundown::default(),
+        )?;
+        session.capture_state(&provider)?;
+        let started = std::time::Instant::now();
+        let (mut seen, mut changed) = (0, std::time::Instant::now());
+        while started.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            session.flush();
+            let now = session.consumer.events.load(Ordering::Relaxed);
+            if now != seen {
+                (seen, changed) = (now, std::time::Instant::now());
+            } else if seen > 0 && changed.elapsed() >= quiet {
+                break;
+            }
+        }
+        let consumer = session.consumer.clone();
+        drop(session);
+        let state = std::mem::take(
+            &mut *consumer
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut resident_globals: std::collections::HashSet<u64> = state
+            .resident
+            .iter()
+            .filter_map(|h| state.device_allocations.get(h))
+            .copied()
+            .collect();
+        resident_globals.extend(state.resident.iter().copied());
+        Ok(state
+            .allocations
+            .iter()
+            .map(
+                |(global, &(size, creator, adapter))| crate::model::gpu::GpuAllocation {
+                    adapter: state.adapters.get(&adapter).copied().unwrap_or(0),
+                    size,
+                    creator,
+                    users: state
+                        .users
+                        .get(global)
+                        .map(|u| u.iter().copied().collect())
+                        .unwrap_or_default(),
+                    resident: resident_globals.contains(global),
+                },
+            )
+            .collect())
+    }
+
+    fn started(record: &EVENT_RECORD) -> Option<ProcessEvent> {
+        Some(ProcessEvent::Started {
+            pid: property(record, "ProcessID")?,
+            create_time: property(record, "CreateTime")?,
+            parent_pid: property(record, "ParentProcessID")?,
+            image: property_bytes(record, "ImageName")
+                .map(|bytes| {
+                    let units: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .take_while(|&u| u != 0)
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    fn stopped(record: &EVENT_RECORD) -> Option<ProcessEvent> {
+        Some(ProcessEvent::Stopped {
+            pid: property(record, "ProcessID")?,
+            create_time: property(record, "CreateTime")?,
+            exit_time: property(record, "ExitTime").unwrap_or(0),
+            exit_code: property(record, "ExitCode").unwrap_or(0),
+            // Version 0 of the event has no counters.
+            cycles: property(record, "CPUCycleCount").unwrap_or(0),
+            read_operations: u64::from(property::<u32>(record, "ReadOperationCount").unwrap_or(0)),
+            write_operations: u64::from(
+                property::<u32>(record, "WriteOperationCount").unwrap_or(0),
+            ),
+            hard_faults: property(record, "HardFaultCount").unwrap_or(0),
+            image: property_bytes(record, "ImageName")
+                .map(|bytes| {
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    String::from_utf8_lossy(&bytes[..end]).into_owned()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The raw bytes of property `name`, decoded by TDH from the provider's
+    /// manifest, so every version of the event is read the same way.
+    fn property_bytes(record: &EVENT_RECORD, name: &str) -> Option<Vec<u8>> {
+        let name = wide(name);
+        let descriptor = [PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: name.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        }];
+        let mut size = 0u32;
+        // SAFETY: `record` is valid for this callback; the descriptor's name is
+        // NUL-terminated and outlives the call.
+        if unsafe { TdhGetPropertySize(record, None, &descriptor, &mut size) } != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: as above; `buf` holds the size TDH asked for.
+        (unsafe { TdhGetProperty(record, None, &descriptor, &mut buf) } == 0).then_some(buf)
+    }
+
+    /// A fixed-size property: `u32`, `u64` (also FILETIME).
+    fn property<T: FromLe>(record: &EVENT_RECORD, name: &str) -> Option<T> {
+        T::from_le(&property_bytes(record, name)?)
+    }
+
+    trait FromLe: Sized {
+        fn from_le(bytes: &[u8]) -> Option<Self>;
+    }
+
+    impl FromLe for u32 {
+        fn from_le(bytes: &[u8]) -> Option<Self> {
+            Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+        }
+    }
+
+    impl FromLe for u64 {
+        fn from_le(bytes: &[u8]) -> Option<Self> {
+            Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        /// Needs administrator rights; without them it checks only that starting
+        /// fails cleanly.
+        #[test]
+        fn reports_a_short_lived_process_start_and_exit() {
+            let events = match ProcessEvents::start() {
+                Ok(events) => events,
+                Err(e) => {
+                    assert!(
+                        !crate::collectors::elevation::is_elevated(),
+                        "elevated, yet the session failed: {e:#}"
+                    );
+                    eprintln!("not elevated, skipped: {e:#}");
+                    return;
+                }
+            };
+            let child = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn");
+            let pid = child.id();
+            let output = child.wait_with_output().expect("wait");
+            assert!(output.status.success());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut started, mut stopped) = (None, None);
+            while (started.is_none() || stopped.is_none()) && Instant::now() < deadline {
+                events.flush();
+                std::thread::sleep(Duration::from_millis(50));
+                for event in events.drain() {
+                    match &event {
+                        ProcessEvent::Started { pid: p, .. } if *p == pid => started = Some(event),
+                        ProcessEvent::Stopped { pid: p, .. } if *p == pid => stopped = Some(event),
+                        _ => {}
+                    }
+                }
+            }
+            let Some(ProcessEvent::Started {
+                create_time,
+                parent_pid,
+                image,
+                ..
+            }) = started
+            else {
+                panic!("no start event for {pid}");
+            };
+            assert_eq!(parent_pid, std::process::id());
+            assert!(image.to_lowercase().ends_with(r"\whoami.exe"), "{image}");
+            let Some(ProcessEvent::Stopped {
+                create_time: stop_create_time,
+                exit_time,
+                cycles,
+                image,
+                ..
+            }) = stopped
+            else {
+                panic!("no stop event for {pid}");
+            };
+            assert_eq!(stop_create_time, create_time);
+            assert!(exit_time > create_time);
+            assert!(cycles > 0);
+            assert!(image.to_lowercase().contains("whoami"), "{image}");
+        }
+
+        /// Sends a known amount over loopback TCP and UDP and finds it charged
+        /// to this process, both ways. Needs administrator rights; without them
+        /// it checks only that starting fails cleanly.
+        #[test]
+        fn counts_bytes_sent_and_received_by_this_process() {
+            let events = match NetworkEvents::start() {
+                Ok(events) => events,
+                Err(e) => {
+                    assert!(
+                        !crate::collectors::elevation::is_elevated(),
+                        "elevated, yet the session failed: {e:#}"
+                    );
+                    eprintln!("not elevated, skipped: {e:#}");
+                    return;
+                }
+            };
+            const BYTES: usize = 200_000;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+            let address = listener.local_addr().expect("address");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = vec![0u8; BYTES];
+                stream.read_exact(&mut buf).expect("read");
+            });
+            let mut client = std::net::TcpStream::connect(address).expect("connect");
+            client.write_all(&vec![7u8; BYTES]).expect("write");
+            server.join().expect("server");
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+            udp.send_to(&[1u8; 1000], peer.local_addr().expect("address"))
+                .expect("send");
+            let mut buf = [0u8; 1000];
+            peer.recv(&mut buf).expect("receive");
+
+            let pid = std::process::id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut own = Traffic::default();
+            while (own.sent < (BYTES + 1000) as u64 || own.received < (BYTES + 1000) as u64)
+                && Instant::now() < deadline
+            {
+                events.flush();
+                std::thread::sleep(Duration::from_millis(100));
+                let (traffic, _) = events.take();
+                if let Some(t) = traffic.get(&pid) {
+                    own.add(*t);
+                }
+            }
+            assert!(own.sent >= (BYTES + 1000) as u64, "{own:?}");
+            assert!(own.received >= (BYTES + 1000) as u64, "{own:?}");
+        }
+
+        /// Writes and reads a file without the cache, so the disk I/O is issued
+        /// by this process, and finds it charged to this process both ways. Needs
+        /// administrator rights; without them it checks only that starting fails
+        /// cleanly.
+        #[test]
+        fn counts_disk_io_by_issuing_process() {
+            use windows::core::HSTRING;
+            use windows::Win32::Storage::FileSystem::{
+                CreateFileW, ReadFile, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
+                FILE_ATTRIBUTE_TEMPORARY, FILE_BEGIN, FILE_FLAG_DELETE_ON_CLOSE,
+                FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_DATA, FILE_SHARE_NONE,
+                FILE_WRITE_DATA,
+            };
+            use windows::Win32::System::Memory::{
+                VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+            };
+
+            let events = match DiskEvents::start() {
+                Ok(events) => events,
+                Err(e) => {
+                    assert!(
+                        !crate::collectors::elevation::is_elevated(),
+                        "elevated, yet the session failed: {e:#}"
+                    );
+                    eprintln!("not elevated, skipped: {e:#}");
+                    return;
+                }
+            };
+            const BYTES: usize = 4 << 20;
+            let path = std::env::temp_dir().join(format!("rwpi-disk-{}.tmp", std::process::id()));
+            // SAFETY: plain allocation; page-aligned, as unbuffered I/O needs.
+            let buffer =
+                unsafe { VirtualAlloc(None, BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!buffer.is_null());
+            // SAFETY: the buffer is BYTES long and writable.
+            let data = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), BYTES) };
+            data.fill(5);
+            // SAFETY: valid path; no security attributes or template.
+            let file = unsafe {
+                CreateFileW(
+                    &HSTRING::from(path.as_os_str()),
+                    // Delete-on-close needs delete access; unbuffered files
+                    // refuse append access, which FILE_GENERIC_WRITE has.
+                    (FILE_READ_DATA | FILE_WRITE_DATA | DELETE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY
+                        | FILE_FLAG_NO_BUFFERING
+                        | FILE_FLAG_WRITE_THROUGH
+                        | FILE_FLAG_DELETE_ON_CLOSE,
+                    None,
+                )
+            }
+            .expect("create");
+            let mut done = 0u32;
+            // SAFETY: the handle is open; the buffer is valid for BYTES.
+            unsafe { WriteFile(file, Some(data), Some(&mut done), None) }.expect("write");
+            assert_eq!(done as usize, BYTES);
+            // SAFETY: the handle is open.
+            unsafe { SetFilePointerEx(file, 0, None, FILE_BEGIN) }.expect("seek");
+            // SAFETY: as for the write.
+            unsafe { ReadFile(file, Some(data), Some(&mut done), None) }.expect("read");
+            assert_eq!(done as usize, BYTES);
+            // SAFETY: opened above, closed once (deleting the file).
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(file) };
+            // SAFETY: allocated above, released once.
+            let _ = unsafe { VirtualFree(buffer, 0, MEM_RELEASE) };
+
+            let pid = std::process::id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut own = DiskBytes::default();
+            while (own.read < BYTES as u64 || own.written < BYTES as u64)
+                && Instant::now() < deadline
+            {
+                events.flush();
+                std::thread::sleep(Duration::from_millis(100));
+                let (by_process, _) = events.take();
+                if let Some(b) = by_process.get(&pid) {
+                    own.add(*b);
+                }
+            }
+            assert!(own.written >= BYTES as u64, "{own:?}");
+            assert!(own.read >= BYTES as u64, "{own:?}");
+        }
+    }
+}

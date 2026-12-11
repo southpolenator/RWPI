@@ -10,12 +10,12 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
     Stateful, Window,
 };
-use rwpi_core::bluetooth::{
+use rwpi_data::model::bluetooth::{
     bluetooth_version, classic_by_address, connection_version, device_kind, format_address,
     format_timing, manufacturer, transports, BluetoothHistory, BluetoothUsage, BluetoothUsePoint,
     ClassicDevice, DeviceUse, RadioInfo, RadioUse,
 };
-use rwpi_core::network::{chart_scale, format_bits, format_throughput, Throughput};
+use rwpi_data::model::network::{chart_scale, format_bits, format_throughput, Throughput};
 
 use super::cpu::{
     detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
@@ -732,7 +732,7 @@ fn radio_details(r: &RadioUse, info: Option<&RadioInfo>) -> Vec<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rwpi_core::bluetooth::LeConnection;
+    use rwpi_data::model::bluetooth::LeConnection;
 
     #[test]
     fn names_what_a_device_is() {

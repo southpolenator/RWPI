@@ -5,10 +5,10 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::apps::AppKind;
-use rwpi_core::cpu_period::{format_period, CpuPeriod, ProcessTotals};
-use rwpi_core::memory::format_bytes;
-use rwpi_core::network::{format_throughput, NetworkPeriod, Traffic};
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::network::{format_throughput, NetworkPeriod, Traffic};
 
 use super::summary_period::traffic_of;
 use super::{

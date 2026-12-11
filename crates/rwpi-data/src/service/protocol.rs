@@ -1,0 +1,198 @@
+//! Messages between the UI and the RWPI service, encoded with rkyv. Requests
+//! and short replies go over the pipe; answers, which can be large (a memory
+//! scan), are written to the client's shared section and announced by a reply.
+//! Both ends must be built from the same source: the handshake compares
+//! [`VERSION`]. The handshake itself is not rkyv but a fixed 8-byte message
+//! ([`hello`], [`other_version`]) that never changes, so builds that speak
+//! different versions can always tell each other theirs (the UI then offers to
+//! update the service).
+//!
+//! Every message is validated when decoded (rkyv's `bytecheck`): what the
+//! other end sends cannot make this one read out of bounds, whoever it is.
+
+use std::collections::HashMap;
+
+use super::history::ChartHistory;
+use crate::collectors::privileged::{
+    ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail, ThreadQuery, Trace,
+};
+use crate::model::attribution::Attribution;
+use crate::model::disk::DiskBytes;
+use crate::model::gpu::GpuAllocation;
+use crate::model::network::Traffic;
+use crate::model::process_map::ProcessId;
+
+/// Bump on any change to these messages or to a type they carry.
+pub const VERSION: u32 = 3;
+
+/// First message of a connection, from the UI: "RWPI" and its version.
+const HELLO: [u8; 4] = *b"RWPI";
+/// The service's reply to a hello of another version: "RWPV" and its own.
+const OTHER_VERSION: [u8; 4] = *b"RWPV";
+
+fn tagged(tag: [u8; 4], version: u32) -> [u8; 8] {
+    let mut message = [0; 8];
+    message[..4].copy_from_slice(&tag);
+    message[4..].copy_from_slice(&version.to_le_bytes());
+    message
+}
+
+fn untag(tag: [u8; 4], message: &[u8]) -> Option<u32> {
+    let (head, version) = message.split_first_chunk::<4>()?;
+    let version: [u8; 4] = version.try_into().ok()?;
+    (*head == tag).then(|| u32::from_le_bytes(version))
+}
+
+/// The UI's first message, saying which version it speaks.
+pub fn hello(version: u32) -> [u8; 8] {
+    tagged(HELLO, version)
+}
+
+/// The version a hello speaks; `None` if `message` is not a hello.
+pub fn read_hello(message: &[u8]) -> Option<u32> {
+    untag(HELLO, message)
+}
+
+/// The service's reply to a hello of another version than its own.
+pub fn other_version(version: u32) -> [u8; 8] {
+    tagged(OTHER_VERSION, version)
+}
+
+/// The service's version, if `message` says it speaks another one.
+pub fn read_other_version(message: &[u8]) -> Option<u32> {
+    untag(OTHER_VERSION, message)
+}
+
+/// A [`Privileged`](crate::collectors::privileged::Privileged) call, from the
+/// UI to the service over the pipe, after the handshake.
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum Call {
+    OpenProcesses(Vec<ProcessId>),
+    ProcessEnds(Vec<ProcessId>),
+    CloseProcesses(Vec<ProcessId>),
+    SetTrace(Trace, bool),
+    ProcessEvents,
+    NetworkTraffic,
+    DiskIo,
+    GpuAllocations,
+    ThreadDetails(Vec<ThreadQuery>),
+    CommandLines(Vec<ProcessId>),
+    Scan(ScanRequest),
+    /// The charts' history the service keeps (empty while it keeps none).
+    ChartHistory,
+    /// Has the service keep the charts' history, or stop (and forget it).
+    KeepHistory(bool),
+    /// The service's own settings.
+    Settings,
+}
+
+/// From the service to the UI, over the pipe.
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum Reply {
+    /// Answer to a [`hello`] of this version: the client's shared section (a handle
+    /// value in the client process) and its size.
+    Welcome {
+        elevated: bool,
+        section: u64,
+        capacity: u64,
+    },
+    /// The connection is refused, and why.
+    Refused { reason: String },
+    /// The answer to the last call is in the shared section, `len` bytes from
+    /// its start; with `section`, in a new, larger one (handle, size) that
+    /// replaces the old.
+    Answer {
+        len: u64,
+        section: Option<(u64, u64)>,
+    },
+    /// The call failed.
+    Failed { message: String },
+}
+
+/// What a call returns, in the shared section.
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum Answer {
+    Opened(Vec<bool>),
+    Ends(Vec<Option<ProcessEnd>>),
+    Done,
+    Trace(bool),
+    Events(Vec<ProcessEvent>),
+    Traffic(HashMap<u32, Traffic>),
+    Disk(HashMap<u32, DiskBytes>),
+    Allocations(Vec<GpuAllocation>),
+    Threads(Vec<ThreadDetail>),
+    CommandLines(Vec<Option<String>>),
+    Scan(Box<Attribution>),
+    History(Box<ChartHistory>),
+    Settings { keep_history: bool },
+}
+
+/// Encodes a message.
+pub fn encode<T>(message: &T) -> anyhow::Result<rkyv::util::AlignedVec>
+where
+    T: for<'a> rkyv::Serialize<
+        rkyv::api::high::HighSerializer<
+            rkyv::util::AlignedVec,
+            rkyv::ser::allocator::ArenaHandle<'a>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    Ok(rkyv::to_bytes::<rkyv::rancor::Error>(message)?)
+}
+
+/// Validates and decodes a message. `bytes` need no particular alignment (a
+/// pipe message is read into a plain buffer): they are copied into an aligned
+/// one when they are not aligned for rkyv.
+pub fn decode<T>(bytes: &[u8]) -> anyhow::Result<T>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    const ALIGN: usize = 16;
+    if (bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
+        return Ok(rkyv::from_bytes::<T, rkyv::rancor::Error>(bytes)?);
+    }
+    let mut aligned = rkyv::util::AlignedVec::<ALIGN>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    Ok(rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_survive_the_round_trip_and_damage_is_caught() {
+        let call = Call::OpenProcesses(vec![ProcessId {
+            pid: 7,
+            create_time: 42,
+        }]);
+        let bytes = encode(&call).expect("encode");
+        match decode::<Call>(&bytes).expect("decode") {
+            Call::OpenProcesses(ids) => assert_eq!(ids[0].pid, 7),
+            other => panic!("decoded {other:?}"),
+        }
+        // Unaligned, as a pipe message may be.
+        let mut shifted = vec![0u8];
+        shifted.extend_from_slice(&bytes);
+        assert!(decode::<Call>(&shifted[1..]).is_ok());
+        // Garbage is refused, not trusted.
+        assert!(decode::<Call>(&[0xff; 64]).is_err());
+        assert!(decode::<Call>(&bytes[..bytes.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn the_handshake_reads_back_and_is_not_mistaken() {
+        assert_eq!(read_hello(&hello(3)), Some(3));
+        assert_eq!(read_other_version(&other_version(1)), Some(1));
+        assert_eq!(read_hello(&other_version(3)), None);
+        assert_eq!(read_hello(b"RWPI"), None, "too short");
+        assert_eq!(
+            read_hello(&[hello(3).as_slice(), &[0]].concat()),
+            None,
+            "too long"
+        );
+    }
+}

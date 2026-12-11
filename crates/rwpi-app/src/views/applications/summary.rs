@@ -7,15 +7,15 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
-use rwpi_core::apps::AppKind;
-use rwpi_core::attribution::Noticeable;
-use rwpi_core::disk::{format_rate, AppsDisk};
-use rwpi_core::gpu::AppsGpu;
-use rwpi_core::memory::format_bytes;
-use rwpi_core::network::{format_throughput, AppsNetwork};
-use rwpi_core::npu::AppsNpu;
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::attribution::Noticeable;
+use rwpi_data::model::disk::{format_rate, AppsDisk};
+use rwpi_data::model::gpu::AppsGpu;
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::network::{format_throughput, AppsNetwork};
+use rwpi_data::model::npu::AppsNpu;
+use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     app_header, big_number, cell, exited_row, labeled_toggle, process_label, process_row,
@@ -339,7 +339,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         lines.push(muted(format!(
             "RAM: freed if closed (\"{UNKNOWN}\": started or exited since the scan). CPU: \
              the average over the {} since the refresh before.{base}",
-            rwpi_core::cpu_period::format_period(cpu.interval)
+            rwpi_data::model::cpu_period::format_period(cpu.interval)
         )));
         lines.push(super::cpu::system_line(cpu));
         if traffic_data(view).is_some() {
@@ -390,7 +390,7 @@ pub(super) fn row(
             .as_deref()
             .map(|n| format_share(n.share(super::npu::npu_of(cpu, n, processes).busy)))
     };
-    let io = |usage: &rwpi_core::app_cpu::CpuUse, processes: &[usize]| {
+    let io = |usage: &rwpi_data::model::app_cpu::CpuUse, processes: &[usize]| {
         format_rate(super::disk::io_rate(
             cpu,
             view.disk.as_deref(),

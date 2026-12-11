@@ -7,8 +7,8 @@ use gpui::{
     Div, Entity, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful, TextAlign, TextRun,
     WeakEntity, Window,
 };
-use rwpi_collectors::power;
-use rwpi_core::memory::{
+use rwpi_data::collectors::power;
+use rwpi_data::model::memory::{
     format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsePoint,
 };
 

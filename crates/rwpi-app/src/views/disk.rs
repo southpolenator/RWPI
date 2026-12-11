@@ -10,12 +10,12 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
     Stateful, Window,
 };
-use rwpi_core::cpu::format_count;
-use rwpi_core::disk::{
+use rwpi_data::model::cpu::format_count;
+use rwpi_data::model::disk::{
     chart_scale, format_rate, format_response, DiskHistory, DiskInfo, DiskSample, DiskUse,
     DiskUsePoint,
 };
-use rwpi_core::memory::format_bytes;
+use rwpi_data::model::memory::format_bytes;
 
 use super::cpu::{
     detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
@@ -519,7 +519,7 @@ fn disk_tile(info: Option<&DiskInfo>, d: &DiskUse, name: &str, chart: Stateful<D
 }
 
 /// A volume's space as a bar with its figures.
-fn volume_row(v: &rwpi_core::disk::Volume) -> Div {
+fn volume_row(v: &rwpi_data::model::disk::Volume) -> Div {
     let used = if v.size > 0 {
         v.used() as f32 / v.size as f32
     } else {

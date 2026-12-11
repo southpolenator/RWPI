@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
-use rwpi_collectors::cpu::CpuCollector;
-use rwpi_core::cpu::{CpuHistory, CpuSample, CpuUsage, CpuUsePoint, Load};
+use rwpi_data::collectors::cpu::CpuCollector;
+use rwpi_data::model::cpu::{CpuHistory, CpuSample, CpuUsage, CpuUsePoint, Load};
+
+use rwpi_data::service::history::Recorded;
 
 use super::channel;
 use super::worker::{self, Demand, Pass, Schedule, Worker};
@@ -81,6 +83,25 @@ impl CpuData {
             charts,
             _receive: receive,
         }
+    }
+
+    /// Puts the RWPI service's history (taken before this process sampled) in
+    /// front of the chart's own points; `now` is when it arrived. The highest
+    /// speed seen covers it too.
+    pub fn merge_service_history(&mut self, records: Vec<Recorded<CpuUsage>>, now: Instant) {
+        self.fastest_mhz = records
+            .iter()
+            .filter_map(|r| r.usage.fastest_mhz)
+            .chain(self.fastest_mhz)
+            .reduce(f64::max);
+        let points = records.into_iter().filter_map(|r| {
+            Some(CpuUsePoint::new(
+                r.usage,
+                now.checked_sub(r.age)?,
+                r.interval,
+            ))
+        });
+        Rc::make_mut(&mut self.history).merge_older(points);
     }
 
     fn receive(&mut self, reading: Reading) {

@@ -4,11 +4,11 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::apps::AppKind;
-use rwpi_core::attribution::{
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::attribution::{
     AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, ProcessAttribution, SharedMode,
 };
-use rwpi_core::memory::format_bytes;
+use rwpi_data::model::memory::format_bytes;
 
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, labeled_toggle,

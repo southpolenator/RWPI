@@ -5,14 +5,14 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_collectors::app_cpu::INSPECTED_THREADS;
-use rwpi_core::app_cpu::{
+use rwpi_data::collectors::app_cpu::INSPECTED_THREADS;
+use rwpi_data::model::app_cpu::{
     format_cpu_time, format_rate, format_share, thread_state, AppCpu, AppsCpu, CpuUse, ProcessCpu,
     ThreadCpu,
 };
-use rwpi_core::apps::AppKind;
-use rwpi_core::cpu::format_count;
-use rwpi_core::cpu_period::format_period;
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::cpu::format_count;
+use rwpi_data::model::cpu_period::format_period;
 
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,

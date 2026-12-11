@@ -1,0 +1,344 @@
+//! Where the UI's privileged calls go: the RWPI service when it is installed
+//! and answers, else this process (unelevated, unless the UI is). If the
+//! service goes away, the calls carry on here; after the user installs or
+//! starts it, [`SourceHandle::reconnect`] has the next call try it again.
+//!
+//! Process handles and trace subscriptions live where the calls ran, so a
+//! switch changes [`Privileged::generation`]: the collectors open their
+//! processes and start their traces again in the new place.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use super::client::{CallFailed, ServiceClient};
+use crate::collectors::pipe::PIPE_NAME;
+use crate::collectors::privileged::{
+    HostClient, Privileged, ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail, ThreadQuery, Trace,
+};
+use crate::collectors::service_control::{self, Status};
+use crate::model::attribution::Attribution;
+use crate::model::disk::DiskBytes;
+use crate::model::gpu::GpuAllocation;
+use crate::model::network::Traffic;
+use crate::model::process_map::ProcessId;
+
+/// With this environment variable set, the UI also uses a service it did not
+/// find installed: `rwpi-service --console`, run from an administrator
+/// terminal while developing. Without it, the pipe's server must be the
+/// installed service's process.
+pub const CONSOLE_SERVICE_VARIABLE: &str = "RWPI_SERVICE_CONSOLE";
+
+/// Where the calls run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// In this process.
+    Local { elevated: bool },
+    /// In the RWPI service, process `pid`.
+    Service { pid: u32, elevated: bool },
+}
+
+impl Origin {
+    /// The calls run with administrator rights.
+    pub fn elevated(self) -> bool {
+        match self {
+            Origin::Local { elevated } | Origin::Service { elevated, .. } => elevated,
+        }
+    }
+}
+
+struct Shared {
+    origin: Mutex<Origin>,
+    reconnect: AtomicBool,
+}
+
+/// What the UI sees of a [`Source`] that runs on a worker thread.
+#[derive(Clone)]
+pub struct SourceHandle {
+    shared: Arc<Shared>,
+}
+
+impl Default for SourceHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceHandle {
+    /// Calls in this process until a [`Source`] started with this handle has
+    /// connected to the service.
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                origin: Mutex::new(Origin::Local {
+                    elevated: crate::collectors::elevation::is_elevated(),
+                }),
+                reconnect: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn origin(&self) -> Origin {
+        *self
+            .shared
+            .origin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the next call try the service again (it was just installed or
+    /// started).
+    pub fn reconnect(&self) {
+        self.shared.reconnect.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The calls, in the service or here.
+pub struct Source {
+    service: Option<ServiceClient>,
+    local: HostClient,
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+/// Connects to the installed service (starting it if it is stopped; its
+/// installer may); `None` when it is not installed or does not answer.
+pub fn connect_installed() -> anyhow::Result<Option<ServiceClient>> {
+    let pid = match service_control::status()? {
+        Status::Running { pid } => Some(pid),
+        Status::Stopped => match service_control::start() {
+            Ok(pid) => Some(pid),
+            Err(e) => {
+                tracing::info!("the RWPI service is stopped and could not be started: {e:#}");
+                return Ok(None);
+            }
+        },
+        Status::Changing => return Ok(None),
+        Status::NotInstalled if std::env::var_os(CONSOLE_SERVICE_VARIABLE).is_some() => None,
+        Status::NotInstalled => return Ok(None),
+    };
+    ServiceClient::connect(PIPE_NAME, pid)
+}
+
+/// Runs `f` with a connection to the installed service if it is running (or,
+/// with [`CONSOLE_SERVICE_VARIABLE`] set, to a console service); `None`
+/// otherwise. Unlike [`connect_installed`], it never starts the service.
+pub fn with_running_service<T>(
+    f: impl FnOnce(&mut ServiceClient) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let pid = match service_control::status()? {
+        Status::Running { pid } => Some(pid),
+        Status::NotInstalled if std::env::var_os(CONSOLE_SERVICE_VARIABLE).is_some() => None,
+        _ => return Ok(None),
+    };
+    match ServiceClient::connect(PIPE_NAME, pid)? {
+        Some(mut service) => f(&mut service).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The charts' history the installed service keeps; `None` without the service,
+/// or while it keeps none.
+pub fn installed_chart_history() -> anyhow::Result<Option<super::history::ChartHistory>> {
+    let Some(mut service) = connect_installed()? else {
+        return Ok(None);
+    };
+    if !service.keeps_history()? {
+        return Ok(None);
+    }
+    Ok(Some(service.chart_history()?))
+}
+
+impl Source {
+    /// Calls in the service if it is available, else in `local`; `handle`
+    /// shows where. Connecting may wait for the service to start: call it off
+    /// the UI thread.
+    pub fn start(local: HostClient, handle: &SourceHandle) -> Self {
+        let mut source = Self {
+            service: None,
+            local,
+            shared: handle.shared.clone(),
+            generation: 0,
+        };
+        source.set_origin(Origin::Local {
+            elevated: source.local.elevated(),
+        });
+        source.connect();
+        source
+    }
+
+    fn set_origin(&self, origin: Origin) {
+        *self
+            .shared
+            .origin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = origin;
+    }
+
+    fn connect(&mut self) {
+        match connect_installed() {
+            Ok(Some(service)) => {
+                tracing::info!(
+                    "per-application data from the RWPI service (process {}, {})",
+                    service.pid(),
+                    if service.elevated() {
+                        "elevated"
+                    } else {
+                        "not elevated"
+                    }
+                );
+                self.set_origin(Origin::Service {
+                    pid: service.pid(),
+                    elevated: service.elevated(),
+                });
+                self.service = Some(service);
+                self.generation += 1;
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("cannot use the RWPI service: {e:#}"),
+        }
+    }
+
+    /// Runs `f` in the service, or here when there is none or it went away
+    /// (a call that failed in the service is not that).
+    fn call<T>(
+        &mut self,
+        f: impl Fn(&mut dyn Privileged) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if self.shared.reconnect.swap(false, Ordering::SeqCst) && self.service.is_none() {
+            self.connect();
+        }
+        if let Some(service) = &mut self.service {
+            match f(service) {
+                Ok(value) => return Ok(value),
+                Err(e) if e.is::<CallFailed>() => return Err(e),
+                Err(e) => {
+                    tracing::warn!("lost the RWPI service ({e:#}); collecting here");
+                    self.service = None;
+                    self.generation += 1;
+                    self.set_origin(Origin::Local {
+                        elevated: self.local.elevated(),
+                    });
+                }
+            }
+        }
+        f(&mut self.local)
+    }
+}
+
+impl Privileged for Source {
+    fn elevated(&self) -> bool {
+        match &self.service {
+            Some(service) => service.elevated(),
+            None => self.local.elevated(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn open_processes(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<bool>> {
+        self.call(|p| p.open_processes(processes))
+    }
+
+    fn process_ends(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<Option<ProcessEnd>>> {
+        self.call(|p| p.process_ends(processes))
+    }
+
+    fn close_processes(&mut self, processes: &[ProcessId]) -> anyhow::Result<()> {
+        self.call(|p| p.close_processes(processes))
+    }
+
+    fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<bool> {
+        self.call(|p| p.set_trace(trace, on))
+    }
+
+    fn process_events(&mut self) -> anyhow::Result<Vec<ProcessEvent>> {
+        self.call(|p| p.process_events())
+    }
+
+    fn network_traffic(&mut self) -> anyhow::Result<HashMap<u32, Traffic>> {
+        self.call(|p| p.network_traffic())
+    }
+
+    fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
+        self.call(|p| p.disk_io())
+    }
+
+    fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
+        self.call(|p| p.gpu_allocations())
+    }
+
+    fn thread_details(&mut self, threads: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
+        self.call(|p| p.thread_details(threads))
+    }
+
+    fn command_lines(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<Option<String>>> {
+        self.call(|p| p.command_lines(processes))
+    }
+
+    fn scan(&mut self, request: &ScanRequest) -> anyhow::Result<Attribution> {
+        self.call(|p| p.scan(request))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::collectors::pipe::Listener;
+    use crate::collectors::privileged::Host;
+    use crate::collectors::shm;
+    use crate::service::protocol::{encode, read_hello, Reply, VERSION};
+
+    #[test]
+    fn calls_carry_on_here_when_the_service_goes_away() {
+        let name = format!(r"\\.\pipe\RWPI-test-source-{}", std::process::id());
+        let mut listener = Listener::create(&name).expect("create the pipe");
+        // Shakes hands, takes one call, and hangs up without answering.
+        let service = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept").expect("a client");
+            let hello = connection.reader.read().expect("read").expect("hello");
+            assert_eq!(read_hello(hello), Some(VERSION));
+            let section = shm::Writer::create(1 << 16).expect("section");
+            let welcome = Reply::Welcome {
+                elevated: true,
+                section: section.share_with(connection.pid).expect("share"),
+                capacity: section.capacity() as u64,
+            };
+            connection
+                .writer
+                .write(&encode(&welcome).expect("encode"))
+                .expect("welcome");
+            connection.reader.read().expect("read").expect("a call");
+        });
+        let client = ServiceClient::connect(&name, None)
+            .expect("connect")
+            .expect("served");
+        let shared = Arc::new(Shared {
+            origin: Mutex::new(Origin::Service {
+                pid: client.pid(),
+                elevated: true,
+            }),
+            reconnect: AtomicBool::new(false),
+        });
+        let mut source = Source {
+            service: Some(client),
+            local: Host::new().client(),
+            shared: shared.clone(),
+            generation: 1,
+        };
+        let handle = SourceHandle { shared };
+        assert!(source.elevated(), "the service's rights");
+        let me = ProcessId {
+            pid: std::process::id(),
+            create_time: 0,
+        };
+        // The service hangs up: answered here instead.
+        let opened = source.open_processes(&[me]).expect("answered here");
+        assert_eq!(opened, vec![false], "wrong creation time: not opened");
+        service.join().expect("service thread");
+        assert_eq!(source.generation(), 2, "handles and traces start again");
+        assert!(matches!(handle.origin(), Origin::Local { .. }));
+    }
+}

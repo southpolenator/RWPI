@@ -11,10 +11,10 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
     Stateful, Window,
 };
-use rwpi_core::app_cpu::format_share;
-use rwpi_core::cpu::format_count;
-use rwpi_core::memory::format_bytes;
-use rwpi_core::network::{
+use rwpi_data::model::app_cpu::format_share;
+use rwpi_data::model::cpu::format_count;
+use rwpi_data::model::memory::format_bytes;
+use rwpi_data::model::network::{
     chart_scale, format_bits, format_throughput, AdapterSample, NetworkHistory, NetworkSample,
     NetworkUsePoint, Throughput,
 };

@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::format_share;
-use rwpi_core::cpu_period::{format_period, CpuPeriod, ProcessTotals};
-use rwpi_core::gpu::GpuPeriod;
-use rwpi_core::npu::format_busy;
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::format_share;
+use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
+use rwpi_data::model::gpu::GpuPeriod;
+use rwpi_data::model::npu::format_busy;
+use rwpi_data::model::process_map::ProcessId;
 
 use super::gpu::COL_GPU;
 use super::summary_period::instance;

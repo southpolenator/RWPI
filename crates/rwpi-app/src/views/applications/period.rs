@@ -7,12 +7,12 @@ use std::cmp::Ordering;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::format_share;
-use rwpi_core::cpu::format_count;
-use rwpi_core::cpu_period::{
+use rwpi_data::model::app_cpu::format_share;
+use rwpi_data::model::cpu::format_count;
+use rwpi_data::model::cpu_period::{
     format_period, format_seconds, AppTotals, CpuPeriod, CpuTotals, ProcessTotals,
 };
-use rwpi_core::memory::format_bytes;
+use rwpi_data::model::memory::format_bytes;
 
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
@@ -189,7 +189,7 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
         .apps
         .iter()
         .fold((0, 0), |(s, e), app| (s + app.started, e + app.exited));
-    let since = rwpi_collectors::power::clock_time_of(*since)
+    let since = rwpi_data::collectors::power::clock_time_of(*since)
         .map_or_else(|| "the start".to_string(), |at| at.to_string());
     let unseen = if view.elevated {
         "while the Applications view was hidden"

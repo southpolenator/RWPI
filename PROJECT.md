@@ -12,59 +12,79 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 ```
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
-  rwpi-core/            platform-independent data model
-    src/app_cpu.rs        per-application CPU use from two process-list readings
-    src/apps.rs           grouping of processes into apps, services, Windows components, kernel
-    src/attribution.rs    fair attribution of shared pages to processes / applications
-    src/bluetooth.rs      Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
-    src/cpu.rs            CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
-    src/cpu_period.rs     per-application CPU use over a period (since the app started, or a clear)
-    src/disk.rs           physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
-    src/gpu.rs            GPUs and engines, their use (GpuUsage, GpuHistory), per-process GPU use per engine (AppsGpu, GpuPeriod)
-    src/npu.rs            NPUs, their use (NpuUsage, NpuHistory), per-process NPU use (AppsNpu, NpuPeriod)
-    src/hash.rs           FastMap: fast hasher for the page maps
-    src/history.rs        History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
-    src/roles.rs          role of a process within its app (renderer, GPU, …) from its command line
-    src/memory.rs         MemorySnapshot, breakdown into categories, app grouping, format_bytes
-    src/network.rs        adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
-    src/process_map.rs    ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
-  rwpi-collectors/      Windows data sources
-    src/lib.rs            module list
-    src/system.rs         static system info (Windows version via RtlGetVersion)
-    src/power.rs          power source (battery or plugged in) and local time
-    src/elevation.rs      elevation check and elevated restart (UAC)
-    src/memory.rs         MemoryCollector – system memory snapshot (see "Memory data sources")
-    src/process.rs        system process list (NtQuerySystemInformation)
-    src/app_cpu.rs        AppCpuCollector – per-process and per-thread CPU, thread names / start modules
-    src/app_network.rs    AppNetworkCollector – sockets and (elevated) traffic per process
-    src/app_disk.rs       AppDiskCollector – (elevated) physical disk I/O per process
-    src/app_gpu.rs        AppGpuCollector – GPU running time per engine and GPU memory per process (PDH GPU counters)
-    src/app_npu.rs        AppNpuCollector – NPU running time and memory per process (PDH GPU counters)
-    src/bluetooth.rs      radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
-    src/identity.rs       process identity: image path, description, services, window titles, command line
-    src/working_set.rs    WorkingSetCollector – page-level working-set scan of all processes
-    src/cpu.rs            CpuCollector (PDH), cpu_info (see "CPU data sources")
-    src/pdh.rs            shared PDH query helpers
-    src/exits.rs          ExitTracker – final counters of processes that exit between samples
-    src/etw.rs            real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process
-    src/network.rs        NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
-    src/disk.rs           DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
-    src/npu.rs            adapters() (DXCore), NpuCollector – D3DKMT statistics (see "NPU data sources")
-    src/graphics.rs       GPU and NPU adapters: D3DKMT statistics, memory in RAM per adapter, NPU memory per process (DeviceMemory)
-    src/gpu.rs            adapters() (DXCore, engine names), GpuCollector – D3DKMT statistics and sensors (see "GPU data sources")
+  rwpi-data/            the data library the UI and the service share
+    src/model/            platform-independent data model (no Windows calls)
+      app_cpu.rs          per-application CPU use from two process-list readings
+      apps.rs             grouping of processes into apps, services, Windows components, kernel
+      attribution.rs      fair attribution of shared pages to processes / applications
+      bluetooth.rs        Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
+      cpu.rs              CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
+      cpu_period.rs       per-application CPU use over a period (since the app started, or a clear)
+      disk.rs             physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
+      gpu.rs              GPUs and engines, their use (GpuUsage, GpuHistory), per-process GPU use per engine (AppsGpu, GpuPeriod)
+      npu.rs              NPUs, their use (NpuUsage, NpuHistory), per-process NPU use (AppsNpu, NpuPeriod)
+      hash.rs             FastMap: fast hasher for the page maps
+      history.rs          History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
+      roles.rs            role of a process within its app (renderer, GPU, …) from its command line
+      memory.rs           MemorySnapshot, breakdown into categories, app grouping, format_bytes
+      network.rs          adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
+      process_map.rs      ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
+    src/collectors/       Windows data sources
+      system.rs           static system info (Windows version via RtlGetVersion)
+      power.rs            power source (battery or plugged in) and local time
+      elevation.rs        elevation check, elevated restart and elevated runs (UAC)
+      memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
+      process.rs          system process list (NtQuerySystemInformation)
+      app_cpu.rs          AppCpuCollector – per-process and per-thread CPU, thread names / start modules
+      app_network.rs      AppNetworkCollector – sockets and (elevated) traffic per process
+      app_disk.rs         AppDiskCollector – (elevated) physical disk I/O per process
+      app_gpu.rs          AppGpuCollector – GPU running time per engine and GPU memory per process (PDH GPU counters)
+      app_npu.rs          AppNpuCollector – NPU running time and memory per process (PDH GPU counters)
+      bluetooth.rs        radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
+      identity.rs         process identity: image path, description, services, window titles, command line
+      working_set.rs      WorkingSetCollector – page-level working-set scan of all processes
+      cpu.rs              CpuCollector (PDH), cpu_info (see "CPU data sources")
+      pdh.rs              shared PDH query helpers
+      exits.rs            ExitTracker – final counters of processes that exit between samples
+      etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process
+      network.rs          NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
+      disk.rs             DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
+      npu.rs              adapters() (DXCore), NpuCollector – D3DKMT statistics (see "NPU data sources")
+      graphics.rs         GPU and NPU adapters: D3DKMT statistics, memory in RAM per adapter, NPU memory per process (DeviceMemory)
+      gpu.rs              adapters() (DXCore, engine names), GpuCollector – D3DKMT statistics and sensors (see "GPU data sources")
+      privileged.rs       Privileged: what needs administrator rights, behind one interface; Host (in this process), TraceUse
+      pipe.rs             the service's pipe: instances, client identity (token), security descriptor
+      shm.rs              the service's shared sections: one per client, read-only for it
+      service_control.rs  the service in Windows: state, install, start, stop, uninstall; running as a service
+    src/provider/         worker threads without GPUI (see "Data provider")
+      worker.rs           worker thread, demands, scheduling
+      channel.rs          worker → consumer channel (a future, or blocking)
+      apps.rs             per-application collection: AppPart, the collectors, one pass (collect), Reading
+    src/service/          the RWPI service (see "The RWPI service")
+      protocol.rs         messages (rkyv): requests over the pipe, answers through shared memory
+      server.rs           the service's side: clients, access, answers
+      client.rs           ServiceClient: the Privileged calls in the service
+      source.rs           Source: the service when it is available, else this process; Origin
+      history.rs          HistoryKeeper: the charts' history the service keeps when switched on
+    examples/ipc_transport.rs     measurement: named pipe, shared memory and loopback TCP between two processes
+    examples/wire_cost.rs         measurement: live readings encoded with postcard, bincode, MessagePack, JSON, rkyv
+    examples/remote_cost.rs       measurement: every source read directly against transferred (postcard + pipe, the service's rkyv + shared memory)
+    examples/scan_qos.rs          experiment: the memory scan with the process's QoS left to Windows, high or Eco
     examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
     examples/gpu_trace_probe.rs   experiment (elevated): what the graphics kernel's event provider reports about GPU memory
+    tests/freed_if_closed.rs      end to end: "freed if closed" of helper process trees with known memory
     tests/gpu_usage.rs            end to end: GPU memory and time of helper processes with known use, and (elevated) the split of shared allocations
+  rwpi-service/         the RWPI service, binary `rwpi-service` (service, console, install, uninstall)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data provider (see "Data provider"): worker.rs (worker thread, demands, scheduling), channel.rs (worker → UI), cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, apps.rs (data entities)
+    src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, apps.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog
+    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -77,13 +97,15 @@ crates/
 
 | Crate | May depend on | Must not |
 |-------|---------------|----------|
-| `rwpi-core` | std only (plus small pure-Rust crates) | use Win32 APIs or GPUI |
-| `rwpi-collectors` | `rwpi-core`, `windows` | use GPUI |
+| `rwpi-data` | `windows`, `rkyv`, small pure-Rust crates (`serde` derives, for the benchmarks) | use GPUI |
+| `rwpi-data`'s `model` | std and the crate's pure-Rust dependencies | call Win32 APIs |
+| `rwpi-service` | `rwpi-data` | use GPUI or call Win32 APIs |
 | `rwpi-app` | everything | call Win32 APIs directly, except process-level setup (`console.rs`) |
 
-- All OS data access lives in `rwpi-collectors`. If the UI needs new OS data, add it
-  there and expose a safe, platform-neutral API.
-- `rwpi-core` stays pure so it can be unit-tested anywhere.
+- All OS data access lives in `rwpi-data`'s `collectors`. If the UI needs new OS
+  data, add it there and expose a safe, platform-neutral API; if it needs
+  administrator rights, through `Privileged` (see "The RWPI service").
+- `model` stays pure so it can be unit-tested anywhere.
 - Windows-only code is gated with `#[cfg(windows)]`, with a `#[cfg(not(windows))]`
   fallback so the workspace still compiles elsewhere.
 
@@ -123,7 +145,7 @@ CPU tab's total load are the same readings.
   RAM and CPU describe the same moment). A pass can produce more than was due (a
   full CPU sample also gives the loads) and invalidate a source (Clear drops the
   period), which the scheduling takes into account (`worker::Pass`).
-- **Delivery.** Workers send readings through `provider::channel`, whose receiving
+- **Delivery.** Workers send readings through `rwpi_data::provider::channel`, whose receiving
   end is a future: the entity's GPUI task sleeps until a reading arrives, stores it
   and notifies. Consumers `observe` the entity and read the cache (`Arc`s, cheap to
   hand out); the chart histories are `Rc`s that a render takes for the frame.
@@ -138,8 +160,11 @@ CPU tab's total load are the same readings.
   slower schedule than another sees rates over the faster one's interval. Today
   every such source has one schedule; a second consumer at another speed would need
   per-consumer baselines (the readings are cumulative, as the period already uses).
+- **Administrator rights.** What needs them goes through `AppsData`'s
+  `Privileged` (`Source`): the RWPI service when it is installed, else this
+  process (see "The RWPI service"). Everything else is read in the UI.
 - One-off static information (e.g. OS version, `cpu_info`) may be queried directly
-  from `rwpi_collectors`.
+  from `rwpi_data::collectors`.
 
 ### UI structure
 
@@ -228,7 +253,7 @@ view and collector follows these rules (the current mechanism is described under
   itself there. A collector that holds resources between samples (handles, trace
   sessions) releases them when nothing is demanded (`worker::spawn`'s `pause`).
 - **No busy waiting.** Background work goes through a provider worker
-  (`provider::worker::spawn`); it sleeps until a sample is due or a demand changes,
+  (`rwpi_data::provider::worker::spawn`); it sleeps until a sample is due or a demand changes,
   and the UI sleeps until a reading arrives. No hand-made
   `loop { sleep(..) }` that polls for state, and no thread or timer that wakes up
   when there is nothing to do.
@@ -306,6 +331,10 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
+- Deliberate exception, the user's choice: with Settings › Service › Chart
+  history on, the RWPI service samples every chart's source every second while
+  Windows runs, RWPI open or not (2.3 ms of CPU per second; see "The RWPI
+  service").
 - Deliberate exception: `MemoryData` demands the usage counters as long as the app
   runs, so the RAM Usage chart has the app's whole history. Without the System view, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
@@ -692,13 +721,13 @@ global handle, size, creator, adapter), every process's reference to one
 included), the resident ones (`VidMmMakeResident`, 374) and each adapter's LUID
 (`DpiReportAdapter`, 110). `graphics::allocations` takes such a snapshot (a
 session that runs ~0.5 s, until the replay goes quiet) and
-`rwpi_core::gpu::split` shares the allocations out as for RAM: fair (each
+`rwpi_data::model::gpu::split` shares the allocations out as for RAM: fair (each
 allocation ÷ its users), full, owned and exclusive. Measured on the development
 machine: the trace's resident total matches the kernel's statistics (GPU 1,428
 against 1,456 MiB, NPU 2,280 against 2,285 MiB), so fair resident shares add up
 to the RAM view's GPU & NPU; Windows' counter is neither allocated nor resident
 memory (Firefox: counter 2,554 MB, allocated 1,947 MB, resident fair 76 MB; DWM:
-3,404, 1,659 and 264 MB). `crates/rwpi-collectors/examples/gpu_trace_probe.rs`
+3,404, 1,659 and 264 MB). `crates/rwpi-data/examples/gpu_trace_probe.rs`
 lists what the provider reports; `tests/gpu_usage.rs` checks all of this against
 helper processes with known GPU use (a private 128 MiB buffer, a 128 MiB texture
 created by one process and opened by another, a busy process): unelevated,
@@ -876,7 +905,7 @@ connected property ~0.6 ms.
 (resident pages, "shareable" bit, kernel share count). Shareable pages in
 `MEM_IMAGE`/`MEM_MAPPED` regions are keyed by mapped file (`GetMappedFileNameW` on the
 allocation base) and page offset in the mapping, so sharers are counted exactly.
-`rwpi_core::attribution::attribute` then charges each sharer 1/N of a page and
+`rwpi_data::model::attribution::attribute` then charges each sharer 1/N of a page and
 computes per-app "freed if closed" (private + pages no other app uses). Pages
 shared only among one app's processes count once for the app in both "Shared
 pages" modes. Pages it shares with other apps are split by process under "Split
@@ -915,7 +944,7 @@ mapping it):
 - Contents are read with `ReadProcessMemory` in runs of consecutive pages (one call
   per page costs ~50 µs) and hashed only for pages whose views span apps
   (`pages_shared_across_apps`), in a second pass after the scan.
-- `crates/rwpi-collectors/tests/freed_if_closed.rs` checks all of this end to end:
+- `crates/rwpi-data/tests/freed_if_closed.rs` checks all of this end to end:
   the test binary copies itself, starts process trees that make known amounts of
   private memory, shared files, a shared PE image and shared sections resident, and
   compares a real scan against idle copies, twice: in a full scan and in the next
@@ -987,7 +1016,7 @@ measures changes a result:
   table persists across scans for reuse and is reset when mostly unused.
 - **Threads.** Processes are scanned, and contents read, on half the logical
   processors (at most 4).
-- **Hashing.** `rwpi_core::hash::FastMap` (FxHash) replaces SipHash for the page
+- **Hashing.** `rwpi_data::model::hash::FastMap` (FxHash) replaces SipHash for the page
   maps; page numbers from the kernel cannot be used for hash flooding.
 
 Tests: `working_set::tests::reused_classification_equals_a_fresh_one` classifies
@@ -1029,7 +1058,7 @@ Memory use changes slowly and every scan costs CPU time, so the Applications vie
 refreshes rarely and lets the user choose (Settings, `settings.rs`):
 
 - **Refresh every** 5 s / 15 s (default) / 1 min / manual. One refresh serves all
-  Applications pages: one worker (`provider::apps`) takes the CPU sample and then
+  Applications pages: one worker (`rwpi_data::provider::apps`) takes the CPU sample and then
   the memory scan in one pass. The shown page demands only the parts it needs
   (`needs`: Summary both, CPU the CPU sample or the period, Memory the scan), so
   RAM and CPU describe the same moment and CPU is the average since the refresh
@@ -1041,11 +1070,11 @@ refreshes rarely and lets the user choose (Settings, `settings.rs`):
   on demand; the view shows when its data is from (wall-clock time, so no timer
   re-renders it).
 - **On battery**: same as plugged in, or manual only (default). The power source
-  (`rwpi_collectors::power`, `GetSystemPowerStatus`) is checked every 30 s.
+  (`rwpi_data::collectors::power`, `GetSystemPowerStatus`) is checked every 30 s.
 - **Recheck all**, **Match shared memory** and **Content breakdown**: see "Scan
   performance".
 
-Provider workers (`provider/worker.rs`) sleep on a condition variable until a
+Provider workers (`rwpi-data/src/provider/worker.rs`) sleep on a condition variable until a
 sample is due or a demand changes (schedule, refresh request), so an undemanded or
 manual source does not wake its worker at all; the interval runs from the start of
 a sample. A source is sampled as soon as it is demanded and has no data, even when
@@ -1075,7 +1104,7 @@ for the figures; only thread names and start modules do (see below).
 | Start module of a user-mode thread | `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` and `GetMappedFileNameW` |
 | Driver of a kernel thread (start address in kernel space) | `NtQuerySystemInformation(SystemModuleInformation)` (class 11); Windows reports kernel addresses only to administrators |
 
-`rwpi_core::app_cpu::app_cpu` turns two readings into shares of all logical
+`rwpi_data::model::app_cpu::app_cpu` turns two readings into shares of all logical
 processors' time (they add up over processes, as in Task Manager) and per-second
 rates, matching processes and threads by ID and creation time; one started in
 between counts from its start. Processes are grouped by the process map (see
@@ -1128,7 +1157,7 @@ exited in between, each counted from the baseline (`record_exits`: once, though
 `ExitTracker` lists an exit for 10 s). Showing "Since clear" refreshes only when
 there is no second reading yet or it is older than the refresh interval; after
 Clear, one refresh takes the new baseline and the next the figures.
-`rwpi_core::cpu_period::CpuPeriod::of` turns the result into processor time and
+`rwpi_data::model::cpu_period::CpuPeriod::of` turns the result into processor time and
 counts per process instance and per application (user, kernel, estimated time,
 context switches, page faults, I/O; processes started and exited during the
 period); applications whose processes have all exited stay listed, dimmed. The
@@ -1148,7 +1177,7 @@ hidden (the trace session runs only while it is shown).
 A process that exits is gone from the next reading, so its processor time since
 the previous one would be lost, and one that starts and exits between two
 readings would never be seen. Windows does not add a child's time to its parent.
-`rwpi-collectors/src/exits.rs` (`ExitTracker`) recovers them:
+`rwpi-data/src/collectors/exits.rs` (`ExitTracker`) recovers them:
 
 - **Handles (unelevated too).** Every process instance seen is opened once
   (`PROCESS_QUERY_LIMITED_INFORMATION`, checked against its creation time) and
@@ -1187,7 +1216,7 @@ app are summed up in one row (`TableRow::Exited`), with the image names in its
 tooltip. Thread detail ends with the process.
 
 While nothing is sampled (the view hidden, or the Memory page shown),
-the worker (`pause`) and `provider::apps::collect` call `AppCpuCollector::pause`, which
+the worker (`pause`) and `rwpi_data::provider::apps::collect` call `AppCpuCollector::pause`, which
 stops the trace session. Process handles are kept, so the period still counts
 processes that exit meanwhile; the cost is at most one exited process object (a
 few KB of kernel memory) per process seen, until the next sample. Tested end to
@@ -1226,8 +1255,8 @@ higher churn would need them summed per application sooner.
 
 ### Applications, services, Windows, kernel
 
-`rwpi_core::apps::group_processes` groups processes into what a user recognises;
-the identity it needs comes from `rwpi-collectors/src/identity.rs`, all without
+`rwpi_data::model::apps::group_processes` groups processes into what a user recognises;
+the identity it needs comes from `rwpi-data/src/collectors/identity.rs`, all without
 opening processes, so it works unelevated:
 
 | Data | Source |
@@ -1259,8 +1288,8 @@ service), **Windows** (image in the Windows directory) or **App**. Then:
 
 #### The process map: one grouping for every page
 
-These rules run in one place: `rwpi_core::process_map::ProcessMap`, which the
-Applications worker (`provider::apps`) owns. Every per-application result (CPU
+These rules run in one place: `rwpi_data::model::process_map::ProcessMap`, which the
+Applications worker (`rwpi_data::provider::apps`) owns. Every per-application result (CPU
 use, the period, the memory scan, network and disk) is grouped through it
 (`AppMap::membership`), never by grouping its own process list, so a process is in
 the same application on every page.
@@ -1294,7 +1323,7 @@ the same application on every page.
 Tested in `process_map::tests` and, across CPU and memory with a parent exiting in
 between, `attribution::tests::cpu_and_memory_agree_on_applications_through_one_map`.
 
-`rwpi_core::roles` tags what each process of an app does, from its command line:
+`rwpi_data::model::roles` tags what each process of an app does, from its command line:
 Chromium-based programs (Chrome, Edge, WebView2, Electron apps) pass `--type=`
 (renderer, gpu-process, utility with `--utility-sub-type=…mojom.…Service`, …),
 Firefox ends helper command lines with the type (`tab`, `gpu`, `rdd`, `utility`, …).
@@ -1310,6 +1339,232 @@ UI Automation for a while and removed: they cost ~100 ms per refresh (0.8 s on
 the first) and, without the mapping, add nothing the user cannot see. VS Code's
 `code --status` does map windows to processes but takes ~3 s and starts a
 process, so it would only fit an on-demand per-application view.
+
+### The RWPI service (`rwpi-service`)
+
+What needs administrator rights is a handful of Windows calls the
+per-application data depends on. The RWPI service, a Windows service running as
+LocalSystem, makes them for UIs that run without those rights, so the UI never
+asks for UAC once the service is installed.
+
+**What runs where.** The service only wraps those calls; everything computed
+from them stays in the UI, which reads all other data itself (cheaper: a
+transfer always comes on top of the reading, see the measurements below).
+
+- **`Privileged`** (`collectors/privileged.rs`) is the boundary: open process
+  handles and read how processes ended through them (`ExitTracker`); start and
+  stop the process, network and disk traces and take what they counted since the
+  last call; take a GPU allocation snapshot; describe threads (names, start
+  modules, drivers); read command lines; scan every process's memory and
+  attribute it. `Host` implements it in a process; each `HostClient` has its own
+  handles and its own share of each trace (`Fan`: a trace session shared by its
+  subscribers, each taking what was counted since its own last call), so several
+  UIs never take each other's data.
+- The collectors take a `&mut dyn Privileged` and keep their logic: rates,
+  periods ("Since clear"), grouping (`ProcessMap`), which processes to open,
+  read and close. The memory scan is the one computation in the service: the
+  raw pages are ~27 MB unelevated here (estimated 60–80 MB elevated) against
+  0.36 MB attributed, so the UI sends its process list (`ProcessMap::known`) and
+  the service groups exactly as the UI does (`WorkingSetCollector::scan_for`);
+  it also needs no window titles, which a service in session 0 cannot see.
+- **`Source`** (`service/source.rs`) is the UI's `Privileged`: the installed
+  service if it runs (or starts: its installer may start it), else a `HostClient`
+  in the UI's process. If the service goes away, the calls carry on there; after
+  Settings installs or starts it, `SourceHandle::reconnect` has the next call try
+  it. A switch changes `Privileged::generation`, and `TraceUse` and
+  `ExitTracker` start their traces and open their processes again in the new
+  place (processes that exited during the switch are not counted). A call the
+  service answers as failed (`CallFailed`) is not a switch. `Origin` tells the
+  UI where the calls run.
+
+**Protocol** (`service/protocol.rs`), versioned (`VERSION`, compared in the
+handshake), rkyv-encoded and validated on decoding (`bytecheck`). The
+handshake is not rkyv but a fixed 8-byte message that never changes: the
+client's hello ("RWPI" and its version) and, from a service of another version,
+"RWPV" and the service's; builds from before it hang up on it. Either way the
+client fails with `OtherVersion`, and at startup the UI asks whether to update
+the service (`views/service_update.rs`: Update runs the installer through UAC,
+then the data moves to the service; only offered when `rwpi-service.exe` is
+next to the UI). After the hello, the client sends one `Call` at a time over the pipe; the service writes each
+`Answer` into the client's shared section and announces it with a short reply
+over the pipe (`Answer { len }`, or `Failed`), so a dead peer is noticed at once
+and the section needs no signalling of its own. Answers are decoded into the
+`model` types (reading them in place, without decoding, is possible later).
+
+**Transport.**
+
+- *Pipe* (`collectors/pipe.rs`): `\\.\pipe\RWPI-service`, message mode,
+  overlapped. Local only (`PIPE_REJECT_REMOTE_CLIENTS`, network logons denied).
+  Its DACL lets SYSTEM, administrators and the pipe's owner (SYSTEM) do
+  anything and interactive users connect, read and write but not create
+  instances, and the service always keeps an instance waiting, so no other
+  program can serve the name while it runs. A medium integrity label lets
+  unelevated UIs write to it. Clients connect at identification level: the
+  service can read who they are but not act as them.
+- *Shared memory* (`collectors/shm.rs`): one section per client, without a name,
+  which only the service writes; the service duplicates a read-only handle into
+  the client's process. Nothing else can find it, and the client cannot change
+  anything the service reads. It starts at 1 MB and is replaced by a larger one
+  when an answer does not fit.
+
+**Security.**
+
+- *Who is served* (`service/server.rs`, `Access`): from each client's token,
+  read after its first message (`Connection::identify`): the users recorded at
+  installation (`HKLM\SOFTWARE\RWPI\ServiceUsers`, writable by administrators
+  only), and members of Administrators, elevated or not (an unelevated admin's
+  token has the group as deny-only): people who could read the same data by
+  running RWPI as administrator. Others are refused: the service hands out every
+  process's command line and memory figures, other users' included.
+- *Random data*: requests are size-limited and validated; anything malformed
+  ends that connection. At most 4 clients; a memory scan at most once a second
+  per client.
+- *Impostors*: while the service is stopped any program could create the pipe
+  name, so the UI connects only to the process the service control manager
+  reports as the service (`GetNamedPipeServerProcessId`). The console mode
+  (development) is used only with `RWPI_SERVICE_CONSOLE` set.
+- *The program*: installed to `%ProgramFiles%\RWPI`, where only administrators
+  can change it (from a folder the user can write to, any program of the user's
+  could replace it and run as SYSTEM).
+- *The limit*: a program running as the user cannot be told apart from RWPI
+  without code signing, and could read what RWPI shows the user.
+
+**Several UIs.** Each client has its own thread, pipe instance, section,
+handles and trace shares, and keeps its own "Since clear" period; a UI that
+hangs holds up only its own thread, and a new UI can be started next to it.
+Killing it closes its connection, and with it its handles and subscriptions.
+
+**Installing** (`collectors/service_control.rs`, Settings › Service). The UI runs
+`rwpi-service install --user <its SID>` through the UAC prompt (`run_elevated`,
+hidden): it stops an installed service, copies `rwpi-service.exe` (from next to
+`rwpi.exe`) to `%ProgramFiles%\RWPI`, creates or updates the service (LocalSystem,
+automatic delayed start, restart after a failure), grants that user start, stop
+and query rights on it, records the user, and starts it. The UI passes its
+protocol version (`--protocol`), and a `rwpi-service.exe` of another build
+refuses (`EXIT_OTHER_BUILD`; an older one rejects the argument), so rebuilding
+`rwpi.exe` alone cannot install a service the UI cannot use. Update is the same;
+Remove (`uninstall`, also through UAC) stops and deletes the service, its files
+and its key. The UI also passes `--return-focus <its PID>`: the elevated
+installer takes the foreground (Windows gives it to the program the user
+approved), and without a window of its own nothing of RWPI's had it when it
+ended, so the window was left behind others. The installer hands the foreground
+back (`elevation::hand_foreground_to`) and `run_elevated` brings the UI's window
+to the front. Start and Stop need no prompt. The tab shows the state and where
+the data comes from, and suggests an update when the service runs but the UI
+does not use it (another build: the protocol version differs). The toolbar's
+indicator shows "Service" (green) when the data comes from the elevated service.
+
+**Chart history** (Settings › Service › Chart history, off by default;
+`service/history.rs`). Switched on, the service samples what every chart is
+drawn from (CPU loads, RAM usage, network, disk, GPU, NPU and Bluetooth) every
+second, from Windows' start, and keeps the last hour (`HistoryKeeper`, a
+provider worker). A UI fetches it once when it starts
+(`installed_chart_history`) and puts it in front of its own points
+(`History::merge_older`); it keeps sampling its charts itself (a reading costs
+less than a transfer). Readings travel with their age (instants do not cross
+processes). The switch is the service's (`HKLM\SOFTWARE\RWPI\KeepHistory`,
+written by the service, so changing it asks for no UAC); off forgets the
+history. Measured, release build: 2.3 ms of CPU per second for all seven
+charts, about 3.3 MB per hour of history (encoded). This breaks the rule that
+nothing is sampled while no view shows it, which is why it is the user's
+choice and off by default.
+
+**Running.** `rwpi-service --service` runs under the service control manager
+(`run_as_service`); stopping stops every trace session (`Host::shutdown`):
+sessions outlive a process that ends without stopping them. It logs to
+`%ProgramData%\RWPI\service.log`. Idle (no client), it waits for a connection
+and runs no trace. It opts out of power throttling at start
+(`power::run_at_full_speed`): a process without a window gets Eco QoS, and the
+first installed service scanned in 1110 ms where the UI, elevated, took 525 ms.
+`examples/scan_qos.rs` reproduces it: the same scan took 886–928 ms and 2.4 s
+of CPU with Eco QoS against 427–466 ms and 1.2–1.4 s otherwise (efficiency
+cores at low clocks). `rwpi-service` alone serves from a console, for
+development.
+
+**Measured** (release build, unelevated; the elevated service is not measured
+yet), Applications › Summary refreshing every 5 s, ~210 applications, 60 s:
+
+| | Service CPU | UI CPU | Memory (private) |
+|---|---|---|---|
+| UI alone | – | 255–260 ms/s | UI 133 MB |
+| UI with the service (console mode) | 271–277 ms/s | 20–25 ms/s | UI 78 MB, service 68–72 MB |
+
+The difference in total is Windows' power throttling of a process without a
+window, not the transfer: the earlier helper, measured with throttling turned
+off, used as much CPU as the UI alone (244–247 ms/s with the UI's ~27 ms/s),
+and its scans took ~313 ms instead of ~370 ms. Throttled work runs on efficiency
+cores at lower clocks: more CPU time, probably less energy (not measured).
+The installed service was throttled harder (Eco QoS, twice the scan time; see
+"Running"), so the service now opts out.
+
+**Transport and encoding compared** before choosing (release build, unelevated):
+
+Encodings, on five full readings (~210 applications, every part),
+`examples/wire_cost.rs`:
+
+| Encoding | Size | Encode | Decode | Total |
+|---|---|---|---|---|
+| postcard (serde, varint) | 748 KB | 0.68 ms | 1.01 ms | 1.69 ms |
+| bincode 2, standard (serde, varint) | 771 KB | 0.56 ms | 1.05 ms | 1.61 ms |
+| bincode 2, legacy (serde, fixed-width: what a hand-written memcpy-style layout gives) | 1120 KB | 0.93 ms | 0.95 ms | 1.87 ms |
+| MessagePack (rmp-serde) | 824 KB | 0.90 ms | 1.33 ms | 2.23 ms |
+| JSON (serde_json) | fails: map keys must be strings (`ProcessId`) | | | |
+| rkyv, validated access only (zero-copy) | 1227 KB | 0.92 ms | 0.47 ms | 1.39 ms |
+| rkyv, validated access and decode into the `model` types | 1227 KB | 0.91 ms | 1.06 ms | 1.97 ms |
+
+Decoding is dominated by building the owned structures (strings, vectors,
+maps), whatever the format; rkyv saves it only when read in place. bincode 3 is
+an empty release (the crate is no longer maintained), so 2.0.1 was used.
+
+Transports, two processes, each message acknowledged before the next (8 GB per
+case, so CPU times, which Windows counts in 15.6 ms ticks, add up),
+`examples/ipc_transport.rs`:
+
+| Transport | 4 KB | 180 KB | 560 KB | 750 KB | Sender / receiver CPU at 750 KB |
+|---|---|---|---|---|---|
+| Named pipe, message mode, overlapped | 0.019 ms | 0.042 ms | 0.128 ms | 0.170 ms | 0.048 / 0.119 ms |
+| Named pipe, receiver synchronous (`std::fs::File`), length prefix | 0.020 ms | 0.046 ms | 0.145 ms | 0.151 ms | 0.064 / 0.085 ms |
+| Shared memory section and two events, copied out | 0.007 ms | 0.027 ms | 0.049 ms | 0.060 ms | 0.018 / 0.036 ms |
+| TCP over loopback | 0.041 ms | 0.081 ms | 0.314 ms | 0.461 ms | 0.215 / 0.053 ms |
+
+Every source read directly against transferred, `examples/remote_cost.rs`
+(direct: the collector call in steady state, 1–2 s apart, median; transfer: from
+before encoding until the receiving process has decoded or validated in place
+and acknowledged, median of 50; the last column is the service's protocol: rkyv
+into the receiver's section, announced over the pipe):
+
+| Source | Direct (Windows API) | Size postcard / rkyv | postcard + pipe | rkyv + shared memory |
+|---|---|---|---|---|
+| CPU: loads and speeds | 0.21–0.46 ms | 1 / 1 KB | 10–29 µs | 10 µs |
+| CPU: full sample | 0.4–1.1 ms | 1 / 1 KB | 10–28 µs | 10 µs |
+| RAM: usage counters | 0.2–0.67 ms | 1 / 1 KB | 11–35 µs | 11 µs |
+| RAM: snapshot | 4.7–13 ms | 12 / 21 KB | 46–92 µs | 19 µs |
+| Network: throughput | 0.15–0.40 ms | 1 / 1 KB | 11–32 µs | 11 µs |
+| Network: full sample | 0.05–0.20 ms | 1 / 1 KB | 12–41 µs | 11 µs |
+| Disk: activity | 0.19–0.31 ms | 1 / 1 KB | 11–33 µs | 10 µs |
+| Disk: full sample | 0.17–0.31 ms | 1 / 1 KB | 13–40 µs | 12 µs |
+| GPU: use | 54–75 µs | 1 / 1 KB | 10–31 µs | 10 µs |
+| NPU: use | **6–12 µs** | 1 / 1 KB | 10–18 µs | **10 µs** |
+| Bluetooth: traffic | 1.0–1.9 ms | 1 / 1 KB | 11–19 µs | 11 µs |
+| Apps: CPU sample | 8.7–21.5 ms | 190 / 270 KB | 0.45–0.81 ms | 0.13 ms |
+| Apps: period | 1.4–2.8 ms | 210 / 310 KB | 0.51–0.93 ms | 0.14 ms |
+| Apps: memory scan + attribution | 397–627 ms | 360 / 649 KB | 1.05–1.8 ms | 0.42 ms |
+| Apps: network | 0.41–0.69 ms | 4 / 16 KB | 25–59 µs | 14 µs |
+| Apps: GPU | 0.67–1.0 ms | 2 / 9 KB | 19–48 µs | 13 µs |
+| Apps: NPU | 0.28–0.43 ms | 1 / 1 KB | 13–42 µs | 12 µs |
+
+Only the NPU's reading (one D3DKMT query) costs about as much as moving it; a
+small message costs ~10 µs whatever its size (a round trip over the pipe).
+
+**Tested** (unelevated): `pipe::tests` (two clients, messages larger than the
+buffers, client identity), `shm::tests` (read-only sharing, alignment, bounds),
+`service::tests` (calls through the service, the scan growing the section, two
+clients, a user not admitted and a server that is not the service refused),
+`source::tests` (calls carry on in the UI when the service hangs up),
+`privileged::tests` (trace shares). **Not checked yet**, and needing
+administrator rights: installing, running as a service, the pipe and sections
+between a LocalSystem service and an unelevated UI, and the elevated paths
+through the service (traces, exits of other users' processes, GPU allocations).
 
 ### Program icon
 
@@ -1341,12 +1596,14 @@ Run, evaluate and profile the **release** build: it is what users run, and debug
 builds are unoptimized and much slower (page scans, `attribute()`, GPUI layout), so
 their timings mislead. Debug builds are for debugging only. Timings in this file
 are from release builds; measure new collectors and views the same way.
+Build `rwpi-service` in release mode before running `rwpi-app` so the Service
+page in Settings can install the matching build.
 
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
 Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth and Applications (Summary,
-CPU, Memory, Network, Disk, GPU, NPU) views with live data. Not yet: `Store` wiring, Shared modules
+CPU, Memory, Network, Disk, GPU, NPU) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do
@@ -1389,7 +1646,7 @@ and per-process memory views.
   (4 KB events), not loads and stores, and the memory controller's own counters
   (true DRAM reads and writes) need a kernel driver and are system-wide only.
   The one per-process source is the core's performance counters through ETW
-  (elevated), tested in `crates/rwpi-collectors/examples/pmc_cache_misses.rs`
+  (elevated), tested in `crates/rwpi-data/examples/pmc_cache_misses.rs`
   (run it as administrator; it is a standalone experiment to continue from):
   - **How.** A system-logger trace session (`EVENT_TRACE_SYSTEM_LOGGER_MODE`,
     flags `CSWITCH | THREAD`) with `TracePmcEventListInfo` = the context switch
@@ -1442,37 +1699,21 @@ and per-process memory views.
   - **Next steps:** measure the session's CPU cost; check the counts against a
     system-wide reference (Intel PCM, or the DRAM power rail); try other sources
     (`CacheMisses` 10) and per-core-class correction factors; test on AMD.
-- **Windows service as data provider (investigate)**: an optional Windows service,
-  running as LocalSystem, that collects the data that today needs elevation, so the
-  UI runs unelevated and never asks for UAC after the service is installed.
-  - **UI.** The toolbar's "Administrator" indicator (top right) gets a third state,
-    "Service": data comes from the service. Settings gets an option to install and
-    uninstall the service (one UAC prompt for that, the only one), and to start or
-    stop it.
-  - **Split.** The service is only a data provider: the collectors and the
-    provider workers (`provider::worker`), no GPUI. The UI keeps demands
-    (`Demand`, schedules) and sends them to the service, which samples only what
-    some connected UI demands, as the workers do now; with no UI connected it keeps
-    only the always-on sources (chart histories, the period's baseline, the
-    network and disk trace sessions under "Count: Always").
-  - **History.** The service keeps the chart histories (RAM Usage, CPU, Network,
-    Disk) and the "Since clear" period for as long as it runs, so a UI started
-    later shows them from the service's start, not its own. Open question: how
-    long to keep history when it runs for days (memory bound; coarser points for
-    older history?).
-  - **Communication.** A named pipe (or shared memory for bulk data such as the
-    memory scan) with a versioned message format; access restricted to the
-    interactive user's session (pipe ACL) so the service does not hand
-    other users' process details to anyone. Per-user data (window titles,
-    `EnumWindows`; per-user services) must still come from the UI's session, since
-    a service in session 0 cannot see the user's desktop.
-  - **Costs to measure** (release build), and record here: the service's memory
-    while running all the time (working set and commit, idle and with history
-    full), its CPU with no UI connected, and the extra CPU of the round trip
-    (serialising, pipe transfer, deserialising) on both sides compared with the
-    in-process provider, per view at the normal speeds. These must fit the
-    "Battery and CPU use" rules, since the service runs whenever Windows does.
-  - Open questions: whether the UI falls back to in-process collection when the
-    service is not installed or not running (likely yes, unelevated as today);
-    service and UI version mismatch after an update; a crate layout for it (e.g.
-    `rwpi-service` binary sharing `rwpi-collectors` and the provider).
+- **RWPI service: what is left** (see "The RWPI service"):
+  - Check, as administrator: installing and removing from Settings; the
+    service under LocalSystem with an unelevated UI (pipe label, the section
+    handed to the client, client identity, the UI's check of the server's
+    process); the elevated paths through it (process, network and disk traces,
+    exits of other users' processes, GPU allocations, thread drivers); and the
+    elevated end-to-end tests (`cargo test` as administrator).
+  - Measure the installed service (release build): CPU and memory with no
+    client, with a UI and its traces, per refresh; and confirm that opting out
+    of power throttling brings its scans to the elevated UI's time (525 ms
+    against 1110 ms here).
+  - Limit the service to the privileges it uses
+    (`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`: debug, system profile, change
+    notify; to be confirmed by running with only those).
+  - Read answers in place (rkyv's archived types) where decoding shows in a
+    measurement; today every answer is decoded into the `model` types.
+  - Code signing, so the service could tell RWPI's UI from other programs of
+    the same user.

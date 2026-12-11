@@ -9,4 +9,5 @@ pub mod network;
 pub mod npu;
 pub mod overview;
 pub mod processes;
+pub mod service_update;
 pub mod settings;

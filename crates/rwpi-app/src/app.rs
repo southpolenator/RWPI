@@ -7,10 +7,12 @@ use gpui::{
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use rwpi_collectors::elevation::{
+use rwpi_data::collectors::elevation::{
     self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
 };
-use rwpi_core::network::format_bits_short;
+use rwpi_data::collectors::service_control;
+use rwpi_data::model::network::format_bits_short;
+use rwpi_data::service::source::Origin;
 
 use crate::{
     assets::{
@@ -38,6 +40,7 @@ use crate::{
         network::NetworkView,
         npu::NpuView,
         overview::OverviewView,
+        service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
     },
 };
@@ -390,6 +393,8 @@ struct RootView {
     relaunching: bool,
     /// The Settings dialog, while open.
     settings: Option<Entity<SettingsDialog>>,
+    /// The question whether to update the RWPI service, while open.
+    service_update: Option<Entity<ServiceUpdatePrompt>>,
     /// Receives the elevated copy this instance hands over to; read by `run`.
     handoff: HandoffSlot,
 }
@@ -431,6 +436,20 @@ impl RootView {
             this.show(Screen::of_page(*page), cx)
         })
         .detach();
+        // Asks once whether to update a service of another build, if this app
+        // came with one to update it to.
+        let service = DataProvider::global(cx).service.clone();
+        cx.observe_in(&service, window, |this, service, window, cx| {
+            if service.read(cx).other_version.is_none() {
+                return;
+            }
+            let comes_with_service = std::env::current_exe()
+                .is_ok_and(|exe| exe.with_file_name(service_control::PROGRAM).exists());
+            if this.service_update.is_none() && comes_with_service {
+                this.ask_service_update(window, cx);
+            }
+        })
+        .detach();
         let mut this = Self {
             screen: Screen::Overview,
             last_screens: Vec::new(),
@@ -450,6 +469,7 @@ impl RootView {
             elevated: elevation::is_elevated(),
             relaunching: false,
             settings: None,
+            service_update: None,
             handoff,
         };
         // Overview first, unless an elevated restart carries on from another screen.
@@ -632,6 +652,19 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn ask_service_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.new(ServiceUpdatePrompt::new);
+        cx.subscribe(&prompt, |this, _, _: &Dismissed, cx| {
+            this.service_update = None;
+            cx.notify();
+        })
+        .detach();
+        prompt.read(cx).focus_handle(cx).focus(window, cx);
+        self.service_update = Some(prompt);
+        self.close_menu();
+        cx.notify();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -827,10 +860,20 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let admin = admin_indicator("administrator", self.elevated, self.relaunching)
-            .when(!self.elevated && !self.relaunching, |d| {
-                d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx)))
-            });
+        let service = match DataProvider::global(cx).apps.read(cx).origin() {
+            Origin::Service {
+                pid,
+                elevated: true,
+            } => Some(pid),
+            _ => None,
+        };
+        let admin = admin_indicator("administrator", self.elevated, service, self.relaunching)
+            .when(
+                !self.elevated && service.is_none() && !self.relaunching,
+                |d| {
+                    d.on_click(cx.listener(|this, _, window, cx| this.restart_elevated(window, cx)))
+                },
+            );
         let settings_button = icon_button(
             "settings",
             SETTINGS_ICON,
@@ -872,6 +915,11 @@ impl Render for RootView {
                 self.settings
                     .clone()
                     .map(|dialog| deferred(dialog).with_priority(3)),
+            )
+            .children(
+                self.service_update
+                    .clone()
+                    .map(|prompt| deferred(prompt).with_priority(4)),
             )
     }
 }

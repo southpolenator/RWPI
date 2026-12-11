@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task};
-use rwpi_collectors::memory::MemoryCollector;
-use rwpi_core::memory::{MemoryHistory, MemorySnapshot, MemoryUsage, MemoryUsePoint};
+use rwpi_data::collectors::memory::MemoryCollector;
+use rwpi_data::model::memory::{MemoryHistory, MemorySnapshot, MemoryUsage, MemoryUsePoint};
+
+use rwpi_data::service::history::Recorded;
 
 use super::channel;
 use super::worker::{self, Demand, Pass, Schedule, Worker};
@@ -78,6 +80,19 @@ impl MemoryData {
             chart,
             _receive: receive,
         }
+    }
+
+    /// Puts the RWPI service's history (taken before this process sampled) in
+    /// front of the chart's own points; `now` is when it arrived.
+    pub fn merge_service_history(&mut self, records: Vec<Recorded<MemoryUsage>>, now: Instant) {
+        let points = records.into_iter().filter_map(|r| {
+            Some(MemoryUsePoint::new(
+                &r.usage,
+                now.checked_sub(r.age)?,
+                r.interval,
+            ))
+        });
+        Rc::make_mut(&mut self.history).merge_older(points);
     }
 
     fn receive(&mut self, reading: Reading) {

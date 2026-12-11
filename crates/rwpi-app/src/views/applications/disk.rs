@@ -8,11 +8,11 @@
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
-use rwpi_core::app_cpu::{AppsCpu, CpuUse, ProcessCpu};
-use rwpi_core::apps::AppKind;
-use rwpi_core::cpu_period::format_period;
-use rwpi_core::disk::{format_rate, AppsDisk, DiskBytes};
-use rwpi_core::process_map::ProcessId;
+use rwpi_data::model::app_cpu::{AppsCpu, CpuUse, ProcessCpu};
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::cpu_period::format_period;
+use rwpi_data::model::disk::{format_rate, AppsDisk, DiskBytes};
+use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
@@ -406,8 +406,8 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 "Operations / s",
                 format!(
                     "{} reads, {} writes",
-                    rwpi_core::app_cpu::format_rate(app.usage.reads),
-                    rwpi_core::app_cpu::format_rate(app.usage.writes)
+                    rwpi_data::model::app_cpu::format_rate(app.usage.reads),
+                    rwpi_data::model::app_cpu::format_rate(app.usage.writes)
                 ),
             ))
             .child(heading("Processes"))

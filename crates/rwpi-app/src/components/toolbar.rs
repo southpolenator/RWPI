@@ -171,15 +171,29 @@ pub fn icon_button(
 }
 
 /// Shield icon with an "Administrator" label: green when running elevated, red
-/// otherwise. The caller attaches `on_click` when not elevated (restart elevated).
-pub fn admin_indicator(id: impl Into<ElementId>, elevated: bool, waiting: bool) -> Stateful<Div> {
-    let (color, tip) = match (elevated, waiting) {
-        (true, _) => (theme::GOOD, "Running as administrator"),
-        (false, false) => (theme::BAD, "Restart as administrator"),
-        (false, true) => (
-            theme::BAD,
-            "Waiting for permission to restart as administrator…",
-        ),
+/// otherwise; "Service", green, when not elevated but the elevated RWPI service
+/// (`service`, its process ID) collects what needs those rights. The caller
+/// attaches `on_click` when neither (restart elevated).
+pub fn admin_indicator(
+    id: impl Into<ElementId>,
+    elevated: bool,
+    service: Option<u32>,
+    waiting: bool,
+) -> Stateful<Div> {
+    let by_service = !elevated && service.is_some();
+    let tip: gpui::SharedString = match (elevated, service, waiting) {
+        (true, _, _) => "Running as administrator".into(),
+        (false, Some(pid), _) => format!(
+            "Data that needs administrator rights comes from the RWPI service (process {pid})"
+        )
+        .into(),
+        (false, None, false) => "Restart as administrator".into(),
+        (false, None, true) => "Waiting for permission to restart as administrator…".into(),
+    };
+    let color = if elevated || by_service {
+        theme::GOOD
+    } else {
+        theme::BAD
     };
     div()
         .id(id)
@@ -191,10 +205,14 @@ pub fn admin_indicator(id: impl Into<ElementId>, elevated: bool, waiting: bool) 
         .rounded_md()
         .text_xs()
         .text_color(rgb(theme::TEXT_MUTED))
-        .when(!elevated && !waiting, |d| {
+        .when(!elevated && !by_service && !waiting, |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(theme::PANEL)))
         })
         .tooltip(tooltip::text(tip))
         .child(svg().path(SHIELD_ICON).size(px(14.)).text_color(rgb(color)))
-        .child("Administrator")
+        .child(if by_service {
+            "Service"
+        } else {
+            "Administrator"
+        })
 }
