@@ -2,7 +2,7 @@
 //! and widgets that show the same data share one sample of it.
 //!
 //! Each kind of data lives in an entity ([`CpuData`], [`MemoryData`],
-//! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`BluetoothData`],
+//! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`BluetoothData`], [`PowerData`],
 //! [`AppsData`]) that owns a worker thread and the latest values. Consumers hold a
 //! [`Demand`](worker::Demand) for what they show, with the schedule they need; the
 //! worker samples a source as often as its most frequent demand asks, at once when
@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod memory;
 pub mod network;
 pub mod npu;
+pub mod power;
 
 use rwpi_data::provider::channel;
 pub use rwpi_data::provider::worker;
@@ -36,6 +37,7 @@ pub use gpu::GpuData;
 pub use memory::MemoryData;
 pub use network::NetworkData;
 pub use npu::NpuData;
+pub use power::PowerData;
 pub use worker::Schedule;
 
 pub struct DataProvider {
@@ -46,6 +48,7 @@ pub struct DataProvider {
     pub gpu: Entity<GpuData>,
     pub npu: Entity<NpuData>,
     pub bluetooth: Entity<BluetoothData>,
+    pub power: Entity<PowerData>,
     pub apps: Entity<AppsData>,
     /// What connecting at startup found out about the installed RWPI service.
     pub service: Entity<ServiceCheck>,
@@ -71,6 +74,7 @@ impl DataProvider {
             gpu: cx.new(GpuData::new),
             npu: cx.new(NpuData::new),
             bluetooth: cx.new(BluetoothData::new),
+            power: cx.new(PowerData::new),
             apps: cx.new(AppsData::new),
             service: cx.new(|_| ServiceCheck::default()),
         };
@@ -82,6 +86,7 @@ impl DataProvider {
             provider.gpu.clone(),
             provider.npu.clone(),
             provider.bluetooth.clone(),
+            provider.power.clone(),
         );
         let service = provider.service.clone();
         cx.set_global(provider);
@@ -115,7 +120,7 @@ impl DataProvider {
                 "chart history from the RWPI service: {} s",
                 history.cpu.first().map_or(0, |r| r.age.as_secs())
             );
-            let (cpu, memory, network, disk, gpu, npu, bluetooth) = charts;
+            let (cpu, memory, network, disk, gpu, npu, bluetooth, power) = charts;
             cx.update(|cx| {
                 cpu.update(cx, |d, cx| {
                     d.merge_service_history(history.cpu, now);
@@ -145,6 +150,10 @@ impl DataProvider {
                     d.merge_service_history(history.bluetooth, now);
                     cx.notify();
                 });
+                power.update(cx, |d, cx| {
+                    d.merge_service_history(history.power, now);
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -162,6 +171,8 @@ pub struct Present {
     pub gpu: bool,
     pub npu: bool,
     pub bluetooth: bool,
+    /// Energy meters or a battery.
+    pub power: bool,
 }
 
 impl Present {
@@ -171,6 +182,7 @@ impl Present {
             gpu: provider.gpu.read(cx).present(),
             npu: provider.npu.read(cx).present(),
             bluetooth: provider.bluetooth.read(cx).present(),
+            power: provider.power.read(cx).present(),
         }
     }
 }

@@ -14,6 +14,7 @@ pub const DISK_ICON: &str = "icons/disk.svg";
 pub const GPU_ICON: &str = "icons/gpu.svg";
 pub const NPU_ICON: &str = "icons/npu.svg";
 pub const BLUETOOTH_ICON: &str = "icons/bluetooth.svg";
+pub const POWER_ICON: &str = "icons/power.svg";
 pub const APPLICATIONS_ICON: &str = "icons/applications.svg";
 /// Kinds of process groups: application, service, Windows component, kernel.
 pub const KIND_APP_ICON: &str = "icons/kind-app.svg";
@@ -70,6 +71,7 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/bluetooth.svg"),
     ),
     (NETWORK_ICON, include_bytes!("../assets/icons/network.svg")),
+    (POWER_ICON, include_bytes!("../assets/icons/power.svg")),
     (
         APPLICATIONS_ICON,
         include_bytes!("../assets/icons/applications.svg"),

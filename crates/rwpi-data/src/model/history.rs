@@ -43,6 +43,11 @@ impl<P: Timed> History<P> {
         &self.points
     }
 
+    /// The points, to complete them with what needs the points before them.
+    pub fn points_mut(&mut self) -> &mut [P] {
+        &mut self.points
+    }
+
     /// Puts `older` points (oldest first: the RWPI service's history from before
     /// this process sampled) in front of the history's own. Only those older
     /// than its first point are taken, and the span is kept as [`push`](Self::push)

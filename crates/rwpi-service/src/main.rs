@@ -188,16 +188,10 @@ fn run_service() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Keeps the charts' history if the user switched it on (Settings › Service).
+/// Keeps the charts' history at the background speeds the user set
+/// (Settings › Service).
 fn history_keeper() -> Arc<HistoryKeeper> {
-    let keeper = Arc::new(HistoryKeeper::new());
-    if service_control::keep_history() {
-        match keeper.set(true) {
-            Ok(()) => tracing::info!("keeping chart history"),
-            Err(e) => tracing::warn!("cannot keep chart history: {e:#}"),
-        }
-    }
-    keeper
+    Arc::new(HistoryKeeper::recorded())
 }
 
 /// Works at full speed: without a window, Windows would give the service Eco

@@ -10,6 +10,7 @@ use gpui::{
 use rwpi_data::collectors::service_control::{self, Status};
 use rwpi_data::collectors::{elevation, pipe};
 use rwpi_data::model::attribution::Noticeable;
+use rwpi_data::service::history::{Background, BackgroundSpeed};
 use rwpi_data::service::protocol;
 use rwpi_data::service::source::{with_running_service, Origin};
 
@@ -73,9 +74,9 @@ pub struct SettingsDialog {
     /// The RWPI service's state, read when the Service tab is shown and after
     /// each action.
     service: Option<Status>,
-    /// Whether the running service keeps the charts' history; `None` until read
-    /// (or without a running service).
-    keep_history: Option<bool>,
+    /// How often the running service samples the charts in the background;
+    /// `None` until read (or without a running service).
+    background: Option<Background>,
     /// A service action is running (its label).
     busy: Option<&'static str>,
     /// How the last service action ended.
@@ -98,7 +99,7 @@ impl SettingsDialog {
             focus: cx.focus_handle(),
             tab: Tab::Refresh,
             service: None,
-            keep_history: None,
+            background: None,
             busy: None,
             outcome: None,
             scroll: ScrollState::default(),
@@ -120,7 +121,7 @@ impl SettingsDialog {
             self.tab = tab;
             if tab == Tab::Service {
                 self.read_service();
-                self.read_keep_history(cx);
+                self.read_background(cx);
             }
             // Each tab opens at its top.
             self.scroll = ScrollState::default();
@@ -152,7 +153,7 @@ impl SettingsDialog {
         let (section, defaults) = match self.tab {
             Tab::Refresh => (
                 self.refresh_section(cx),
-                "Defaults: System, CPU, Network, Disk, GPU, NPU and Bluetooth normal (1 s); \
+                "Defaults: System, CPU, Network, Disk, GPU, NPU, Bluetooth and Power normal (1 s); \
                  Applications every 15 s, manual only on battery."
                     .to_owned(),
             ),
@@ -164,8 +165,9 @@ impl SettingsDialog {
             ),
             Tab::Service => (
                 self.service_section(cx),
-                "Installing and removing the service ask for administrator rights once. 
-                 The service program is copied to Program Files and starts with Windows."
+                "Defaults: background refresh normal (5 s), low (15 s) on battery. Installing \
+                 and removing the service ask for administrator rights once. The service \
+                 program is copied to Program Files and starts with Windows."
                     .to_owned(),
             ),
             Tab::Display => {
@@ -190,15 +192,15 @@ impl SettingsDialog {
             .child(muted(defaults))
     }
 
-    /// Asks the running service, off the UI thread, whether it keeps history.
-    fn read_keep_history(&mut self, cx: &mut Context<Self>) {
+    /// Asks the running service, off the UI thread, for its background speeds.
+    fn read_background(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async { with_running_service(|s| s.keeps_history()) })
+                .background_spawn(async { with_running_service(|s| s.background()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.keep_history = match read {
-                    Ok(on) => on,
+                this.background = match read {
+                    Ok(background) => background,
                     Err(e) => {
                         tracing::warn!("cannot read the service's settings: {e:#}");
                         None
@@ -210,19 +212,21 @@ impl SettingsDialog {
         .detach();
     }
 
-    /// Switches the service's chart history, off the UI thread.
-    fn set_keep_history(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.keep_history = Some(on);
+    /// Sets the service's background speeds, off the UI thread.
+    fn set_background(&mut self, background: Background, cx: &mut Context<Self>) {
+        self.background = Some(background);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let set = cx
-                .background_spawn(async move { with_running_service(|s| s.keep_history(on)) })
+                .background_spawn(
+                    async move { with_running_service(|s| s.set_background(background)) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = set {
-                    this.outcome = Some(format!("Chart history: {e:#}"));
+                    this.outcome = Some(format!("Background refresh: {e:#}"));
                 }
-                this.read_keep_history(cx);
+                this.read_background(cx);
             });
         })
         .detach();
@@ -298,37 +302,60 @@ impl SettingsDialog {
             .gap_3()
             .child(heading("RWPI service"))
             .child(muted(
-                "Collects what needs administrator rights (memory of every process, network and 
+                "Collects what needs administrator rights (memory of every process, network and \
                  disk use per process, short-lived processes), so this app runs without them.",
             ))
             .child(row("State", div().text_sm().child(state)))
             .child(row("Data from", div().text_sm().child(used)))
             .when(mismatch, |d| {
                 d.child(muted(
-                    "The service runs but this app does not use it: it may be from another 
+                    "The service runs but this app does not use it: it may be from another \
                      build of RWPI. Update it.",
                 ))
             })
             .child(row("Service", controls))
-            .when_some(self.keep_history, |d, on| {
-                d.child(row(
-                    "Chart history",
-                    segmented([false, true].map(|value| {
-                        segment(
-                            ("keep-history", usize::from(value)),
-                            if value { "On" } else { "Off" },
-                            on == value,
+            .when_some(self.background, |d, background| {
+                let speeds =
+                    |id: &'static str,
+                     current: BackgroundSpeed,
+                     with: fn(Background, BackgroundSpeed) -> Background| {
+                        segmented(
+                            BackgroundSpeed::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, speed)| {
+                                    segment((id, i), background_label(speed), current == speed)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_background(with(background, speed), cx)
+                                        }))
+                                }),
                         )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.set_keep_history(value, cx)),
-                        )
-                    })),
-                ))
-                .child(muted(
-                    "On, the service samples the charts every second (about 2-3 ms of CPU per \
-                     second, from Windows' start) and keeps the last hour; RWPI shows it when \
-                     it starts. Off forgets it.",
-                ))
+                    };
+                d.child(heading("Background refresh"))
+                    .child(row(
+                        "Plugged in",
+                        speeds("background-plugged", background.plugged, |b, speed| {
+                            Background {
+                                plugged: speed,
+                                ..b
+                            }
+                        }),
+                    ))
+                    .child(row(
+                        "On battery",
+                        speeds("background-battery", background.battery, |b, speed| {
+                            Background {
+                                battery: speed,
+                                ..b
+                            }
+                        }),
+                    ))
+                    .child(muted(
+                        "How often the service samples the charts, from Windows' start, \
+                         whether RWPI is open or not; it keeps the last hour, which RWPI shows \
+                         when it starts. A reading of every chart costs the service about \
+                         4 ms of CPU. Off on both forgets the history.",
+                    ))
             })
             .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome)))
     }
@@ -359,7 +386,7 @@ impl SettingsDialog {
                     Err(e) => format!("{label} failed: {e:#}"),
                 });
                 this.read_service();
-                this.read_keep_history(cx);
+                this.read_background(cx);
                 // The data moves to the service at its next call; leaving it is
                 // noticed at the next call too.
                 DataProvider::global(cx).apps.read(cx).reconnect_service();
@@ -465,6 +492,21 @@ impl SettingsDialog {
                         "Bluetooth counters and which devices are connected are cheap to \
                          read (about a millisecond each time) and are sampled even while the \
                          view is hidden, so the charts show the app's whole history.",
+                    ))
+            })
+            .when(present.power, |d| {
+                d.child(heading("Power: update speed"))
+                    .child(row(
+                        "Update every",
+                        self.choices(cx, "power-update", settings.power_update, |s, v| {
+                            s.power_update = v
+                        }),
+                    ))
+                    .child(muted(
+                        "Energy counters, the battery's state and thermal zones are cheap \
+                         to read (well under a millisecond each time) and are sampled even \
+                         while the view is hidden, so the charts show the app's whole \
+                         history.",
                     ))
             })
             .child(heading("Applications: refresh"))
@@ -683,6 +725,16 @@ impl Render for SettingsDialog {
 
 /// A label and its control; the control moves under the label when the dialog
 /// is too narrow for both.
+/// A background speed as the Service tab offers it.
+fn background_label(speed: BackgroundSpeed) -> &'static str {
+    match speed {
+        BackgroundSpeed::High => "High (1 s)",
+        BackgroundSpeed::Normal => "Normal (5 s)",
+        BackgroundSpeed::Low => "Low (15 s)",
+        BackgroundSpeed::Off => "Off",
+    }
+}
+
 fn row(label: &'static str, control: Div) -> Div {
     div()
         .flex()
@@ -753,7 +805,7 @@ impl ServiceAction {
                         )
                     }
                     Some(code) => anyhow::bail!(
-                        "{} ended with exit code {code}; run it from an administrator terminal 
+                        "{} ended with exit code {code}; run it from an administrator terminal \
                      to see why",
                         service_control::PROGRAM
                     ),

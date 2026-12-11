@@ -1,10 +1,10 @@
 //! Per-application data: CPU use since the previous sample, CPU use over a period
 //! (since the collection started or the user cleared), the memory scan with
 //! "freed if closed", sockets and traffic per process, physical disk I/O per
-//! process and GPU and NPU use per process. One worker takes them all, the CPU
-//! sample first (cheap; it ends the interval, and the network, disk, GPU and NPU
-//! samples are grouped by it), then those and the scan, so parts taken in one
-//! pass describe the same moment.
+//! process, GPU and NPU use per process, and Windows' energy estimates. One
+//! worker takes them all, the CPU sample first (cheap; it ends the interval, and
+//! the network, disk, GPU and NPU samples are grouped by it), then those and the
+//! scan, so parts taken in one pass describe the same moment.
 //!
 //! The worker runs in the UI's process; what needs administrator rights goes
 //! through its [`Privileged`](crate::collectors::privileged::Privileged), the RWPI
@@ -18,6 +18,7 @@ use crate::collectors::app_disk::AppDiskCollector;
 use crate::collectors::app_gpu::AppGpuCollector;
 use crate::collectors::app_network::AppNetworkCollector;
 use crate::collectors::app_npu::AppNpuCollector;
+use crate::collectors::energy::EnergyEstimator;
 use crate::collectors::graphics::DeviceMemory;
 use crate::collectors::npu;
 use crate::collectors::privileged::{Privileged, ScanRequest};
@@ -28,6 +29,7 @@ use crate::model::disk::{AppsDisk, DiskPeriod};
 use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
+use crate::model::power::EnergyEstimate;
 use crate::model::process_map::ProcessMap;
 use serde::{Deserialize, Serialize};
 
@@ -59,10 +61,14 @@ pub enum AppPart {
     /// Every GPU and NPU allocation with its users (elevated): a short event
     /// trace, taken with the memory scan when both are due.
     GpuMemory = 7,
+    /// Windows' energy estimate per application and component (elevated, or
+    /// through the service): a trace session that runs while demanded; E3
+    /// estimates about once a minute.
+    Energy = 8,
 }
 
 /// Number of [`AppPart`]s: the worker's sources.
-pub const PARTS: usize = 8;
+pub const PARTS: usize = 9;
 
 /// Use over the period, and its start (FILETIME units).
 #[derive(Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -132,6 +138,8 @@ pub struct Reading {
     pub npu: Option<AppsNpu>,
     pub gpu: Option<AppsGpu>,
     pub gpu_memory: Option<Vec<GpuAllocation>>,
+    /// A new energy estimate, when one arrived.
+    pub energy: Option<EnergyEstimate>,
     /// The period was started afresh.
     pub reset: bool,
 }
@@ -156,6 +164,7 @@ struct Collectors {
     /// Adapters whose memory is RAM (integrated GPUs, NPUs): their allocations
     /// count in what the memory scan cannot see.
     ram_adapters: Vec<u64>,
+    energy: EnergyEstimator,
     privileged: Box<dyn Privileged>,
 }
 
@@ -196,6 +205,7 @@ pub fn spawn(
                 gpu: AppGpuCollector::new(&gpus),
                 npu_memory,
                 ram_adapters,
+                energy: EnergyEstimator::new(),
                 privileged: privileged(),
             })
         },
@@ -207,6 +217,7 @@ pub fn spawn(
             collectors.disk.pause(privileged);
             collectors.npu.pause();
             collectors.gpu.pause();
+            collectors.energy.pause(privileged);
         },
         tx,
     )
@@ -380,6 +391,15 @@ fn collect(
     } else {
         None
     };
+    // Needs no CPU sample: E3 names applications by image, not by process.
+    let energy = if pass.due.contains(AppPart::Energy as usize) {
+        collectors.energy.sample(privileged)
+    } else {
+        if !pass.demanded.contains(AppPart::Energy as usize) {
+            collectors.energy.pause(privileged);
+        }
+        None
+    };
     Ok(Reading {
         taken: Instant::now(),
         cpu,
@@ -390,6 +410,7 @@ fn collect(
         npu,
         gpu,
         gpu_memory,
+        energy,
         reset,
     })
 }

@@ -16,7 +16,6 @@ use super::history::HistoryKeeper;
 use super::protocol::{decode, encode, other_version, read_hello, Answer, Call, Reply, VERSION};
 use crate::collectors::pipe::{ClientIdentity, Connection, Listener};
 use crate::collectors::privileged::{Host, HostClient, Privileged};
-use crate::collectors::service_control;
 use crate::collectors::shm;
 
 /// Clients served at once; more are refused.
@@ -44,7 +43,7 @@ impl Access {
 }
 
 /// Serves clients on `listener` until accepting fails; `history` keeps the
-/// charts' history when switched on.
+/// charts' history at the background speeds.
 pub fn serve(
     mut listener: Listener,
     access: Access,
@@ -182,6 +181,7 @@ fn answer(
         Call::ProcessEvents => Answer::Events(privileged.process_events()?),
         Call::NetworkTraffic => Answer::Traffic(privileged.network_traffic()?),
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
+        Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
         Call::ThreadDetails(threads) => Answer::Threads(privileged.thread_details(&threads)?),
         Call::CommandLines(ids) => Answer::CommandLines(privileged.command_lines(&ids)?),
@@ -194,17 +194,13 @@ fn answer(
             Answer::Scan(Box::new(privileged.scan(&request)?))
         }
         Call::ChartHistory => Answer::History(Box::new(history.history())),
-        Call::KeepHistory(on) => {
-            history.set(on)?;
-            // Kept across restarts of the service; only it can write there.
-            if let Err(e) = service_control::set_keep_history(on) {
-                tracing::warn!("cannot record the chart history setting: {e:#}");
-            }
-            tracing::info!("chart history {}", if on { "on" } else { "off" });
+        Call::SetBackground(background) => {
+            history.set(background)?;
+            tracing::info!("background speeds {background:?}");
             Answer::Done
         }
         Call::Settings => Answer::Settings {
-            keep_history: history.on(),
+            background: history.background(),
         },
     })
 }

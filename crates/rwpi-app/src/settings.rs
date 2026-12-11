@@ -32,6 +32,7 @@ const DISK_UPDATE_KEY: &str = "disk_update";
 const GPU_UPDATE_KEY: &str = "gpu_update";
 const NPU_UPDATE_KEY: &str = "npu_update";
 const BLUETOOTH_UPDATE_KEY: &str = "bluetooth_update";
+const POWER_UPDATE_KEY: &str = "power_update";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -298,6 +299,7 @@ pub struct Settings {
     pub gpu_update: UpdateSpeed,
     pub npu_update: UpdateSpeed,
     pub bluetooth_update: UpdateSpeed,
+    pub power_update: UpdateSpeed,
 }
 
 impl Default for Settings {
@@ -321,6 +323,7 @@ impl Default for Settings {
             gpu_update: UpdateSpeed::Normal,
             npu_update: UpdateSpeed::Normal,
             bluetooth_update: UpdateSpeed::Normal,
+            power_update: UpdateSpeed::Normal,
         }
     }
 }
@@ -397,6 +400,7 @@ impl Settings {
                 (GPU_UPDATE_KEY, _) => parse_into(&mut settings.gpu_update, value),
                 (NPU_UPDATE_KEY, _) => parse_into(&mut settings.npu_update, value),
                 (BLUETOOTH_UPDATE_KEY, _) => parse_into(&mut settings.bluetooth_update, value),
+                (POWER_UPDATE_KEY, _) => parse_into(&mut settings.power_update, value),
                 _ => {}
             }
         }
@@ -424,7 +428,8 @@ impl Settings {
              {DISK_UPDATE_KEY} = {}\n\
              {GPU_UPDATE_KEY} = {}\n\
              {NPU_UPDATE_KEY} = {}\n\
-             {BLUETOOTH_UPDATE_KEY} = {}\n",
+             {BLUETOOTH_UPDATE_KEY} = {}\n\
+             {POWER_UPDATE_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -445,6 +450,7 @@ impl Settings {
             self.gpu_update.key(),
             self.npu_update.key(),
             self.bluetooth_update.key(),
+            self.power_update.key(),
         )
     }
 }
@@ -485,6 +491,7 @@ mod tests {
             gpu_update: UpdateSpeed::Low,
             npu_update: UpdateSpeed::High,
             bluetooth_update: UpdateSpeed::Low,
+            power_update: UpdateSpeed::High,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {

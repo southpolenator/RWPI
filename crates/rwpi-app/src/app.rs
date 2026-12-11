@@ -12,12 +12,13 @@ use rwpi_data::collectors::elevation::{
 };
 use rwpi_data::collectors::service_control;
 use rwpi_data::model::network::format_bits_short;
+use rwpi_data::model::power::format_watts_short;
 use rwpi_data::service::source::Origin;
 
 use crate::{
     assets::{
         Assets, APPLICATIONS_ICON, BLUETOOTH_ICON, CPU_ICON, DISK_ICON, GPU_ICON, MEMORY_ICON,
-        NETWORK_ICON, NPU_ICON, OVERVIEW_ICON, SETTINGS_ICON,
+        NETWORK_ICON, NPU_ICON, OVERVIEW_ICON, POWER_ICON, SETTINGS_ICON,
     },
     components::{
         toolbar::{
@@ -40,6 +41,7 @@ use crate::{
         network::NetworkView,
         npu::NpuView,
         overview::OverviewView,
+        power::PowerView,
         service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
     },
@@ -134,11 +136,12 @@ enum Area {
     Gpu,
     Npu,
     Bluetooth,
+    Power,
     Applications,
 }
 
 impl Area {
-    const ALL: [Area; 9] = [
+    const ALL: [Area; 10] = [
         Area::Overview,
         Area::Cpu,
         Area::Memory,
@@ -147,6 +150,7 @@ impl Area {
         Area::Gpu,
         Area::Npu,
         Area::Bluetooth,
+        Area::Power,
         Area::Applications,
     ];
 
@@ -160,6 +164,7 @@ impl Area {
             Area::Gpu => "GPU",
             Area::Npu => "NPU",
             Area::Bluetooth => "Bluetooth",
+            Area::Power => "Power",
             Area::Applications => "Applications",
         }
     }
@@ -174,6 +179,7 @@ impl Area {
             Area::Gpu => GPU_ICON,
             Area::Npu => NPU_ICON,
             Area::Bluetooth => BLUETOOTH_ICON,
+            Area::Power => POWER_ICON,
             Area::Applications => APPLICATIONS_ICON,
         }
     }
@@ -188,7 +194,8 @@ impl Area {
             | Area::Disk
             | Area::Gpu
             | Area::Npu
-            | Area::Bluetooth => &[],
+            | Area::Bluetooth
+            | Area::Power => &[],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
                 Screen::ApplicationsCpu,
@@ -211,6 +218,7 @@ impl Area {
             Area::Gpu => Screen::Gpu,
             Area::Npu => Screen::Npu,
             Area::Bluetooth => Screen::Bluetooth,
+            Area::Power => Screen::Power,
             Area::Applications => Screen::ApplicationsSummary,
         }
     }
@@ -226,6 +234,7 @@ enum Screen {
     Gpu,
     Npu,
     Bluetooth,
+    Power,
     ApplicationsSummary,
     ApplicationsCpu,
     ApplicationsMemory,
@@ -246,6 +255,7 @@ impl Screen {
             Screen::Gpu => Area::Gpu,
             Screen::Npu => Area::Npu,
             Screen::Bluetooth => Area::Bluetooth,
+            Screen::Power => Area::Power,
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
@@ -273,7 +283,8 @@ impl Screen {
             | Screen::Disk
             | Screen::Gpu
             | Screen::Npu
-            | Screen::Bluetooth => None,
+            | Screen::Bluetooth
+            | Screen::Power => None,
         }
     }
 
@@ -299,6 +310,7 @@ impl Screen {
             Screen::Gpu => "GPU",
             Screen::Npu => "NPU",
             Screen::Bluetooth => "Bluetooth",
+            Screen::Power => "Power",
             Screen::ApplicationsSummary => "Summary",
             Screen::ApplicationsCpu => "CPU",
             Screen::ApplicationsMemory => "Memory",
@@ -309,7 +321,7 @@ impl Screen {
         }
     }
 
-    const ALL: [Screen; 15] = [
+    const ALL: [Screen; 16] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
@@ -318,6 +330,7 @@ impl Screen {
         Screen::Gpu,
         Screen::Npu,
         Screen::Bluetooth,
+        Screen::Power,
         Screen::ApplicationsSummary,
         Screen::ApplicationsCpu,
         Screen::ApplicationsMemory,
@@ -338,6 +351,7 @@ impl Screen {
             Screen::Gpu => "gpu",
             Screen::Npu => "npu",
             Screen::Bluetooth => "bluetooth",
+            Screen::Power => "power",
             Screen::ApplicationsSummary => "applications-summary",
             Screen::ApplicationsCpu => "applications-cpu",
             Screen::ApplicationsMemory => "applications-memory",
@@ -359,6 +373,7 @@ impl Screen {
             Screen::Gpu | Screen::ApplicationsGpu => present.gpu,
             Screen::Npu | Screen::ApplicationsNpu => present.npu,
             Screen::Bluetooth => present.bluetooth,
+            Screen::Power => present.power,
             _ => true,
         }
     }
@@ -384,6 +399,7 @@ struct RootView {
     gpu: Entity<GpuView>,
     npu: Entity<NpuView>,
     bluetooth: Entity<BluetoothView>,
+    power: Entity<PowerView>,
     /// Optional hardware: its tabs and Applications pages are shown only where
     /// it exists.
     present: Present,
@@ -422,6 +438,8 @@ impl RootView {
         cx.observe(&gpu_data, |_, _, cx| cx.notify()).detach();
         let npu_data = DataProvider::global(cx).npu.clone();
         cx.observe(&npu_data, |_, _, cx| cx.notify()).detach();
+        let power_data = DataProvider::global(cx).power.clone();
+        cx.observe(&power_data, |_, _, cx| cx.notify()).detach();
         let bluetooth_data = DataProvider::global(cx).bluetooth.clone();
         cx.observe(&bluetooth_data, |_, _, cx| cx.notify()).detach();
         let present = Present::of(cx);
@@ -464,6 +482,7 @@ impl RootView {
             gpu: cx.new(GpuView::new),
             npu: cx.new(NpuView::new),
             bluetooth: cx.new(BluetoothView::new),
+            power: cx.new(PowerView::new),
             present,
             applications,
             elevated: elevation::is_elevated(),
@@ -498,6 +517,8 @@ impl RootView {
         });
         self.disk
             .update(cx, |view, cx| view.set_active(screen == Screen::Disk, cx));
+        self.power
+            .update(cx, |view, cx| view.set_active(screen == Screen::Power, cx));
         cx.notify();
     }
 
@@ -532,6 +553,7 @@ impl RootView {
             Screen::Gpu => self.gpu.clone().into_any_element(),
             Screen::Npu => self.npu.clone().into_any_element(),
             Screen::Bluetooth => self.bluetooth.clone().into_any_element(),
+            Screen::Power => self.power.clone().into_any_element(),
             Screen::ApplicationsSummary
             | Screen::ApplicationsCpu
             | Screen::ApplicationsMemory
@@ -629,6 +651,7 @@ impl RootView {
                             this.network
                                 .update(cx, |view, cx| view.set_active(false, cx));
                             this.disk.update(cx, |view, cx| view.set_active(false, cx));
+                            this.power.update(cx, |view, cx| view.set_active(false, cx));
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {
@@ -704,7 +727,8 @@ impl RootView {
     /// the busiest physical link's share of its speed), the Disk tab's busiest disk's
     /// active time, the GPU and NPU tabs' busiest GPU's and NPU's utilization,
     /// the Bluetooth tab's traffic (bits per second, over its share of
-    /// Bluetooth's highest data rate).
+    /// Bluetooth's highest data rate), the Power tab's processor and memory power
+    /// (over its share of the highest seen).
     fn figure(&self, area: Area, cx: &App) -> Option<TabFigure> {
         match area {
             Area::Cpu => {
@@ -758,6 +782,24 @@ impl RootView {
                 Some(TabFigure {
                     text: format_bits_short(usage.total().total() * 8.),
                     meter: usage.air_share() as f32,
+                })
+            }
+            Area::Power => {
+                let data = DataProvider::global(cx).power.read(cx);
+                let usage = data.usage()?;
+                // The processor's power over the highest seen; on a machine
+                // without energy meters, the battery's discharge.
+                let (watts, highest) = match usage.total() {
+                    Some(total) => (total, data.highest_total()),
+                    None => (usage.battery_draw()?.max(0.), 0.),
+                };
+                Some(TabFigure {
+                    text: format_watts_short(watts),
+                    meter: if highest > 0. {
+                        (watts / highest) as f32
+                    } else {
+                        0.
+                    },
                 })
             }
             Area::Overview | Area::Applications => None,
@@ -949,6 +991,7 @@ mod tests {
             gpu: false,
             npu: false,
             bluetooth: false,
+            power: false,
         };
         let (areas, screens) = listed(none);
         for (area, screen) in [
@@ -959,9 +1002,10 @@ mod tests {
             assert!(!screens.contains(&screen));
         }
         assert!(!areas.contains(&Area::Bluetooth));
-        assert_eq!(areas.len(), Area::ALL.len() - 3);
+        assert!(!areas.contains(&Area::Power));
+        assert_eq!(areas.len(), Area::ALL.len() - 4);
         // A restart onto a missing screen opens Overview instead.
-        for id in ["gpu", "npu", "bluetooth"] {
+        for id in ["gpu", "npu", "bluetooth", "power"] {
             assert!(Screen::from_id(id).is_some_and(|s| !s.shown(none)));
         }
 
@@ -981,10 +1025,20 @@ mod tests {
         // device, not per process.
         assert_eq!(screens, listed(none).1);
 
+        // Energy meters or a battery: the Power tab, no Applications page yet.
+        let power_only = Present {
+            power: true,
+            ..none
+        };
+        let (areas, screens) = listed(power_only);
+        assert!(areas.contains(&Area::Power) && !areas.contains(&Area::Bluetooth));
+        assert_eq!(screens, listed(none).1);
+
         let all = Present {
             gpu: true,
             npu: true,
             bluetooth: true,
+            power: true,
         };
         assert!(Screen::ALL.iter().all(|s| s.shown(all)));
     }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Context};
 
-use super::history::ChartHistory;
+use super::history::{Background, ChartHistory};
 use super::protocol::{decode, encode, hello, read_other_version, Answer, Call, Reply, VERSION};
 use crate::collectors::pipe;
 use crate::collectors::privileged::{
@@ -17,6 +17,7 @@ use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
 use crate::model::network::Traffic;
+use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// The service answered that a call failed: the connection is fine.
@@ -120,17 +121,18 @@ impl ServiceClient {
         }
     }
 
-    /// Whether the service keeps the charts' history.
-    pub fn keeps_history(&mut self) -> anyhow::Result<bool> {
+    /// How often the service samples the charts in the background.
+    pub fn background(&mut self) -> anyhow::Result<Background> {
         match self.call(Call::Settings)? {
-            Answer::Settings { keep_history } => Ok(keep_history),
+            Answer::Settings { background } => Ok(background),
             other => Err(mismatch(other)),
         }
     }
 
-    /// Has the service keep the charts' history, or stop (and forget it).
-    pub fn keep_history(&mut self, on: bool) -> anyhow::Result<()> {
-        match self.call(Call::KeepHistory(on))? {
+    /// Sets how often the service samples the charts in the background (off
+    /// at both speeds: it forgets their history).
+    pub fn set_background(&mut self, background: Background) -> anyhow::Result<()> {
+        match self.call(Call::SetBackground(background))? {
             Answer::Done => Ok(()),
             other => Err(mismatch(other)),
         }
@@ -210,6 +212,13 @@ impl Privileged for ServiceClient {
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
         match self.call(Call::DiskIo)? {
             Answer::Disk(bytes) => Ok(bytes),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
+        match self.call(Call::EnergyEvents)? {
+            Answer::Energy(events) => Ok(events),
             other => Err(mismatch(other)),
         }
     }

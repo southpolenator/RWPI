@@ -35,9 +35,10 @@ short-lived processes, GPU memory split). Without the service, or if it stops,
 the UI does that itself, as far as its own rights allow. After rebuilding (build both
 `rwpi-app` and `rwpi-service`), RWPI notices at startup that the installed service
 is another build and offers to update it (one click and the UAC prompt); Settings ›
-Service › Update does the same. With Chart history on (Settings › Service, off by
-default), the service also keeps the last hour of every chart, so the charts are
-not empty when RWPI starts. See [PROJECT.md](PROJECT.md), "The RWPI service".
+Service › Update does the same. The service also keeps the last hour of every
+chart, so the charts are not empty when RWPI starts; Settings › Service ›
+Background refresh sets how often it samples them, plugged in (every 5 s by
+default) and on battery (every 15 s), or turns it off. See [PROJECT.md](PROJECT.md), "The RWPI service".
 
 While developing, the service can also run from a console:
 

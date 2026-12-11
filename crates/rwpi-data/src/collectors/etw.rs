@@ -6,7 +6,9 @@
 //! - bytes read from and written to physical disks per issuing process, from
 //!   `Microsoft-Windows-Kernel-Disk` ([`DiskEvents`]);
 //! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
-//!   ([`NetworkEvents`]).
+//!   ([`NetworkEvents`]);
+//! - Windows' energy estimates per application and component, from
+//!   `Microsoft-Windows-Energy-Estimation-Engine` ([`EnergyEvents`]).
 //!
 //! Real-time sessions hand events to their consumer in buffers, at least once a
 //! second (`FlushTimer`) or when `flush` asks; the consumer runs `ProcessTrace` on
@@ -49,7 +51,7 @@ pub enum ProcessEvent {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{gpu_allocations, DiskEvents, NetworkEvents, ProcessEvents};
+pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
 
 #[cfg(windows)]
 mod imp {
@@ -61,6 +63,7 @@ mod imp {
 
     use crate::model::disk::DiskBytes;
     use crate::model::network::Traffic;
+    use crate::model::power::{EnergyCycle, EnergyEvent, EnergyRecord, UnknownEnergy};
     use anyhow::{bail, Context as _};
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, WIN32_ERROR};
@@ -677,6 +680,140 @@ mod imp {
         }
     }
 
+    /// `Microsoft-Windows-Energy-Estimation-Engine` (E3).
+    const ENERGY_ESTIMATION: GUID = GUID::from_u128(0xddcc3826_a68a_4e0d_bcfd_9c06c27c6948);
+    /// Task "QueryStats": one estimate cycle, from its Start to its Stop, with
+    /// an `EnergyEstimate` event per application in between.
+    const E3_QUERY_STATS: u16 = 3;
+    /// Task "UnknownEnergy": energy E3 could not attribute.
+    const E3_UNKNOWN_ENERGY: u16 = 15;
+    const OPCODE_START: u8 = 1;
+    const OPCODE_STOP: u8 = 2;
+    /// Opcode "EnergyEstimate" (also used by task "CommittedStats", which
+    /// repeats committed records without energies).
+    const E3_OPCODE_ESTIMATE: u8 = 10;
+    /// Opcode "UnknownEnergy".
+    const E3_OPCODE_UNKNOWN: u8 = 25;
+    /// Cycles kept while nobody takes them (E3 estimates about once a minute).
+    const MAX_ENERGY_EVENTS: usize = 32;
+
+    /// Windows' energy estimates, a cycle at a time, for [`EnergyEvents::take`].
+    pub(crate) struct EnergyEvents {
+        session: Session<EnergyQueue>,
+    }
+
+    #[derive(Default)]
+    struct EnergyQueue {
+        /// The cycle being received, from its Start event on.
+        current: Mutex<Option<EnergyCycle>>,
+        done: Mutex<VecDeque<EnergyEvent>>,
+    }
+
+    impl EnergyQueue {
+        fn push(&self, event: EnergyEvent) {
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+            if done.len() >= MAX_ENERGY_EVENTS {
+                done.pop_front();
+            }
+            done.push_back(event);
+        }
+    }
+
+    impl Consumer for EnergyQueue {
+        fn on_event(&self, record: &EVENT_RECORD) {
+            if record.EventHeader.ProviderId != ENERGY_ESTIMATION {
+                return;
+            }
+            let descriptor = &record.EventHeader.EventDescriptor;
+            let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            match (descriptor.Task, descriptor.Opcode) {
+                (E3_QUERY_STATS, OPCODE_START) => *current = Some(EnergyCycle::default()),
+                (E3_QUERY_STATS, E3_OPCODE_ESTIMATE) => {
+                    if let Some(energy) = energy_record(record) {
+                        let cycle = current.get_or_insert_with(EnergyCycle::default);
+                        cycle.duration_ms = cycle.duration_ms.max(energy.1);
+                        cycle.records.push(energy.0);
+                    }
+                }
+                (E3_QUERY_STATS, OPCODE_STOP) => {
+                    if let Some(cycle) = current.take() {
+                        if cycle.duration_ms > 0 && !cycle.records.is_empty() {
+                            self.push(EnergyEvent::Cycle(cycle));
+                        }
+                    }
+                }
+                (E3_UNKNOWN_ENERGY, E3_OPCODE_UNKNOWN) => {
+                    let unknown = UnknownEnergy {
+                        duration: number(record, "TotalDuration").unwrap_or(0),
+                        energy: number(record, "UnknownEnergy").unwrap_or(0),
+                        scale: number(record, "ScaleFactor").unwrap_or(0),
+                    };
+                    if unknown.duration > 0 && unknown.scale > 0 {
+                        drop(current);
+                        self.push(EnergyEvent::Unknown(unknown));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// An `EnergyEstimate` event's record and the interval it covers (ms).
+    fn energy_record(record: &EVENT_RECORD) -> Option<(EnergyRecord, u64)> {
+        let get = |name| number(record, name).unwrap_or(0);
+        let app = property_bytes(record, "AppName")
+            .map(|bytes| utf16(&bytes))
+            .unwrap_or_default();
+        Some((
+            EnergyRecord {
+                app,
+                cpu: get("CpuEnergy"),
+                gpu: get("GpuEnergy"),
+                display: get("DisplayEnergy"),
+                disk: get("DiskEnergy"),
+                network: get("NetworkEnergy"),
+                mbb: get("MbbEnergy"),
+                npu: get("NpuEnergy"),
+                loss: get("LossEnergy"),
+                other: get("OtherEnergy"),
+                emi: get("EmiEnergy"),
+            },
+            number(record, "TimeInMSec")?,
+        ))
+    }
+
+    impl EnergyEvents {
+        /// Starts a session and its consumer thread. Fails without administrator
+        /// rights.
+        pub(crate) fn start() -> anyhow::Result<Self> {
+            let providers = [Provider {
+                guid: ENERGY_ESTIMATION,
+                keywords: u64::MAX,
+                level: TRACE_LEVEL_VERBOSE as u8,
+            }];
+            // A few hundred small events a minute.
+            let session = Session::start("Energy", &providers, 16, 16, EnergyQueue::default())?;
+            Ok(Self { session })
+        }
+
+        /// Hands everything buffered to the consumer now, instead of within a
+        /// second.
+        pub(crate) fn flush(&self) {
+            self.session.flush();
+        }
+
+        /// The cycles and unknown energy received since the previous call.
+        pub(crate) fn take(&self) -> Vec<EnergyEvent> {
+            self.session
+                .consumer
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .collect()
+        }
+    }
+
     const DXGKRNL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
     /// A replayed allocation (`AdapterAllocation`): global handle, size, creator,
     /// adapter.
@@ -897,6 +1034,30 @@ mod imp {
         T::from_le(&property_bytes(record, name)?)
     }
 
+    /// An unsigned integer property of whichever width the manifest gives it
+    /// (1, 2, 4 or 8 bytes).
+    fn number(record: &EVENT_RECORD, name: &str) -> Option<u64> {
+        let bytes = property_bytes(record, name)?;
+        let mut le = [0u8; 8];
+        let n = bytes.len();
+        (matches!(n, 1 | 2 | 4 | 8)).then(|| {
+            le[..n].copy_from_slice(&bytes);
+            u64::from_le_bytes(le)
+        })
+    }
+
+    /// A UTF-16 string property, up to its NUL.
+    fn utf16(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
     trait FromLe: Sized {
         fn from_le(bytes: &[u8]) -> Option<Self>;
     }
@@ -1036,6 +1197,45 @@ mod imp {
         /// by this process, and finds it charged to this process both ways. Needs
         /// administrator rights; without them it checks only that starting fails
         /// cleanly.
+        #[test]
+        fn receives_windows_energy_estimates() {
+            let events = match EnergyEvents::start() {
+                Ok(events) => events,
+                Err(e) => {
+                    assert!(
+                        !crate::collectors::elevation::is_elevated(),
+                        "elevated, yet the session failed: {e:#}"
+                    );
+                    eprintln!("not elevated, skipped: {e:#}");
+                    return;
+                }
+            };
+            // E3 estimates about once a minute.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let cycle = loop {
+                events.flush();
+                let cycle = events.take().into_iter().find_map(|e| match e {
+                    EnergyEvent::Cycle(cycle) => Some(cycle),
+                    EnergyEvent::Unknown(_) => None,
+                });
+                if let Some(cycle) = cycle {
+                    break cycle;
+                }
+                assert!(Instant::now() < deadline, "no estimate in 2 minutes");
+                std::thread::sleep(Duration::from_secs(1));
+            };
+            assert!(cycle.duration_ms > 0);
+            assert!(!cycle.applications().is_empty(), "{cycle:?}");
+            // Plausible power for a PC: well under a kilowatt in every part.
+            let c = cycle.components();
+            for watts in [c.cpu, c.gpu, c.display, c.disk, c.network] {
+                assert!((0. ..1000.).contains(&watts), "{c:?}");
+            }
+            for (rail, watts) in cycle.rails() {
+                assert!((0. ..1000.).contains(&watts), "{rail}: {watts}");
+            }
+        }
+
         #[test]
         fn counts_disk_io_by_issuing_process() {
             use windows::core::HSTRING;

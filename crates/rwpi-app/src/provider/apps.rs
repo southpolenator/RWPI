@@ -14,6 +14,7 @@ use rwpi_data::model::disk::AppsDisk;
 use rwpi_data::model::gpu::{AppsGpu, GpuAllocation};
 use rwpi_data::model::network::AppsNetwork;
 use rwpi_data::model::npu::AppsNpu;
+use rwpi_data::model::power::EnergyEstimate;
 use rwpi_data::provider::apps::{self, Control, Options, Reading};
 pub use rwpi_data::provider::apps::{AppPart, PeriodData};
 use rwpi_data::provider::worker::Worker;
@@ -72,6 +73,7 @@ pub struct AppsData {
     npu: Option<Part<AppsNpu>>,
     gpu: Option<Part<AppsGpu>>,
     gpu_memory: Option<Part<Vec<GpuAllocation>>>,
+    energy: Option<Part<EnergyEstimate>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -125,6 +127,7 @@ impl AppsData {
             npu: None,
             gpu: None,
             gpu_memory: None,
+            energy: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -165,6 +168,9 @@ impl AppsData {
         }
         if let Some(npu) = reading.npu {
             self.npu = Some(Part::new(npu, taken, seq));
+        }
+        if let Some(energy) = reading.energy {
+            self.energy = Some(Part::new(energy, taken, seq));
         }
     }
 
@@ -247,6 +253,11 @@ impl AppsData {
 
     pub fn memory(&self) -> Option<&Part<Attribution>> {
         self.memory.as_ref()
+    }
+
+    /// Windows' latest energy estimate, from when it arrived.
+    pub fn energy(&self) -> Option<&Part<EnergyEstimate>> {
+        self.energy.as_ref()
     }
 
     /// The latest pass; parts from later passes than a consumer has seen are new.

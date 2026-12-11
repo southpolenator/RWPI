@@ -58,8 +58,9 @@ mod imp {
     /// long once.
     const MIN_RATE_SPAN: Duration = Duration::from_millis(200);
     /// Rates over more time than this (sampling was paused) would show an average
-    /// of the past as current; longer than the slowest update speed (4 s).
-    const MAX_RATE_SPAN: Duration = Duration::from_secs(10);
+    /// of the past as current; longer than the slowest update speeds (the
+    /// UI's 4 s, the RWPI service's 15 s in the background).
+    const MAX_RATE_SPAN: Duration = Duration::from_secs(30);
 
     /// Reads the adapters' counters and computes throughput between readings.
     ///

@@ -10,6 +10,7 @@ pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
 pub mod elevation;
+pub mod energy;
 pub mod etw;
 mod exits;
 pub mod gpu;

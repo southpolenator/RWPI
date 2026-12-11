@@ -23,6 +23,7 @@ crates/
       disk.rs             physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
       gpu.rs              GPUs and engines, their use (GpuUsage, GpuHistory), per-process GPU use per engine (AppsGpu, GpuPeriod)
       npu.rs              NPUs, their use (NpuUsage, NpuHistory), per-process NPU use (AppsNpu, NpuPeriod)
+      power.rs            energy meter rails (RailKind, Breakdown), batteries, thermal zones (PowerUsage, PowerHistory), the battery split (split_battery_draw, fill_splits), Windows' energy estimates (EnergyCycle, EnergyEstimate); format_watts
       hash.rs             FastMap: fast hasher for the page maps
       history.rs          History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
       roles.rs            role of a process within its app (renderer, GPU, …) from its command line
@@ -41,12 +42,13 @@ crates/
       app_gpu.rs          AppGpuCollector – GPU running time per engine and GPU memory per process (PDH GPU counters)
       app_npu.rs          AppNpuCollector – NPU running time and memory per process (PDH GPU counters)
       bluetooth.rs        radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
+      energy.rs           meters_present(), batteries(), PowerCollector – PDH Energy Meter and Thermal Zone counters, battery IOCTLs; EnergyEstimator – Windows' energy estimates through Privileged (see "Power data sources")
       identity.rs         process identity: image path, description, services, window titles, command line
       working_set.rs      WorkingSetCollector – page-level working-set scan of all processes
       cpu.rs              CpuCollector (PDH), cpu_info (see "CPU data sources")
       pdh.rs              shared PDH query helpers
       exits.rs            ExitTracker – final counters of processes that exit between samples
-      etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process
+      etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process, Windows' energy estimates (E3)
       network.rs          NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
       disk.rs             DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
       npu.rs              adapters() (DXCore), NpuCollector – D3DKMT statistics (see "NPU data sources")
@@ -78,13 +80,13 @@ crates/
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, apps.rs (on `rwpi_data::provider`'s workers)
+    src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -172,7 +174,7 @@ CPU tab's total load are the same readings.
   "Windows Performance Insights".
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
-  NPU, Bluetooth, Applications); RAM shows the System view. The app opens on
+  NPU, Bluetooth, Power, Applications); RAM shows the System view. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
   has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
@@ -199,11 +201,15 @@ CPU tab's total load are the same readings.
   Disk tab the busiest disk's active time, from the Disk charts' samples, and the
   GPU tab the busiest GPU's busiest engine and the NPU tab the busiest NPU's
   utilization, from the GPU and NPU charts' samples, and the Bluetooth tab the
-  radios' traffic in bits per second, from the Bluetooth charts' samples; each
+  radios' traffic in bits per second, from the Bluetooth charts' samples, and
+  the Power tab the processor's and memory's power ("5.8W",
+  `power::format_watts_short`; without energy meters the battery's discharge),
+  from the Power charts' samples; each
   over a meter rising from the tab's underline to that share of its height (the
   Network tab's: the busiest physical link's share of its speed; the Bluetooth
   tab's: the share of Classic Bluetooth's 3 Mbps air rate,
-  `bluetooth::MAX_AIR_RATE`)
+  `bluetooth::MAX_AIR_RATE`; the Power tab's: the share of the highest total
+  seen since the app started)
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
   unfilled share; both opaque and dark enough for `TEXT` on them on any tab
   background) (experimental: area tabs with live totals may replace the
@@ -223,7 +229,9 @@ CPU tab's total load are the same readings.
   them, not shown empty or as zeros: without a GPU or NPU, its tab, Applications
   page, Summary column (and the NPU's Applications › Memory column) and setting
   (`Present`, `Screen::shown`, `needs`); without a Bluetooth radio, the
-  Bluetooth tab and setting; with only integrated GPUs, dedicated
+  Bluetooth tab and setting; without energy meters and battery, the Power tab
+  and setting (and the Power view's processor or battery panel without the
+  one, the thermal panel without a thermal zone); with only integrated GPUs, dedicated
   GPU memory (always empty there); without GPU or NPU statistics, the RAM view's GPU &
   NPU category; with memory compression off (no Memory Compression process,
   `MemoryCounters::compression_enabled`), the RAM view's compression store; without
@@ -324,17 +332,28 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: `BluetoothData` likewise demands the radios' and
   devices' traffic as long as the app runs, for the Bluetooth charts and tab, on
   a machine with a Bluetooth radio (none otherwise): 24 PDH counter arrays and
-  the device nodes' connected state, ~1 ms per reading. The view adds no
+  the device nodes' connected state, ~0.2 ms per reading with no device
+  connected (the radios' counters only); with devices connected, the device
+  nodes (~1.8 ms) are read only when the connections change (expected ~0.3 ms
+  per reading, not measured yet). The view adds no
   demand of its own: everything it
   shows is in that reading. Measured with headphones streaming: the app used
   ~12.5 ms of CPU per second on Overview and ~14 ms on the Bluetooth view.
+- Deliberate exception: `PowerData` likewise demands the energy meters',
+  batteries' and thermal zones' readings as long as the app runs, for the Power
+  charts and tab, on a machine with energy meters or a battery (none
+  otherwise): two PDH counter arrays for the rails, three for thermal zones and
+  one battery status query, ~1.3 ms per reading (median, 3 ms max). The view
+  adds no demand of its own. Measured on the Power view (release, desktop in
+  use): the app used ~20 ms of CPU per second.
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
-- Deliberate exception, the user's choice: with Settings › Service › Chart
-  history on, the RWPI service samples every chart's source every second while
-  Windows runs, RWPI open or not (2.3 ms of CPU per second; see "The RWPI
-  service").
+- Deliberate exception, the user's choice: the RWPI service samples every
+  chart's source at Settings › Service › Background refresh (normal, every 5 s,
+  plugged in; low, every 15 s, on battery; or off) while Windows runs, RWPI
+  open or not: ~2.6 ms of CPU per reading, ~0.5 ms/s at 5 s, ~0.2 ms/s at
+  15 s (see "The RWPI service").
 - Deliberate exception: `MemoryData` demands the usage counters as long as the app
   runs, so the RAM Usage chart has the app's whole history. Without the System view, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
@@ -473,7 +492,7 @@ so processors beyond 64 (several processor groups) are included. Logical
 processors are numbered 0… in (group, number) order, as in Task Manager.
 
 Rates are computed between two collections: over the time since the previous
-sample, or, when that is longer than 10 s (sampling was paused) or shorter than
+sample, or, when that is longer than 30 s (sampling was paused) or shorter than
 200 ms (the first sample), over a fresh 200 ms span the collector waits out once.
 PDH now and then cannot compute a rate (`PDH_CALC_NEGATIVE_DENOMINATOR`; seen in
 8 of 600 reads 50 ms apart); such a sample is measured once more over a fresh span.
@@ -537,7 +556,7 @@ Applications › Network page lists sockets unelevated and traffic only elevated
 
 Throughput is computed between two readings of the counters, like the CPU loads:
 over the time since the previous sample, or over a fresh 200 ms span when that is
-shorter than 200 ms or longer than 10 s. The **total** is that of the physical
+shorter than 200 ms or longer than 30 s. The **total** is that of the physical
 adapters (or of all listed ones when none is physical): traffic through a
 virtual adapter (VPN, Hyper-V switch, Tailscale) also passes a physical one, so
 adding it would count it twice. The busiest link is the highest share of its
@@ -768,7 +787,7 @@ Utilization is the engines' running time over the interval, averaged over the
 engines (`npu::utilization`), so per-process shares add up to it, as processor
 shares do (Task Manager shows the busiest engine; the same for one engine, as on
 the Intel NPU here). It is computed between readings as for the other charts:
-over a fresh 200 ms span the first time or after more than 10 s. Measured, the
+over a fresh 200 ms span the first time or after more than 30 s. Measured, the
 processes' running times add up to the NPU's own total exactly
 (`app_npu::imp::tests::running_times_add_up_to_the_npus_total`). A driver restart
 gives the NPU a new LUID: a failed query lists the NPUs again.
@@ -842,7 +861,7 @@ machine with a Bluetooth radio (listed once at startup, `bluetooth::radios`).
 | Radios' Bluetooth version | `IOCTL_BTH_GET_LOCAL_INFO` on the radio handle: `BTH_LOCAL_RADIO_INFO`, whose `BTH_RADIO_INFO` is packed at offset 279 (measured: the call returns 292 bytes); LMP version 13 = Bluetooth 5.4 (`bluetooth::bluetooth_version`) |
 | A connected device's Bluetooth version and chip maker | `IOCTL_BTH_GET_RADIO_INFO` with its address: the `BTH_RADIO_INFO` (13 bytes, packed: features, manufacturer, LMP subversion, LMP version) it sent in the LMP version exchange when it connected; asked again whenever the set of connected devices changes. Not connected: error 1167 |
 | Traffic per connected device: bytes read and written per second over Classic ACL (data, A2DP audio), LE ACL and SCO (voice) | PDH `\Bluetooth Device(*)\Classic ACL bytes read/sec` … `SCO bytes written/sec`; instances are named "<name> (<address in hex>)"; every paired device is listed, connected or not |
-| Which devices are connected, over Classic and over LE | configuration manager: present device nodes of the `BTHENUM` and `BTHLE` enumerators named `Dev_<address>` (`CM_Get_Device_ID_ListW`), and each one's "connected" property `{83DA6326-97A6-4088-9453-A1923F573B29}, 15` (`CM_Get_DevNode_PropertyW`; undocumented, not in the `windows` crate), every reading (~0.6 ms) |
+| Which devices are connected, over Classic and over LE | configuration manager: present device nodes of the `BTHENUM` and `BTHLE` enumerators named `Dev_<address>` (`CM_Get_Device_ID_ListW`), and each one's "connected" property `{83DA6326-97A6-4088-9453-A1923F573B29}, 15` (`CM_Get_DevNode_PropertyW`; undocumented, not in the `windows` crate), ~1.8 ms. Read again only when the radios' Classic or LE connection counts no longer match them, and at least every minute while devices are connected (one device replaced by another between two readings leaves the counts unchanged); not at all while the radios have no connection |
 | A device's LE connection | PDH `\Bluetooth Device(*)\LE Connection Interval`, `LE Peripheral Latency`, `LE Connection Supervision Timeout`, `LE Subrate Factor`, `Established LE CIS Count` (LE Audio streams); interval and timeout are in link-layer units, 1.25 ms and 10 ms (`LeConnection::from_raw`) |
 | Traffic per radio, connections (Classic, LE, SCO, LE Audio streams, A2DP offload), scan duty cycles (page, inquiry, LE 1M and Coded PHY) | PDH `\Bluetooth Radio(*)\…` |
 | What a Classic device is (headphones, keyboard, phone), paired | `BluetoothFindFirstDevice` without an inquiry (the system's list, no radio time): Class of Device (`bluetooth::device_kind`); listed again whenever the set of connected devices changes. LE-only devices are not in it |
@@ -850,7 +869,7 @@ machine with a Bluetooth radio (listed once at startup, `bluetooth::radios`).
 A dual-mode device (the LE Audio headphones here) has two `Bluetooth Device`
 instances of one name, which are added up (link parameters: the higher). Rates
 are computed between readings as for the other charts: over a fresh 200 ms
-span the first time or after more than 10 s. The total is the radios' traffic.
+span the first time or after more than 30 s. The total is the radios' traffic.
 Measured with headphones streaming A2DP audio: ~33 KB/s (~270 Kbps) written over
 Classic ACL, the same in the device's and the radio's counters
 (`bluetooth::imp::tests::reads_radios_and_connected_devices` requires the
@@ -896,8 +915,100 @@ audio (isochronous, not ACL) shows anywhere, and how much HID input over LE
 (typing) moves.
 
 Cost, release build: opening the PDH query ~0.56 s, once, on the worker; a
-reading ~1 ms (2 paired devices, 1 radio): PDH ~0.15–0.4 ms, the device nodes'
-connected property ~0.6 ms.
+reading (2 paired devices, 1 radio) was ~2.2 ms of CPU with the device nodes
+read every time, of which the device nodes ~1.8 ms. Now, with no device
+connected, 0.21 ms (median; the radios' counters only); with devices
+connected, PDH (~0.3 ms) and the device nodes only when the connections
+change (not measured yet). A measurement (each source read ~120 times a second
+in blocks, against idle blocks) found no work in other processes or the kernel
+caused by the readings, at a resolution of ~0.05 ms per reading.
+
+### Power data sources
+
+The Power view (single page, toolbar tab "Power") needs no elevation. It, the
+tab and Settings › Refresh › Power: update speed exist only on a machine with
+energy meters (an energy meter device interface, `GUID_DEVICE_ENERGY_METER`,
+listed at startup without opening PDH) or a battery.
+
+| Data | Source |
+|------|--------|
+| Rails (RAPL): package, cores (PP0), graphics (PP1), memory (DRAM), platform (Psys) where reported | PDH `\Energy Meter(*)\Energy` (running total in picowatt-hours) and `\Energy Meter(*)\Time` (the meter's clock, milliseconds), read raw; power is the energy difference over the meter's time, which is what PDH's own `Power` counter (mW) shows (`power::watts_between`). `_Total` adds the package and its parts up, so it is left out. The rail kind comes from the name's last part (`RailKind::of`). The EMI devices behind the counters (`IOCTL_EMI_*`) refuse unelevated opens |
+| Battery: name, maker, chemistry, design and full-charge capacity, cycles | `IOCTL_BATTERY_QUERY_TAG`, `IOCTL_BATTERY_QUERY_INFORMATION` on each `GUID_DEVICE_BATTERY` interface, once (~0.5 ms with one battery); a battery swapped later (new tag) is described again |
+| Battery: charge left, rate (mW, negative discharging), voltage, power state | `IOCTL_BATTERY_QUERY_STATUS` every reading (~0.35 ms) |
+| Thermal zones: temperature, passive limit, throttle reasons | PDH `\Thermal Zone Information(*)\High Precision Temperature` (tenths of a kelvin), `% Passive Limit`, `Throttle Reasons` |
+
+Not used: `\Power Meter(*)\Power`. On the development machine its one meter
+is the battery's discharge rate (9,836 mW on battery, as the battery status;
+0 on AC), so it would repeat the battery panel.
+
+The **Processor** panel stacks cores, graphics, the rest of the package
+(package − cores − graphics, clamped at 0: rails are read a moment apart) and
+memory (outside the package); total = package + memory. The scale is 2, 4 or
+8 × 10ⁿ watts, at least 4 W (`power::chart_scale`), so the quarter lines are
+whole watts. The **Battery** panel (one per battery) has charge, state, rate,
+time left or to full at the current rate, voltage, a chart of the discharge and
+charge rate, and the description with health (full-charge ÷ design capacity).
+On battery, the Battery panel also splits the battery's
+draw into **processor & memory** and the **rest of the machine**
+(`power::split_battery_draw`, kept with each chart point): the battery's
+draw averaged over 2 minutes against the energy meters averaged over 2
+minutes 40 s earlier, since the battery reports its rate smoothed and late.
+Measured: with the 40 s shift the rest was 7.96 W ± 0.56 W over 2-minute
+windows, against ± 1.3 W without it and ± 1.9 W over 30 s windows (a
+first-order lag fitted no better than ±2.7 W). The split needs 2 min 40 s of
+samples on battery without a gap, and one battery (it is the whole machine's).
+The **Thermal zones** panel lists the ACPI zones. The RAPL rails cover the
+processor and memory only: measured on battery with the desktop in use, the
+battery delivered 9.8–19 W while package and memory took 4–6 W (display,
+storage, Wi-Fi and the rest). The history is kept as for the other views
+(`PowerHistory`), and the RWPI service's chart history includes it; the
+battery split is made again over the merged history (`fill_splits`), so it
+starts with the service's points.
+
+**Windows' energy estimate** (elevated, or through the RWPI service): Windows'
+Energy Estimation Engine (E3) estimates, about once a minute, each
+application's energy by component. A trace session on
+`Microsoft-Windows-Energy-Estimation-Engine` (`etw::EnergyEvents`,
+`Privileged::energy_events`, `Trace::Energy`) receives it while the Power view
+is shown (`AppPart::Energy`, asked every 5 s; the first estimate arrives
+within about a minute). Each estimate cycle (task QueryStats, Start … Stop) is
+one `EnergyCycle`: an `EnergyEstimate` event per application, decoded with TDH
+by property name: `AppName` (an image path, a package or service name, or an
+energy meter rail `EMI_RAPL_*`), `CpuEnergy`, `GpuEnergy`, `DisplayEnergy`,
+`DiskEnergy`, `NetworkEnergy`, `MbbEnergy`, `NpuEnergy`, `LossEnergy`,
+`OtherEnergy`, `EmiEnergy` (millijoules: the package rail's record gave 7.77 W
+over 42.7 s, as RAPL read) and `TimeInMSec`. Task UnknownEnergy reports what
+E3 could not attribute (`TotalDuration` in 100 ns, `UnknownEnergy` in
+1/`ScaleFactor` mJ: ~7.6 W over 191 s on battery, the gap measured above).
+E3's CPU and GPU are RAPL's PP0 and PP1 shared out by processor time; display
+(from brightness, charged to the application in front), network and disk are
+models. The panel shows the components, the unattributed power and the
+applications using the most; unelevated it says what it needs.
+
+Rates are computed between readings as for the other charts: over a fresh
+200 ms span the first time or after more than 30 s.
+
+Cost, release build (one battery, one thermal zone,
+four rails):
+
+| What | When | Cost |
+|---|---|---|
+| Listing the energy meters / describing the batteries | once, UI thread, startup | 0.08 ms / 0.18 ms |
+| Opening the collector (PDH query, battery device) | once, on the worker | 0.41–0.52 s |
+| First reading (waits out the 200 ms rate span) | once | ~202 ms |
+| A reading (`PowerCollector::usage`) | every second, always | median 0.9–1.3 ms; max 53 ms (the battery) |
+| – rails: PDH collect + 2 raw arrays | | median 0.36 ms, max 1.3 ms |
+| – thermal zones: PDH collect + 3 formatted arrays | | median 0.29 ms, max 0.75 ms |
+| – battery status (`IOCTL_BATTERY_QUERY_STATUS`) | | median 0.06 ms; now and then ~19 ms (the embedded controller) |
+| E3: starting / stopping the trace (through the service) | showing / hiding the Power view | 1.3 ms each |
+| E3: taking the estimates (`energy_events`, flush and a pipe round trip) | every 5 s while shown | median 0.20 ms, max 0.52 ms |
+| E3: the trace in the service (TDH decoding ~180–210 records a minute) | while shown | +0.7 ms of CPU per second (2.86 → 3.56 ms/s over 2 and 3 minutes; within the noise of such windows) |
+
+E3 made an estimate exactly every 60 s (180–212 records each), so asking every
+5 s finds a new one within 5 s of it. Measured on AC, desktop in use; the
+service kept chart history throughout (2.86 ms/s without a client). Tested:
+`energy::imp::tests::reads_rails_batteries_and_zones` (live) and the model's
+unit tests (`power::tests`).
 
 ### Per-application attribution
 
@@ -1454,20 +1565,35 @@ the data comes from, and suggests an update when the service runs but the UI
 does not use it (another build: the protocol version differs). The toolbar's
 indicator shows "Service" (green) when the data comes from the elevated service.
 
-**Chart history** (Settings › Service › Chart history, off by default;
-`service/history.rs`). Switched on, the service samples what every chart is
-drawn from (CPU loads, RAM usage, network, disk, GPU, NPU and Bluetooth) every
-second, from Windows' start, and keeps the last hour (`HistoryKeeper`, a
-provider worker). A UI fetches it once when it starts
+**Chart history** (Settings › Service › Background refresh;
+`service/history.rs`). The service samples what every chart is drawn from
+(CPU loads, RAM usage, network, disk, GPU, NPU, Bluetooth and power) from
+Windows' start, RWPI open or not, and keeps the last hour (`HistoryKeeper`, a
+provider worker), at one of two speeds: plugged in and on battery, each high
+(1 s), normal (5 s), low (15 s) or off; normal and low by default
+(`Background`). The power source comes from a notification
+(`power::PowerSourceWatch`, `PowerSettingRegisterNotification` with
+`GUID_ACDC_POWER_SOURCE`), so nothing polls it; off for the current source
+stops sampling and keeps the history (its readings age out), off for both
+forgets it. Each reading keeps the interval it was taken at, so the charts'
+gaps are judged by it. Collectors compute rates over up to 30 s between
+readings, so 15 s apart needs no fresh 200 ms span. A UI fetches the history once when it starts
 (`installed_chart_history`) and puts it in front of its own points
 (`History::merge_older`); it keeps sampling its charts itself (a reading costs
 less than a transfer). Readings travel with their age (instants do not cross
-processes). The switch is the service's (`HKLM\SOFTWARE\RWPI\KeepHistory`,
-written by the service, so changing it asks for no UAC); off forgets the
-history. Measured, release build: 2.3 ms of CPU per second for all seven
-charts, about 3.3 MB per hour of history (encoded). This breaks the rule that
-nothing is sampled while no view shows it, which is why it is the user's
-choice and off by default.
+processes). The speeds are the service's (`HKLM\SOFTWARE\RWPI\BackgroundSeconds`,
+`BackgroundSecondsOnBattery`: the interval in seconds, 0 off; written by the
+service, so changing them asks for no UAC). Measured, release build (60
+readings): 2.63 ms of CPU per reading of all
+eight charts (CPU 0.32, RAM 0.94, network 0.32, disk 0.41, GPU 0.12, NPU 0.02,
+Bluetooth 0.21 with no device connected, power 0.30), so ~0.53 ms/s at normal
+speed and ~0.18 ms/s at low; ~1 KB per reading, 3.7 MB per hour of history
+at high speed. Every source read ~120 times a second in blocks, against idle
+blocks, found no work caused in other processes,
+DPCs or interrupts beyond the noise (~0.05 ms per reading); the wall time of
+a reading beyond its CPU time is waiting (the battery's embedded controller).
+This breaks the rule that nothing is sampled while no view shows it, which is
+why the speeds are the user's to choose.
 
 **Running.** `rwpi-service --service` runs under the service control manager
 (`run_as_service`); stopping stops every trace session (`Host::shutdown`):
@@ -1602,7 +1728,7 @@ page in Settings can install the matching build.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth and Applications (Summary,
+Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
 CPU, Memory, Network, Disk, GPU, NPU) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
@@ -1630,16 +1756,71 @@ and per-process memory views.
   an app's own threads, via sampled kernel stacks. Reachable from the CPU view's
   kernel figure. Open questions: trace overhead and size, and mapping stack
   addresses to drivers (`SystemModuleInformation`, as in the Drivers view).
-- **Power view**: power use of the system and its parts. Sources: PDH
-  `\Energy Meter(*)` (RAPL rails, unelevated; on the development machine
-  `RAPL_Package0_PKG`, `_PP0` (cores), `_PP1` (graphics), `_DRAM`, in mW, ~0.27 W
-  DRAM and ~12 W package measured), battery charge and discharge rate
-  (`GetSystemPowerStatus`, `IOCTL_BATTERY_QUERY_STATUS`), and RWPI's own share.
-  Open questions: which rails other machines (AMD, desktops, VMs) expose; whether
-  per-application energy can be estimated (from CPU time per core class, or from
-  Windows' energy estimation (SRUM), which is not real-time); and whether DRAM
-  power can stand in for memory traffic system-wide (see the LLC-miss experiment,
-  `examples/pmc_cache_misses.rs`).
+- **Power view: what is left** (the view exists, see "Power data sources";
+  probed with a throwaway program, not kept):
+  - **Power per application.** `NtQueryInformationProcess(ProcessEnergyValues
+    = 76)` (undocumented; layout from phnt's `PROCESS_ENERGY_VALUES`, the input
+    of Windows' energy estimation) opens with
+    `PROCESS_QUERY_LIMITED_INFORMATION`, so unelevated for the user's own
+    processes (186 of 394 here), elevated (or through the service) for all. It
+    returns 432 bytes here, more than phnt's 272. Running totals, live:
+    `Cycles[4][2]` added up to the busy threads' cycles (~3 GHz × busy time).
+    Pinning a thread shows the second index is the core class (P-core [·][1],
+    E-core [·][0]; all threads split evenly); the first looks like a
+    performance level (EcoQoS [0], E-core [1–2], all cores [2], one P-core
+    turboing [2–3]); unconfirmed. `DiskEnergy` and `NetworkTailEnergy` are
+    filled (units unknown; 3.5 GB written and flushed by the probe added only
+    2.2 M to its `DiskEnergy`, while Firefox's total was 140 M). In a disk phase
+    `AttributedCycles` grew by ~2.8 G cycles, probably kernel work done for the
+    process. Plan: each application's share of the cores' power (PP0) by its
+    cycles, weighted per core class and level, with the weights fitted against
+    PP0 over samples; then an Applications › Power page and a Summary column.
+  - **Rails against load** (probe, AC, desktop in use): idle PKG ~11–14 W, PP0
+    ~6–9 W; one busy thread on a P-core +2.5 W PP0, on an E-core or with
+    EcoQoS no visible change against background noise; all 8 logical
+    processors PKG 22–27 W, PP0 18–23 W; PP1 ~0.85 W, DRAM 0.19–0.29 W.
+  - **Where the battery's power goes** (RAPL against the battery,
+    idle / load / idle, brightness steps, an elevated 90 s ETW recording; on battery, desktop in use):
+    - The battery's reported rate is right but smoothed: it matched the fall
+      of its remaining charge within ~0.7 W, and took 36–49 s to cover 63 % of
+      a step in load. Compare it with RAPL averaged over about a minute, never
+      with one RAPL reading.
+    - RAPL (package + memory) saw 4–7 W of 12–16 W; the rest, ~8 W, did not
+      change with processor load. Display: 80 % against 0 % brightness
+      ~2.6–3.0 W (noisy: 100 % came out below 80 %); at 0 % ~5.9 W remained
+      (voltage regulator and charger losses, panel electronics, Wi-Fi, SSD,
+      embedded controller, …).
+    - On battery Intel Dynamic Tuning sets the package's power limit to
+      12–16 W (seen in its ETW strings), so all-core load stayed at ~10 W.
+    - The EMI devices refuse to open even elevated: PDH is the only way to the
+      rails.
+    - **Windows' Energy Estimation Engine** (ETW
+      `Microsoft-Windows-Energy-Estimation-Engine`, elevated: trace sessions
+      need administrator rights) emits per-application `EnergyEstimate`
+      events every ~15–60 s with CPU (= RAPL PP0), GPU (= PP1), display (a
+      model: 2.42 W, charged to the foreground application), network
+      (0.38 W), disk (0.04 W), NPU, loss and other energy, apparently in
+      millijoules, plus the rails as `EMI_RAPL_*` records, and an
+      `UnknownEnergy` event: ~7.6 W over 191 s it could not attribute, the
+      same gap. SRUM (`powercfg /srumutil`, elevated) keeps the same per
+      application, hourly. Now read by the Power view (see "Power data
+      sources"); left: matching its applications (image paths) to RWPI's
+      process map, for an Applications › Power page.
+    - **Intel Innovation Platform Framework** (`ipfsvc`, DTT) has primitives
+      `GET_INSTANTANEOUS_POWER`, `GET_PLATFORM_REST_OF_POWER`,
+      `GET_BATTERY_STATUS`, `GET_ADAPTER_POWER_RATING`, `GET_RAPL_ENERGY`,
+      platform (Psys) power limits; its shell (`ipf_uf.exe client -c …`)
+      requires elevation, its client library (`ipfcoresdk.dll`:
+      `IpfCore_Init`, `IpfCore_SessionCreate`, `…Connect`, `…Execute`) is
+      undocumented. Possibly the measured platform power (Psys) the rails
+      lack. Tried elevated: `ipf_uf.exe client -c …` (help, participants,
+      getp) answers "Unable to connect to server" although `ipfsvc` runs;
+      going further means reverse-engineering Intel's private IPC. Intel
+      only.
+  - Check: which rails other machines (AMD, desktops, VMs) expose; battery
+    temperature (not supported here).
+  - Whether DRAM power can stand in for memory traffic system-wide (see the
+    LLC-miss experiment, `examples/pmc_cache_misses.rs`).
 - **Memory read bandwidth per application**: DRAM traffic (bytes per second)
   per process and thread, next to the RAM it holds. Windows has no such counter:
   PDH `\Memory\*` and `SystemProcessInformation` count page faults and paging

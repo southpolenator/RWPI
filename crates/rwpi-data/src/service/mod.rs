@@ -18,7 +18,7 @@ pub use crate::collectors::pipe::PIPE_NAME;
 #[cfg(all(test, windows))]
 mod tests {
     use super::client::ServiceClient;
-    use super::history::HistoryKeeper;
+    use super::history::{Background, BackgroundSpeed, HistoryKeeper};
     use super::server::{serve, Access};
     use crate::collectors::pipe::{current_user, Listener};
     use crate::collectors::privileged::{Host, Privileged, ScanRequest, ThreadQuery};
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn the_service_keeps_chart_history_when_asked() {
+    fn the_service_keeps_chart_history_at_the_speeds_set() {
         let name = start(
             "history",
             Access {
@@ -118,10 +118,15 @@ mod tests {
         let mut client = ServiceClient::connect(&name, None)
             .expect("connect")
             .expect("the service is listening");
-        assert!(!client.keeps_history().expect("settings"), "off by default");
+        // The test's service starts without the recorded speeds.
+        assert_eq!(client.background().expect("settings"), Background::OFF);
         assert!(client.chart_history().expect("history").cpu.is_empty());
-        client.keep_history(true).expect("switch on");
-        assert!(client.keeps_history().expect("settings"));
+        let high = Background {
+            plugged: BackgroundSpeed::High,
+            battery: BackgroundSpeed::High,
+        };
+        client.set_background(high).expect("switch on");
+        assert_eq!(client.background().expect("settings"), high);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let history = loop {
             let history = client.chart_history().expect("history");
@@ -132,7 +137,7 @@ mod tests {
         };
         assert!(history.cpu.len() >= 2, "sampled every second");
         assert!(history.cpu[0].age > history.cpu[1].age, "oldest first");
-        client.keep_history(false).expect("switch off");
+        client.set_background(Background::OFF).expect("switch off");
         assert!(client.chart_history().expect("history").cpu.is_empty());
     }
 

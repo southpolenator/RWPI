@@ -44,8 +44,7 @@ pub fn install_dir() -> PathBuf {
 }
 
 pub use imp::{
-    allowed_users, install, keep_history, run_as_service, set_keep_history, start, status, stop,
-    uninstall,
+    allowed_users, install, run_as_service, set_setting, setting, start, status, stop, uninstall,
 };
 
 #[cfg(windows)]
@@ -91,8 +90,6 @@ mod imp {
     const KEY: &str = r"SOFTWARE\RWPI";
     /// Value: the users (SIDs, `;`-separated) the service serves.
     const USERS: &str = "ServiceUsers";
-    /// Value: the service keeps the charts' history (DWORD, 1 = on).
-    const KEEP_HISTORY: &str = "KeepHistory";
     /// How long starting or stopping may take.
     const CHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -451,12 +448,13 @@ mod imp {
         )
     }
 
-    /// Whether the service keeps the charts' history (off unless switched on).
-    pub fn keep_history() -> bool {
-        let (key, value) = (wide(KEY), wide(KEEP_HISTORY));
-        let mut on = 0u32;
+    /// One of the service's own settings (a DWORD under its key), `None`
+    /// while never set.
+    pub fn setting(name: &str) -> Option<u32> {
+        let (key, value) = (wide(KEY), wide(name));
+        let mut data = 0u32;
         let mut bytes = size_of::<u32>() as u32;
-        // SAFETY: the names are NUL-terminated; `on` is writable for `bytes`.
+        // SAFETY: the names are NUL-terminated; `data` is writable for `bytes`.
         let read = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -464,24 +462,24 @@ mod imp {
                 PCWSTR(value.as_ptr()),
                 RRF_RT_REG_DWORD,
                 None,
-                Some((&raw mut on).cast()),
+                Some((&raw mut data).cast()),
                 Some(&mut bytes),
             )
         };
-        read == NO_ERROR && on == 1
+        (read == NO_ERROR).then_some(data)
     }
 
-    /// Records whether the service keeps the charts' history; needs
-    /// administrator rights (the service has them).
-    pub fn set_keep_history(on: bool) -> anyhow::Result<()> {
+    /// Records one of the service's own settings; needs administrator rights
+    /// (the service has them).
+    pub fn set_setting(name: &str, value: u32) -> anyhow::Result<()> {
         let key = open_key()?;
-        let value = wide(KEEP_HISTORY);
-        let data = u32::from(on).to_le_bytes();
+        let data = value.to_le_bytes();
+        let value = wide(name);
         // SAFETY: `key` is open for writing; the name is NUL-terminated.
         let set =
             unsafe { RegSetValueExW(key.0, PCWSTR(value.as_ptr()), None, REG_DWORD, Some(&data)) };
         if set != NO_ERROR {
-            bail!("cannot record the chart history setting ({set:?})");
+            bail!("cannot record the setting {name} ({set:?})");
         }
         Ok(())
     }
@@ -712,11 +710,11 @@ mod imp {
         Vec::new()
     }
 
-    pub fn keep_history() -> bool {
-        false
+    pub fn setting(_name: &str) -> Option<u32> {
+        None
     }
 
-    pub fn set_keep_history(_on: bool) -> anyhow::Result<()> {
+    pub fn set_setting(_name: &str, _value: u32) -> anyhow::Result<()> {
         anyhow::bail!("not supported on this platform")
     }
 

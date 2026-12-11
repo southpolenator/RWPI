@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use super::history::ChartHistory;
+use super::history::{Background, ChartHistory};
 use crate::collectors::privileged::{
     ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail, ThreadQuery, Trace,
 };
@@ -20,10 +20,11 @@ use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
 use crate::model::network::Traffic;
+use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 5;
 
 /// First message of a connection, from the UI: "RWPI" and its version.
 const HELLO: [u8; 4] = *b"RWPI";
@@ -74,14 +75,16 @@ pub enum Call {
     ProcessEvents,
     NetworkTraffic,
     DiskIo,
+    EnergyEvents,
     GpuAllocations,
     ThreadDetails(Vec<ThreadQuery>),
     CommandLines(Vec<ProcessId>),
     Scan(ScanRequest),
     /// The charts' history the service keeps (empty while it keeps none).
     ChartHistory,
-    /// Has the service keep the charts' history, or stop (and forget it).
-    KeepHistory(bool),
+    /// Sets how often the service samples the charts in the background, on
+    /// mains power and on battery (off at both: it forgets their history).
+    SetBackground(Background),
     /// The service's own settings.
     Settings,
 }
@@ -119,12 +122,13 @@ pub enum Answer {
     Events(Vec<ProcessEvent>),
     Traffic(HashMap<u32, Traffic>),
     Disk(HashMap<u32, DiskBytes>),
+    Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
     Threads(Vec<ThreadDetail>),
     CommandLines(Vec<Option<String>>),
     Scan(Box<Attribution>),
     History(Box<ChartHistory>),
-    Settings { keep_history: bool },
+    Settings { background: Background },
 }
 
 /// Encodes a message.

@@ -79,6 +79,107 @@ pub fn power_source() -> PowerSource {
     PowerSource::Plugged
 }
 
+/// Tells of every change of the power source, without polling: Windows calls
+/// back once at the start with the current source and then on each change
+/// (`PowerSettingRegisterNotification`, `GUID_ACDC_POWER_SOURCE`), on a thread
+/// of its own. Stops when dropped.
+pub struct PowerSourceWatch {
+    #[cfg(windows)]
+    registration: windows::Win32::System::Power::HPOWERNOTIFY,
+}
+
+/// What a [`PowerSourceWatch`] calls.
+type OnPowerSource = dyn Fn(PowerSource) + Send + Sync;
+
+#[cfg(windows)]
+impl PowerSourceWatch {
+    pub fn start(changed: impl Fn(PowerSource) + Send + Sync + 'static) -> anyhow::Result<Self> {
+        use windows::core::GUID;
+        use windows::Win32::Foundation::{HANDLE, NO_ERROR};
+        use windows::Win32::System::Power::{
+            PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+
+        /// `GUID_ACDC_POWER_SOURCE` (winnt.h); its feature would pull in all of
+        /// `SystemServices`.
+        const ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+
+        /// The setting's data is a DWORD: 0 AC, 1 battery, 2 a short-term
+        /// source (a UPS), treated as a battery.
+        unsafe extern "system" fn callback(
+            context: *const core::ffi::c_void,
+            _kind: u32,
+            setting: *const core::ffi::c_void,
+        ) -> u32 {
+            // SAFETY: `context` is the leaked `Box<OnPowerSource>` passed at
+            // registration, alive for the rest of the process; `setting`, when
+            // not null, points to a POWERBROADCAST_SETTING whose data holds
+            // `DataLength` bytes (a DWORD for this setting), possibly unaligned.
+            unsafe {
+                let changed = &*context.cast::<Box<OnPowerSource>>();
+                let setting =
+                    setting.cast::<windows::Win32::System::Power::POWERBROADCAST_SETTING>();
+                if !setting.is_null() && (*setting).DataLength as usize >= size_of::<u32>() {
+                    let data = (&raw const (*setting).Data).cast::<u32>().read_unaligned();
+                    changed(if data == 0 {
+                        PowerSource::Plugged
+                    } else {
+                        PowerSource::Battery
+                    });
+                }
+            }
+            0
+        }
+
+        // Leaked on purpose: whether unregistering waits for a callback in
+        // flight is not documented, so the context must outlive the watch.
+        // One small box per watch, and a process keeps one.
+        let changed: Box<OnPowerSource> = Box::new(changed);
+        // Boxed twice: the context is a thin pointer.
+        let context: *mut Box<OnPowerSource> = Box::into_raw(Box::new(changed));
+        let parameters = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(callback),
+            Context: context.cast(),
+        };
+        let mut registration = std::ptr::null_mut();
+        // SAFETY: with DEVICE_NOTIFY_CALLBACK, the recipient is a pointer to
+        // the parameters, which Windows copies; the GUID and out-pointer are
+        // valid.
+        let status = unsafe {
+            PowerSettingRegisterNotification(
+                &ACDC_POWER_SOURCE,
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE((&raw const parameters).cast_mut().cast()),
+                &mut registration,
+            )
+        };
+        if status != NO_ERROR {
+            anyhow::bail!("cannot watch the power source ({status:?})");
+        }
+        Ok(Self {
+            registration: HPOWERNOTIFY(registration as isize),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PowerSourceWatch {
+    fn drop(&mut self) {
+        use windows::Win32::System::Power::PowerSettingUnregisterNotification;
+        // SAFETY: registered by `start`, unregistered only here.
+        let _ = unsafe { PowerSettingUnregisterNotification(self.registration) };
+    }
+}
+
+#[cfg(not(windows))]
+impl PowerSourceWatch {
+    pub fn start(changed: impl Fn(PowerSource) + Send + Sync + 'static) -> anyhow::Result<Self> {
+        changed(PowerSource::Plugged);
+        Ok(Self {})
+    }
+}
+
 #[cfg(windows)]
 pub fn local_time() -> ClockTime {
     use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -219,6 +320,20 @@ mod tests {
             !(1000..=ClockTime::DAY_MS - 1000).contains(&diff),
             "{minute_ago} vs {expected}"
         );
+    }
+
+    #[test]
+    fn a_power_source_watch_tells_the_current_source_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let _watch = PowerSourceWatch::start(move |source| {
+            let _ = tx.lock().map(|tx| tx.send(source));
+        })
+        .expect("watch");
+        let told = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("told the current source");
+        assert_eq!(told, power_source());
     }
 
     #[test]

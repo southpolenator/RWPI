@@ -9,7 +9,9 @@
 //! up. PDH lists paired devices whether connected or not, and keeps the last LE
 //! connection's parameters, so only devices whose Classic or LE device node is
 //! connected are listed, with LE parameters only while LE is connected
-//! (configuration manager, every reading). The radios are listed once with the Bluetooth API
+//! (configuration manager: read again when the radios' connection counts
+//! change, at least every minute; nothing of the devices is read while the
+//! radios have no connection). The radios are listed once with the Bluetooth API
 //! (`BluetoothFindFirstRadio`); Classic devices (with their Class of Device) are
 //! listed again whenever the set of connected devices changes
 //! (`BluetoothFindFirstDevice`, from the system's list, without an inquiry).
@@ -56,8 +58,12 @@ mod imp {
     /// Rates over less time than this are mostly noise.
     const MIN_RATE_SPAN: Duration = Duration::from_millis(200);
     /// Rates over more time than this (sampling was paused) would show an average
-    /// of the past as current; longer than the slowest update speed (4 s).
-    const MAX_RATE_SPAN: Duration = Duration::from_secs(10);
+    /// of the past as current; longer than the slowest update speeds (the
+    /// UI's 4 s, the RWPI service's 15 s in the background).
+    const MAX_RATE_SPAN: Duration = Duration::from_secs(30);
+    /// The device nodes' connections are read again at least this often
+    /// while devices are connected, even when the radios' counts are unchanged.
+    const NODES_RECHECK: Duration = Duration::from_secs(60);
 
     /// Bytes read and written per second over each kind of link, as the device
     /// and radio objects both name them.
@@ -119,6 +125,11 @@ mod imp {
         versions: HashMap<u64, Option<RemoteRadio>>,
         /// Names handed out before, so every reading shares them.
         names: BTreeMap<String, (Arc<str>, Arc<str>)>,
+        /// The device nodes' connections and when they were read (`None`
+        /// inside: unreadable). Reading them is most of a reading's cost
+        /// (~1.8 of ~2 ms), so they are read again only when the radios'
+        /// connection counts no longer match them, or after [`NODES_RECHECK`].
+        nodes: Option<(Instant, Option<Connections>)>,
     }
 
     impl BluetoothCollector {
@@ -161,6 +172,7 @@ mod imp {
                 relisted: None,
                 versions: HashMap::new(),
                 names: BTreeMap::new(),
+                nodes: None,
             })
         }
 
@@ -225,7 +237,6 @@ mod imp {
             self.query.collect()?;
             self.collected = Some(Instant::now());
 
-            let devices = self.devices()?;
             let c = &self.counters;
             let radios = by_instance(c.radio_links[0])?
                 .into_keys()
@@ -263,12 +274,30 @@ mod imp {
                         name,
                     }
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            let connected = |count: fn(&RadioUse) -> u32| -> usize {
+                radios.iter().map(|r| count(r) as usize).sum()
+            };
+            let devices = self.devices(
+                connected(|r| r.classic_connections),
+                connected(|r| r.le_connections),
+            )?;
             Ok(BluetoothUsage { radios, devices })
         }
 
-        /// Every connected device, by name.
-        fn devices(&mut self) -> anyhow::Result<Vec<DeviceUse>> {
+        /// Every connected device, by name, given how many Classic and LE
+        /// connections the radios have.
+        fn devices(&mut self, classic: usize, le: usize) -> anyhow::Result<Vec<DeviceUse>> {
+            if classic == 0 && le == 0 {
+                // Nothing to list: no device counters or device nodes to read.
+                self.nodes = None;
+                return Ok(Vec::new());
+            }
+            // PDH lists every paired device, connected or not.
+            let connections = self.connections(classic, le);
+            if connections.is_none() {
+                debug!("Bluetooth device nodes unreadable; telling connections by traffic");
+            }
             let c = &self.counters;
             let traffic = links(&c.device_links)?;
             let [interval, latency, timeout, subrate, cis] = [
@@ -281,11 +310,6 @@ mod imp {
             .map(by_instance_max);
             let (interval, latency, timeout, subrate, cis) =
                 (interval?, latency?, timeout?, subrate?, cis?);
-            // PDH lists every paired device, connected or not.
-            let connections = connections();
-            if connections.is_none() {
-                debug!("Bluetooth device nodes unreadable; telling connections by traffic");
-            }
             let mut devices = Vec::with_capacity(traffic.len());
             for (instance, traffic) in traffic {
                 let at = |m: &BTreeMap<String, f64>| get(m, &instance);
@@ -333,6 +357,25 @@ mod imp {
     }
 
     impl BluetoothCollector {
+        /// The device nodes' connections, read again only when they no longer
+        /// match the radios' `classic` and `le` connection counts (a device
+        /// connected or disconnected), were unreadable, or are older than
+        /// [`NODES_RECHECK`] (one device replaced by another between two
+        /// readings leaves the counts unchanged).
+        fn connections(&mut self, classic: usize, le: usize) -> Option<Connections> {
+            if let Some((read, Some(known))) = &self.nodes {
+                if known.classic.len() == classic
+                    && known.le.len() == le
+                    && read.elapsed() < NODES_RECHECK
+                {
+                    return Some(known.clone());
+                }
+            }
+            let fresh = connections();
+            self.nodes = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+
         /// The Classic devices, when they were listed again since the last call.
         pub fn take_relisted(&mut self) -> Option<Vec<ClassicDevice>> {
             self.relisted.take()

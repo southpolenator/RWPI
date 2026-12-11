@@ -20,6 +20,7 @@ use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
 use crate::model::network::Traffic;
+use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 pub use crate::collectors::etw::ProcessEvent;
@@ -93,6 +94,8 @@ pub enum Trace {
     Network,
     /// Physical disk bytes read and written per process.
     Disk,
+    /// Windows' energy estimates per application and component.
+    Energy,
 }
 
 /// A thread to describe.
@@ -199,6 +202,10 @@ pub trait Privileged: Send {
 
     /// Physical disk bytes each PID read and wrote since the last call.
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>>;
+
+    /// Windows' energy estimates (cycles and unknown energy) since the last
+    /// call.
+    fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>>;
 
     /// Every GPU and NPU allocation with its users (a short trace).
     fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>>;
@@ -339,6 +346,18 @@ impl Batch for HashMap<u32, DiskBytes> {
     }
 }
 
+/// Estimates arrive about once a minute; a client that does not take them keeps
+/// only the latest few.
+const MAX_ENERGY_EVENTS: usize = 32;
+
+impl Batch for Vec<EnergyEvent> {
+    fn merge(&mut self, other: &Self) {
+        self.extend_from_slice(other);
+        let excess = self.len().saturating_sub(MAX_ENERGY_EVENTS);
+        self.drain(..excess);
+    }
+}
+
 /// One trace session shared by the clients counting with it: what it counts is
 /// added to every subscribed client's batch, and each client takes its own.
 struct Fan<S, B> {
@@ -429,13 +448,14 @@ mod imp {
         ThreadQuery, Trace,
     };
     use crate::collectors::elevation;
-    use crate::collectors::etw::{DiskEvents, NetworkEvents, ProcessEvents};
+    use crate::collectors::etw::{DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
     use crate::collectors::identity;
     use crate::collectors::working_set::{ScanDetail, WorkingSetCollector};
     use crate::model::attribution::{attribute, Attribution};
     use crate::model::disk::DiskBytes;
     use crate::model::gpu::GpuAllocation;
     use crate::model::network::Traffic;
+    use crate::model::power::EnergyEvent;
     use crate::model::process_map::ProcessId;
 
     /// How often the driver list may be reloaded to find an unknown address.
@@ -455,6 +475,7 @@ mod imp {
         processes: Fan<ProcessEvents, Vec<ProcessEvent>>,
         network: Fan<NetworkEvents, HashMap<u32, Traffic>>,
         disk: Fan<DiskEvents, HashMap<u32, DiskBytes>>,
+        energy: Fan<EnergyEvents, Vec<EnergyEvent>>,
     }
 
     struct Shared {
@@ -529,6 +550,7 @@ mod imp {
             traces.processes.leave(self.id);
             traces.network.leave(self.id);
             traces.disk.leave(self.id);
+            traces.energy.leave(self.id);
         }
     }
 
@@ -587,6 +609,7 @@ mod imp {
                     Trace::Processes => traces.processes.leave(id),
                     Trace::Network => traces.network.leave(id),
                     Trace::Disk => traces.disk.leave(id),
+                    Trace::Energy => traces.energy.leave(id),
                 }
                 return Ok(false);
             }
@@ -594,6 +617,7 @@ mod imp {
                 Trace::Processes => traces.processes.join(id, ProcessEvents::start, "process"),
                 Trace::Network => traces.network.join(id, NetworkEvents::start, "network"),
                 Trace::Disk => traces.disk.join(id, DiskEvents::start, "disk"),
+                Trace::Energy => traces.energy.join(id, EnergyEvents::start, "energy"),
             })
         }
 
@@ -621,6 +645,13 @@ mod imp {
                 let (bytes, count) = events.take();
                 tracing::trace!("{count} disk events");
                 bytes
+            }))
+        }
+
+        fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
+            Ok(lock(&self.shared.traces).energy.take(self.id, |events| {
+                events.flush();
+                events.take()
             }))
         }
 
@@ -963,6 +994,7 @@ mod imp {
     use crate::model::disk::DiskBytes;
     use crate::model::gpu::GpuAllocation;
     use crate::model::network::Traffic;
+    use crate::model::power::EnergyEvent;
     use crate::model::process_map::ProcessId;
 
     #[derive(Clone, Default)]
@@ -1010,6 +1042,9 @@ mod imp {
         }
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
             Ok(HashMap::new())
+        }
+        fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
+            Ok(Vec::new())
         }
         fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
             Ok(Vec::new())

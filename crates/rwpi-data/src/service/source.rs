@@ -21,6 +21,7 @@ use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
 use crate::model::network::Traffic;
+use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// With this environment variable set, the UI also uses a service it did not
@@ -143,7 +144,7 @@ pub fn installed_chart_history() -> anyhow::Result<Option<super::history::ChartH
     let Some(mut service) = connect_installed()? else {
         return Ok(None);
     };
-    if !service.keeps_history()? {
+    if service.background()? == super::history::Background::OFF {
         return Ok(None);
     }
     Ok(Some(service.chart_history()?))
@@ -264,6 +265,10 @@ impl Privileged for Source {
 
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
         self.call(|p| p.disk_io())
+    }
+
+    fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
+        self.call(|p| p.energy_events())
     }
 
     fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {

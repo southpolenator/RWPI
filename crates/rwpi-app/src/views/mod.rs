@@ -8,6 +8,7 @@ pub mod memory;
 pub mod network;
 pub mod npu;
 pub mod overview;
+pub mod power;
 pub mod processes;
 pub mod service_update;
 pub mod settings;
