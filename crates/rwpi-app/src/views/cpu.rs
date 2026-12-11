@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, rgb, Anchor, AnyElement, Context, Div, Entity,
-    FontWeight, MouseMoveEvent, Pixels, Point, SharedString, Window,
+    anchored, deferred, div, point, prelude::*, px, rgb, Anchor, AnyElement, Context, Div,
+    ElementId, Entity, FontWeight, MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
 use rwpi_data::collectors::{cpu::cpu_info, power};
 use rwpi_data::model::cpu::{
@@ -22,6 +22,7 @@ use crate::{
             line_overlay, reference_lines, stacked_area, time_axis, ChartBounds, LinePoint,
             Reference, StackedPoint, GRID_DIVISIONS,
         },
+        grow_only::{grow_only, Align},
         scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
@@ -316,15 +317,28 @@ fn percent(value: f32) -> String {
     format!("{value:.0}%")
 }
 
-/// A key figure: small label over a large value.
+/// Kinds of grow-only boxes around live figures, part of their ids, so a key
+/// figure and a legend entry with the same label keep apart.
+const STAT_VALUE: usize = 0;
+const LEGEND_VALUE: usize = 1;
+
+/// A key figure: small label over a large value. The value's width only grows, so
+/// the figures after it stay in place as it changes.
 pub(super) fn stat(label: &'static str, value: String) -> Div {
-    div().flex().flex_col().gap_0p5().child(muted(label)).child(
-        div()
-            .text_xl()
-            .font_weight(FontWeight::SEMIBOLD)
-            .whitespace_nowrap()
-            .child(value),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(muted(label))
+        .child(grow_only(
+            ElementId::named_usize(label, STAT_VALUE),
+            Align::Start,
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .child(value),
+        ))
 }
 
 /// The current key figures.
@@ -367,7 +381,17 @@ pub(super) fn legend_entry(label: &'static str, key: Option<Div>, value: String)
         .text_xs()
         .children(key.map(|key| key.self_center()))
         .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+        .child(legend_value(label, value))
+}
+
+/// A legend entry's value, right-aligned in a box whose width only grows, so the
+/// legend does not move left and right with every reading. Keyed by its label.
+pub(super) fn legend_value(label: &'static str, value: String) -> impl IntoElement {
+    grow_only(
+        ElementId::named_usize(label, LEGEND_VALUE),
+        Align::End,
+        div().font_weight(FontWeight::SEMIBOLD).child(value),
+    )
 }
 
 /// The key of a line series: a short stroke of its colour.

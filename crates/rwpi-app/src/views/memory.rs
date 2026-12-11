@@ -375,11 +375,7 @@ fn band_entry((label, color, bytes): (&'static str, Option<u32>, u64)) -> Div {
         .text_xs()
         .child(band_swatch(color).self_center())
         .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format_bytes(bytes)),
-        )
+        .child(super::cpu::legend_value(label, format_bytes(bytes)))
 }
 
 /// Installed RAM over the last minutes, stacked: hardware reserved, in use, cache,

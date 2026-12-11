@@ -94,7 +94,7 @@ crates/
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
-    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading/segmented helpers)
+    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading/segmented helpers, grow_only: a box whose width only grows)
 ```
 
 ## Architecture
@@ -292,6 +292,12 @@ CPU tab's total load are the same readings.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
 - Reusable, stateless-ish widgets go in `components/`.
+- Live figures keep their place: the values of chart legends (`cpu::legend_entry`,
+  the RAM Usage chart's) and key figures (`cpu::stat`) sit in a
+  `components::grow_only` box, which remembers the widest its value has been
+  (element state, keyed by the label) and never shrinks, so "7%" after "21%" does
+  not move the entries after it. Legend values are right-aligned in it, key
+  figures left-aligned.
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
