@@ -586,8 +586,13 @@ fn parse_into<C: Choice>(setting: &mut C, key: &str) {
 }
 
 fn file_path() -> Option<PathBuf> {
+    app_data_file("settings.txt")
+}
+
+/// A file of RWPI's in the user's roaming application data (`%APPDATA%\RWPI`).
+pub fn app_data_file(name: &str) -> Option<PathBuf> {
     let app_data = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(app_data).join("RWPI").join("settings.txt"))
+    Some(PathBuf::from(app_data).join("RWPI").join(name))
 }
 
 #[cfg(test)]

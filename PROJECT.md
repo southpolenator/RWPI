@@ -85,6 +85,7 @@ crates/
     src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
+    src/saved_window.rs   where the window was last closed (display, share of its work area, size), in %APPDATA%\RWPI\window.txt
     src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
@@ -216,9 +217,11 @@ CPU tab's total load are the same readings.
   (`theme::TAB_METER` over `TAB_METER_TRACK`, which marks the
   unfilled share; both opaque and dark enough for `TEXT` on them on any tab
   background) (experimental: area tabs with live totals may replace the
-  Overview page). Toolbar end: a shield +
-  "Administrator" indicator, green when elevated,
-  red (click to restart elevated) when not, and a gear button opening Settings.
+  Overview page). Toolbar end, icons only with their meaning in tooltips: the
+  administrator indicator, a green shield when elevated, the service icon
+  (green) when the elevated RWPI service collects what needs administrator
+  rights, a red shield (click to restart elevated) otherwise; and a gear button
+  opening Settings.
 - The toolbar's look is the user's (Settings › Display › Toolbar,
   `components::toolbar::Layout`), so it can take less room: **position** top
   (default), left, right or bottom (the views strip and pop-up sit between
@@ -251,9 +254,18 @@ CPU tab's total load are the same readings.
   subclasses it and raises `WM_GETMINMAXINFO`'s minimum tracking size; it is
   called from a spawned task, since enlarging the window re-enters GPUI's window
   procedure. Measured (release, 175 % scale, top toolbar): icon + short text,
-  usage on its own line 926 × 188 px; icon + text, usage on the same line
-  ~1446–1481 px wide (capped to the screen's 1463); icon only, usage off
-  447 × 172; left, icon + text, same line 348 × 468.
+  usage on its own line 877 × 188 px; icon + text, usage on the same line
+  1398 × 172; icon + text below 662 × 198; icon only, usage off 447 × 172.
+- **Window placement** (`saved_window.rs`): closing the window saves its
+  display (GPUI's display UUID), whether it is maximized, its top-left corner
+  as a percentage of the display's work area and its size in logical pixels
+  (the restored bounds when maximized) to `%APPDATA%\RWPI\window.txt`, apart
+  from the settings (state, not a choice; and a change to the `Settings` global
+  re-renders the views). The next start opens it there: on the same display, or
+  the primary one if that is gone, at the same share of the work area, shrunk
+  and moved to fit inside it if the resolution changed. An elevated restart
+  passes its own placement (`restore.rs`), which wins; it removes the old
+  window without closing it, so only the copy saves when it is closed.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
   depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)
@@ -1628,7 +1640,7 @@ back (`elevation::hand_foreground_to`) and `run_elevated` brings the UI's window
 to the front. Start and Stop need no prompt. The tab shows the state and where
 the data comes from, and suggests an update when the service runs but the UI
 does not use it (another build: the protocol version differs). The toolbar's
-indicator shows "Service" (green) when the data comes from the elevated service.
+indicator shows the service icon (green) when the data comes from the elevated service.
 
 **Chart history** (Settings › Service › Background refresh;
 `service/history.rs`). The service samples what every chart is drawn from

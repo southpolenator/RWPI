@@ -1,8 +1,8 @@
 //! Application bootstrap: GPUI app and main window.
 
 use gpui::{
-    deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
-    Focusable, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, DisplayId,
+    Div, Entity, Focusable, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -28,6 +28,7 @@ use crate::{
     },
     provider::{DataProvider, Present},
     restore::{Placement, Restore},
+    saved_window::SavedWindow,
     settings::{Settings, ToolbarPosition},
     theme,
     views::{
@@ -85,19 +86,30 @@ pub fn run(restore: Restore) -> Option<Handoff> {
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
-            let window_bounds = match restore.placement {
+            // An elevated restart opens where the old window was; otherwise the
+            // window opens where it was last closed.
+            let (window_bounds, display_id) = match restore.placement {
                 Some(p) => {
                     let bounds =
                         Bounds::new(point(px(p.x), px(p.y)), size(px(p.width), px(p.height)));
-                    if p.maximized {
+                    let bounds = if p.maximized {
                         WindowBounds::Maximized(bounds)
                     } else {
                         WindowBounds::Windowed(bounds)
-                    }
+                    };
+                    (bounds, None)
                 }
-                None => {
-                    WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(860.0)), cx))
-                }
+                None => match SavedWindow::load().and_then(|saved| saved_bounds(&saved, cx)) {
+                    Some((bounds, display)) => (bounds, Some(display)),
+                    None => (
+                        WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(1280.0), px(860.0)),
+                            cx,
+                        )),
+                        None,
+                    ),
+                },
             };
             cx.set_global(Settings::load());
             DataProvider::init(cx);
@@ -105,6 +117,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
+                    display_id,
                     titlebar: Some(TitlebarOptions {
                         title: Some(WINDOW_TITLE.into()),
                         ..Default::default()
@@ -124,6 +137,43 @@ pub fn run(restore: Restore) -> Option<Handoff> {
             elevation::bring_own_window_to_front();
         });
     handoff.take()
+}
+
+/// The saved window's bounds on its display, or on the primary display when that
+/// one is no longer connected.
+fn saved_bounds(saved: &SavedWindow, cx: &App) -> Option<(WindowBounds, DisplayId)> {
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|d| d.uuid().ok().map(|u| u.to_string()) == saved.display)
+        .or_else(|| cx.primary_display())?;
+    let bounds = saved.bounds_in(display.visible_bounds());
+    let bounds = if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+    Some((bounds, display.id()))
+}
+
+/// Saves where the window is, for the next start to open it there.
+fn save_window(window: &Window, cx: &App) {
+    let Some(display) = window.display(cx) else {
+        return;
+    };
+    let (maximized, bounds) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (false, b),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (true, b),
+    };
+    let saved = SavedWindow::of(
+        bounds,
+        maximized,
+        display.visible_bounds(),
+        display.uuid().ok().map(|u| u.to_string()),
+    );
+    if let Err(e) = saved.save() {
+        tracing::warn!("cannot save the window's placement: {e:#}");
+    }
 }
 
 /// A top-level area, shown as a toolbar tab.
@@ -461,6 +511,13 @@ impl RootView {
         cx.observe(&power_data, |_, _, cx| cx.notify()).detach();
         let bluetooth_data = DataProvider::global(cx).bluetooth.clone();
         cx.observe(&bluetooth_data, |_, _, cx| cx.notify()).detach();
+        // The next start opens the window where it is closed. An elevated
+        // restart removes the window without closing it: the copy gets its
+        // placement on the command line and saves it when it is closed.
+        window.on_window_should_close(cx, |window, cx| {
+            save_window(window, cx);
+            true
+        });
         // The toolbar follows Settings › Display › Toolbar.
         cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         let present = Present::of(cx);

@@ -8,6 +8,7 @@ mod components;
 mod console;
 mod provider;
 mod restore;
+mod saved_window;
 mod settings;
 mod theme;
 mod views;
