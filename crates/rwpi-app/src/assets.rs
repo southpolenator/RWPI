@@ -25,9 +25,11 @@ pub const KIND_KERNEL_ICON: &str = "icons/kind-kernel.svg";
 pub const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub const REFRESH_ICON: &str = "icons/refresh.svg";
+pub const CLOSE_ICON: &str = "icons/close.svg";
 
 const ASSETS: &[(&str, &[u8])] = &[
     (REFRESH_ICON, include_bytes!("../assets/icons/refresh.svg")),
+    (CLOSE_ICON, include_bytes!("../assets/icons/close.svg")),
     (
         CHEVRON_RIGHT_ICON,
         include_bytes!("../assets/icons/chevron-right.svg"),

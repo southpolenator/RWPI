@@ -43,8 +43,8 @@ use rwpi_data::model::roles::MAIN_ROLE;
 
 use crate::{
     assets::{
-        CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, KIND_APP_ICON, KIND_KERNEL_ICON, KIND_SERVICE_ICON,
-        KIND_WINDOWS_ICON, REFRESH_ICON,
+        CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, KIND_APP_ICON, KIND_KERNEL_ICON,
+        KIND_SERVICE_ICON, KIND_WINDOWS_ICON, REFRESH_ICON,
     },
     components::{
         scrollbar::{scroll_table, scroll_y, ScrollState},
@@ -336,7 +336,7 @@ const EXITED_ROWS: usize = 3;
 /// A page's table in display order.
 struct Rows {
     rows: Vec<TableRow>,
-    /// The selected application if it is listed, else the first listed.
+    /// The selected application, if it is listed.
     selected: Option<String>,
 }
 
@@ -411,8 +411,7 @@ fn table_rows(
     }
     let selected = selected
         .filter(|key| apps.iter().any(|&i| s.app(i).key == *key))
-        .map(str::to_string)
-        .or_else(|| apps.first().map(|&i| s.app(i).key.to_string()));
+        .map(str::to_string);
     Rows { rows, selected }
 }
 
@@ -668,14 +667,12 @@ pub struct ApplicationsView {
     page: Page,
     /// The page on screen; `None` while the view is hidden.
     shown: Option<Page>,
-    /// The application the table highlights and the detail panel shows, by key,
-    /// so it survives samples and pages. When it is not listed (filtered out,
-    /// exited, or nothing chosen yet) the first listed takes its place and stays:
-    /// on the CPU page the first row changes with every sample.
+    /// The application the user selected, which the table highlights and the
+    /// detail panel shows, by key, so it survives samples and pages. `None` at
+    /// first: nothing is selected until the user clicks a row. A page that does
+    /// not list it (filtered out, exited) shows no detail panel but keeps it,
+    /// so it is selected again where it is listed.
     selected: Option<String>,
-    /// `selected` was clicked, or chosen as the default once the page had all
-    /// its data; until then each render picks the first row anew.
-    selection_pinned: bool,
     /// Applications whose processes are listed under them, by key.
     expanded: HashSet<String>,
     /// Only applications of this kind are listed; `None` lists all.
@@ -770,7 +767,6 @@ impl ApplicationsView {
             page: Page::Summary,
             shown: None,
             selected: None,
-            selection_pinned: false,
             expanded: HashSet::new(),
             filter: None,
             mode: SharedMode::Fair,
@@ -932,9 +928,14 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// Selects an application the user clicked. On the CPU page it is sampled at
-    /// once, so its threads are described without waiting for the next refresh.
+    /// Selects an application the user clicked, or unselects it when it was
+    /// selected. On the CPU page it is sampled at once, so its threads are
+    /// described without waiting for the next refresh.
     fn select(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(key.as_str()) {
+            self.unselect(cx);
+            return;
+        }
         if self.page == Page::Cpu
             && self.period == Period::LastRefresh
             && self.inspect(Some(&key), cx)
@@ -942,7 +943,13 @@ impl ApplicationsView {
             self.data.read(cx).request(AppPart::Cpu);
         }
         self.selected = Some(key);
-        self.selection_pinned = true;
+        cx.notify();
+    }
+
+    /// Unselects the selected application, closing the detail panel.
+    fn unselect(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.inspect(None, cx);
         cx.notify();
     }
 
@@ -1066,6 +1073,31 @@ impl ApplicationsView {
                     ),
             )
             .child(muted(format!("{updated}{schedule}")))
+    }
+
+    /// The button in the detail panel's top-right corner that unselects the
+    /// application.
+    fn close_detail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("close-detail")
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .tooltip(tooltip::text("Close"))
+            .on_click(cx.listener(|this, _, _, cx| this.unselect(cx)))
+            .child(
+                svg()
+                    .path(CLOSE_ICON)
+                    .size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED)),
+            )
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> Div {
@@ -1229,6 +1261,8 @@ impl ApplicationsView {
                         if !this.expanded.remove(&key) {
                             this.expanded.insert(key.clone());
                         }
+                        // Expanding or collapsing does not select the row.
+                        cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(
@@ -1293,7 +1327,7 @@ impl Render for ApplicationsView {
             return root.child(network_period::unavailable(self, cx));
         }
         let sort = self.sort();
-        let selected = self.selected.as_deref().filter(|_| self.selection_pinned);
+        let selected = self.selected.as_deref();
         let rows = match (self.page, since_clear) {
             (Page::Summary, false) => summary::rows(self, sort, selected),
             (Page::Summary, true) => summary_period::rows(self, sort, selected),
@@ -1325,10 +1359,6 @@ impl Render for ApplicationsView {
                 .filter(|_| self.page == Page::Cpu && self.period == Period::LastRefresh),
             cx,
         );
-        self.selected = selected.clone();
-        // A default chosen before the page has all its data (the Summary page
-        // lists applications by name until the memory scan arrives) is not kept.
-        self.selection_pinned |= self.page != Page::Summary || self.memory.is_some();
 
         let (status, columns, bar) = match (self.page, since_clear) {
             (Page::Summary, false) => (
@@ -1407,6 +1437,7 @@ impl Render for ApplicationsView {
                         .w(px(DETAIL_WIDTH))
                         .flex_none()
                         .h_full()
+                        .child(self.close_detail(cx))
                 })),
         )
     }
@@ -1646,6 +1677,8 @@ fn app_header(
                 .gap_1()
                 .child(
                     div()
+                        // Clear of the close button in the panel's corner.
+                        .pr(px(24.))
                         .text_lg()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(name.to_string()),
@@ -2229,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_stays_while_listed_and_falls_back_to_the_first_row() {
+    fn selection_stays_while_listed_and_none_is_chosen_by_default() {
         let a = attribution();
         let source = memory::Source {
             a: &a,
@@ -2239,9 +2272,10 @@ mod tests {
         let sort = Sort::by(Column::Commit);
         let selected = |filter, key| table_rows(&source, filter, sort, &none, key).selected;
         assert_eq!(selected(None, Some("b")).as_deref(), Some("b"));
-        assert_eq!(selected(None, None).as_deref(), Some("a"));
+        assert_eq!(selected(None, None), None);
+        assert_eq!(selected(Some(AppKind::Service), Some("b")), None);
         assert_eq!(
-            selected(Some(AppKind::Service), Some("b")).as_deref(),
+            selected(Some(AppKind::Service), Some("a")).as_deref(),
             Some("a")
         );
         assert_eq!(selected(Some(AppKind::Kernel), Some("b")), None);

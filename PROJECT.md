@@ -188,9 +188,12 @@ CPU tab's total load are the same readings.
   Summary's RAM column is the latest scan in both). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
   the unit in the column header) or as percentages (of the RAM Windows can use,
-  `system::usable_memory`, and of all logical processors). A default selection
-  is kept only once a page has all its data: Summary lists applications by name
-  until the first memory scan arrives. An area
+  `system::usable_memory`, and of all logical processors). No application is
+  selected when the view opens; clicking a row selects it and opens its detail
+  panel, clicking it again or the panel's close button unselects it. The
+  selection is one for all Applications pages: a page that does not list it
+  (filtered out, exited) shows no panel, and it is selected again on a page
+  that does. An area
   with drill-down views shows them in a strip under the toolbar, centred under the
   area's tab (snapped inside the window near its edges). Hovering the tab of another
   area pops up that area's views in exactly the place its strip would be, so the
