@@ -707,10 +707,20 @@ mod imp {
         /// The cycle being received, from its Start event on.
         current: Mutex<Option<EnergyCycle>>,
         done: Mutex<VecDeque<EnergyEvent>>,
+        /// The latest cycle and unknown energy, taken or not, for clients that
+        /// join later.
+        latest: Mutex<(Option<EnergyCycle>, Option<UnknownEnergy>)>,
     }
 
     impl EnergyQueue {
         fn push(&self, event: EnergyEvent) {
+            {
+                let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+                match &event {
+                    EnergyEvent::Cycle(cycle) => latest.0 = Some(cycle.clone()),
+                    EnergyEvent::Unknown(unknown) => latest.1 = Some(*unknown),
+                }
+            }
             let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
             if done.len() >= MAX_ENERGY_EVENTS {
                 done.pop_front();
@@ -800,6 +810,19 @@ mod imp {
         /// second.
         pub(crate) fn flush(&self) {
             self.session.flush();
+        }
+
+        /// The latest cycle and unknown energy received, whoever took them.
+        pub(crate) fn latest(&self) -> Vec<EnergyEvent> {
+            let latest = self
+                .session
+                .consumer
+                .latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cycle = latest.0.clone().map(EnergyEvent::Cycle);
+            let unknown = latest.1.map(EnergyEvent::Unknown);
+            cycle.into_iter().chain(unknown).collect()
         }
 
         /// The cycles and unknown energy received since the previous call.

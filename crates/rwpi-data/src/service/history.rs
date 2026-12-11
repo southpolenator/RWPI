@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::collectors::power::{PowerSource, PowerSourceWatch};
+use crate::collectors::privileged::{Privileged, Trace};
 use crate::model::bluetooth::BluetoothUsage;
 use crate::model::cpu::CpuUsage;
 use crate::model::disk::DiskUsage;
@@ -244,6 +245,11 @@ struct State {
     /// How often it samples now; `None`: not at all.
     interval: Option<Duration>,
     sampling: Option<Sampling>,
+    /// The service's own subscription to Windows' energy estimates, kept
+    /// while sampling, so a UI gets the latest estimate when it starts
+    /// instead of waiting up to a minute for the next (the trace costs
+    /// ~0.1 ms of CPU per second).
+    energy: Option<Box<dyn Privileged + Send>>,
 }
 
 struct Inner {
@@ -283,6 +289,7 @@ impl HistoryKeeper {
                     source: crate::collectors::power::power_source(),
                     interval: None,
                     sampling: None,
+                    energy: None,
                 }),
             }),
             watch: Mutex::new(None),
@@ -291,12 +298,14 @@ impl HistoryKeeper {
     }
 
     /// The service's keeper: sampling at the speeds recorded in the registry
-    /// (the defaults if never set), and recording those set later.
-    pub fn recorded() -> Self {
+    /// (the defaults if never set), and recording those set later; with
+    /// `energy`, it keeps Windows' energy estimates coming while sampling.
+    pub fn recorded(energy: Box<dyn Privileged + Send>) -> Self {
         let keeper = Self {
             record: true,
             ..Self::new()
         };
+        lock(&keeper.inner.state).energy = Some(energy);
         let background = Background::recorded();
         match keeper.apply(background) {
             Ok(()) => tracing::info!("chart history: background speeds {background:?}"),
@@ -374,6 +383,11 @@ impl Inner {
     fn apply(self: &Arc<Self>, state: &mut State) -> anyhow::Result<()> {
         let interval = state.background.on(state.source).interval();
         state.interval = interval;
+        if let Some(energy) = &mut state.energy {
+            if let Err(e) = energy.set_trace(Trace::Energy, interval.is_some()) {
+                tracing::warn!("chart history: energy estimates: {e:#}");
+            }
+        }
         let Some(interval) = interval else {
             state.sampling = None;
             return Ok(());

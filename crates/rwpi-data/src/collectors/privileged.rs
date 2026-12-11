@@ -399,6 +399,13 @@ impl<S, B: Batch> Fan<S, B> {
         true
     }
 
+    /// Adds what `make` gives (from the running session) to `client`'s batch.
+    fn seed(&mut self, client: u64, make: impl FnOnce(&S) -> B) {
+        if let (Some(session), Some(batch)) = (&self.session, self.subscribers.get_mut(&client)) {
+            batch.merge(&make(session));
+        }
+    }
+
     /// Hands what the session counted since any client's last call to every
     /// subscriber (`take`), then returns `client`'s batch.
     fn take(&mut self, client: u64, take: impl FnOnce(&S) -> B) -> B {
@@ -617,7 +624,16 @@ mod imp {
                 Trace::Processes => traces.processes.join(id, ProcessEvents::start, "process"),
                 Trace::Network => traces.network.join(id, NetworkEvents::start, "network"),
                 Trace::Disk => traces.disk.join(id, DiskEvents::start, "disk"),
-                Trace::Energy => traces.energy.join(id, EnergyEvents::start, "energy"),
+                Trace::Energy => {
+                    let joining = !traces.energy.subscribers.contains_key(&id);
+                    let counts = traces.energy.join(id, EnergyEvents::start, "energy");
+                    if counts && joining {
+                        // E3 estimates about once a minute: a client joining
+                        // gets the latest estimate at once, not a minute later.
+                        traces.energy.seed(id, EnergyEvents::latest);
+                    }
+                    counts
+                }
             })
         }
 
@@ -1094,5 +1110,28 @@ mod tests {
         assert!(fan.session.is_some());
         fan.leave(2);
         assert!(fan.session.is_none());
+    }
+
+    #[test]
+    fn a_client_joining_a_running_trace_gets_what_it_is_seeded_with_first() {
+        use crate::model::power::UnknownEnergy;
+        let event = |energy| {
+            EnergyEvent::Unknown(UnknownEnergy {
+                duration: 1,
+                energy,
+                scale: 1,
+            })
+        };
+        // The session (here, the latest event it received) runs for client 1,
+        // as the service's own subscription keeps it running.
+        let mut fan: Fan<EnergyEvent, Vec<EnergyEvent>> = Fan::default();
+        assert!(fan.join(1, || Ok(event(1)), "test"));
+        assert!(fan.join(2, || unreachable!("running already"), "test"));
+        fan.seed(2, |latest| vec![latest.clone()]);
+        // The latest comes before what is new.
+        assert_eq!(fan.take(2, |_| vec![event(2)]), [event(1), event(2)]);
+        // Not subscribed: nothing to seed.
+        fan.seed(3, |latest| vec![latest.clone()]);
+        assert!(fan.take(3, |_| Vec::new()).is_empty());
     }
 }

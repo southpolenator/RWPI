@@ -353,7 +353,9 @@ view and collector follows these rules (the current mechanism is described under
   chart's source at Settings › Service › Background refresh (normal, every 5 s,
   plugged in; low, every 15 s, on battery; or off) while Windows runs, RWPI
   open or not: ~2.6 ms of CPU per reading, ~0.5 ms/s at 5 s, ~0.2 ms/s at
-  15 s (see "The RWPI service").
+  15 s, and meanwhile keeps the trace session for Windows' energy estimates
+  running (~0.1 ms/s), so the Power view has one at once (see "The RWPI
+  service" and "Power data sources").
 - Deliberate exception: `MemoryData` demands the usage counters as long as the app
   runs, so the RAM Usage chart has the app's whole history. Without the System view, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
@@ -970,8 +972,12 @@ Energy Estimation Engine (E3) estimates, about once a minute, each
 application's energy by component. A trace session on
 `Microsoft-Windows-Energy-Estimation-Engine` (`etw::EnergyEvents`,
 `Privileged::energy_events`, `Trace::Energy`) receives it while the Power view
-is shown (`AppPart::Energy`, asked every 5 s; the first estimate arrives
-within about a minute). Each estimate cycle (task QueryStats, Start … Stop) is
+is shown (`AppPart::Energy`, asked every 5 s). The RWPI service keeps its own
+subscription to the trace while it samples the charts' history (background
+refresh not off; `HistoryKeeper::recorded`), so the session is already
+running when a UI starts, and a client joining it gets the latest estimate
+at once (`Fan::seed`, `EnergyEvents::latest`); without the service (an
+elevated UI alone), the first estimate arrives within about a minute. Each estimate cycle (task QueryStats, Start … Stop) is
 one `EnergyCycle`: an `EnergyEstimate` event per application, decoded with TDH
 by property name: `AppName` (an image path, a package or service name, or an
 energy meter rail `EMI_RAPL_*`), `CpuEnergy`, `GpuEnergy`, `DisplayEnergy`,
@@ -1002,7 +1008,7 @@ four rails):
 | – battery status (`IOCTL_BATTERY_QUERY_STATUS`) | | median 0.06 ms; now and then ~19 ms (the embedded controller) |
 | E3: starting / stopping the trace (through the service) | showing / hiding the Power view | 1.3 ms each |
 | E3: taking the estimates (`energy_events`, flush and a pipe round trip) | every 5 s while shown | median 0.20 ms, max 0.52 ms |
-| E3: the trace in the service (TDH decoding ~180–210 records a minute) | while shown | +0.7 ms of CPU per second (2.86 → 3.56 ms/s over 2 and 3 minutes; within the noise of such windows) |
+| E3: the trace in the service (TDH decoding ~180–210 records a minute) | always, while the service samples the charts | ~0.1 ms of CPU per second (its threads' cycles, in a process holding only the trace: ~3 ms per estimate, once a minute; the whole service's CPU over 2–3 minute windows, +0.7 ms/s, was within their noise) |
 
 E3 made an estimate exactly every 60 s (180–212 records each), so asking every
 5 s finds a new one within 5 s of it. Measured on AC, desktop in use; the

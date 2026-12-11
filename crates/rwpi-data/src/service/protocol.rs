@@ -24,7 +24,7 @@ use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// First message of a connection, from the UI: "RWPI" and its version.
 const HELLO: [u8; 4] = *b"RWPI";

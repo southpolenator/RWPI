@@ -152,7 +152,9 @@ fn run_console() -> anyhow::Result<()> {
         administrators: true,
     };
     tracing::info!("serving on {PIPE_NAME}");
-    serve(listener, access, Host::new(), history_keeper())
+    let host = Host::new();
+    let history = history_keeper(&host);
+    serve(listener, access, host, history)
 }
 
 fn run_service() -> anyhow::Result<()> {
@@ -168,7 +170,7 @@ fn run_service() -> anyhow::Result<()> {
         access.users
     );
     let host = Host::new();
-    let history = history_keeper();
+    let history = history_keeper(&host);
     let serving = host.clone();
     let started = service_control::run_as_service(
         move || {
@@ -189,9 +191,9 @@ fn run_service() -> anyhow::Result<()> {
 }
 
 /// Keeps the charts' history at the background speeds the user set
-/// (Settings › Service).
-fn history_keeper() -> Arc<HistoryKeeper> {
-    Arc::new(HistoryKeeper::recorded())
+/// (Settings › Service), and Windows' energy estimates coming meanwhile.
+fn history_keeper(host: &Host) -> Arc<HistoryKeeper> {
+    Arc::new(HistoryKeeper::recorded(Box::new(host.client())))
 }
 
 /// Works at full speed: without a window, Windows would give the service Eco
