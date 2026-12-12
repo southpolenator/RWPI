@@ -375,7 +375,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
             },
             Segment {
                 label: "Shared, sharers unknown",
-                color: theme::TRACK,
+                color: theme::track(),
                 bytes: usage.shared_unknown.get(mode),
                 marked: false,
             },
@@ -412,7 +412,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
                 Segment {
                     // Unreadable processes, or classification off in Settings.
                     label: "Private, not classified",
-                    color: theme::TRACK,
+                    color: theme::track(),
                     bytes: usage.private_unclassified,
                     marked: false,
                 },
@@ -566,7 +566,7 @@ pub(super) fn detail(
                     },
                     Segment {
                         label: "Not in working set",
-                        color: theme::TRACK,
+                        color: theme::track(),
                         bytes: app.commit_not_resident(),
                         marked: false,
                     },

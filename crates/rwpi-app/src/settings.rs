@@ -11,6 +11,7 @@ use rwpi_data::collectors::working_set::ScanDetail;
 use rwpi_data::model::attribution::Noticeable;
 
 use crate::provider::Schedule;
+use crate::theme::Mode;
 
 const MIB: f64 = (1u64 << 20) as f64;
 
@@ -36,6 +37,7 @@ const POWER_UPDATE_KEY: &str = "power_update";
 const TOOLBAR_POSITION_KEY: &str = "toolbar_position";
 const TOOLBAR_BUTTONS_KEY: &str = "toolbar_buttons";
 const TOOLBAR_USAGE_KEY: &str = "toolbar_usage";
+const THEME_KEY: &str = "theme";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -380,6 +382,46 @@ impl Choice for ToolbarUsage {
     }
 }
 
+/// Which palette the app is drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChoice {
+    /// Follows Windows' app mode (Settings › Personalization › Colors).
+    System,
+    Dark,
+    Light,
+}
+
+impl Choice for ThemeChoice {
+    const ALL: &'static [Self] = &[Self::System, Self::Dark, Self::Light];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "As system",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
+impl ThemeChoice {
+    /// The palette to draw with while Windows' apps are in `system` mode.
+    pub fn mode(self, system: Mode) -> Mode {
+        match self {
+            Self::System => system,
+            Self::Dark => Mode::Dark,
+            Self::Light => Mode::Light,
+        }
+    }
+}
+
 impl Settings {
     /// What working-set scans collect.
     pub fn scan_detail(&self) -> ScanDetail {
@@ -411,6 +453,7 @@ pub struct Settings {
     pub toolbar_position: ToolbarPosition,
     pub toolbar_buttons: ToolbarButtons,
     pub toolbar_usage: ToolbarUsage,
+    pub theme: ThemeChoice,
 }
 
 impl Default for Settings {
@@ -438,6 +481,7 @@ impl Default for Settings {
             toolbar_position: ToolbarPosition::Top,
             toolbar_buttons: ToolbarButtons::ShortText,
             toolbar_usage: ToolbarUsage::NextLine,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -518,6 +562,7 @@ impl Settings {
                 (TOOLBAR_POSITION_KEY, _) => parse_into(&mut settings.toolbar_position, value),
                 (TOOLBAR_BUTTONS_KEY, _) => parse_into(&mut settings.toolbar_buttons, value),
                 (TOOLBAR_USAGE_KEY, _) => parse_into(&mut settings.toolbar_usage, value),
+                (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 _ => {}
             }
         }
@@ -549,7 +594,8 @@ impl Settings {
              {POWER_UPDATE_KEY} = {}\n\
              {TOOLBAR_POSITION_KEY} = {}\n\
              {TOOLBAR_BUTTONS_KEY} = {}\n\
-             {TOOLBAR_USAGE_KEY} = {}\n",
+             {TOOLBAR_USAGE_KEY} = {}\n\
+             {THEME_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -574,6 +620,7 @@ impl Settings {
             self.toolbar_position.key(),
             self.toolbar_buttons.key(),
             self.toolbar_usage.key(),
+            self.theme.key(),
         )
     }
 }
@@ -623,6 +670,7 @@ mod tests {
             toolbar_position: ToolbarPosition::Right,
             toolbar_buttons: ToolbarButtons::TextBelow,
             toolbar_usage: ToolbarUsage::Background,
+            theme: ThemeChoice::Light,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -664,6 +712,17 @@ mod tests {
         check::<ToolbarPosition>();
         check::<ToolbarButtons>();
         check::<ToolbarUsage>();
+        check::<ThemeChoice>();
+    }
+
+    #[test]
+    fn theme_follows_the_system_only_when_asked() {
+        for system in [Mode::Dark, Mode::Light] {
+            assert_eq!(ThemeChoice::System.mode(system), system);
+            assert_eq!(ThemeChoice::Dark.mode(system), Mode::Dark);
+            assert_eq!(ThemeChoice::Light.mode(system), Mode::Light);
+        }
+        assert_eq!(Settings::default().theme, ThemeChoice::System);
     }
 
     #[test]

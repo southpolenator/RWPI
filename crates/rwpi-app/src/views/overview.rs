@@ -42,7 +42,7 @@ impl Render for OverviewView {
             .child(div().text_2xl().child("Rust Windows Performance Insights"))
             .child(
                 div()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(self.os_version.clone()),
             )
     }

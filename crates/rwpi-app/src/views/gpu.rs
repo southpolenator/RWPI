@@ -215,7 +215,7 @@ fn y_labels(top: impl Fn(f64) -> String) -> Div {
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = f64::from(i) / f64::from(GRID_DIVISIONS);
             div()
@@ -493,9 +493,9 @@ fn engine_tile(
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::CHROME))
+        .bg(rgb(theme::chrome()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .id(("gpu-engine-head", id))
@@ -510,7 +510,7 @@ fn engine_tile(
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(name.to_string()),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(percent(load))),

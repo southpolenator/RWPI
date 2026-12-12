@@ -282,7 +282,7 @@ fn y_labels(top: f64) -> Div {
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = f64::from(i) / f64::from(GRID_DIVISIONS);
             let watts = top * fraction;
@@ -819,7 +819,7 @@ fn application_row(id: impl Into<ElementId>, name: String, watts: f64) -> Statef
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(name),
         )
         .child(div().flex_none().child(format_watts(watts)))

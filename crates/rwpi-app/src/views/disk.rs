@@ -171,7 +171,7 @@ impl Render for DiskView {
         });
         let content = match &frame {
             Some(frame) if frame.sample.disks.is_empty() => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("No physical disk reports activity.")
                 .into_any_element(),
             Some(frame) => div()
@@ -183,7 +183,7 @@ impl Render for DiskView {
                 .child(details_panel(&frame.sample))
                 .into_any_element(),
             None => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Collecting disk data…")
                 .into_any_element(),
         };
@@ -307,7 +307,7 @@ fn throughput_panel(view: &DiskView, frame: &Frame, cx: &mut Context<DiskView>) 
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = i as f64 / f64::from(GRID_DIVISIONS);
             div()
@@ -472,9 +472,9 @@ fn disk_tile(info: Option<&DiskInfo>, d: &DiskUse, name: &str, chart: Stateful<D
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::CHROME))
+        .bg(rgb(theme::chrome()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .id(("disk-tile-head", index))
@@ -489,7 +489,7 @@ fn disk_tile(info: Option<&DiskInfo>, d: &DiskUse, name: &str, chart: Stateful<D
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(name.to_string()),
                 )
                 .child(
@@ -511,15 +511,15 @@ fn disk_tile(info: Option<&DiskInfo>, d: &DiskUse, name: &str, chart: Stateful<D
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(rgb(theme::TRACK))
-                        .text_color(rgb(theme::TEXT))
+                        .bg(rgb(theme::track()))
+                        .text_color(rgb(theme::text()))
                         .child(tag)
                 }))
                 .child(div().flex_1())
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format_rate(d.read + d.write)),
                 ),
         )
@@ -561,7 +561,7 @@ fn volume_row(v: &rwpi_data::model::disk::Volume) -> Div {
                 .w_full()
                 .h(px(6.))
                 .rounded_sm()
-                .bg(rgb(theme::TRACK))
+                .bg(rgb(theme::track()))
                 .child(
                     div()
                         .h_full()

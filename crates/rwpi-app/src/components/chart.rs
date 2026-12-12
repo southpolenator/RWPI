@@ -106,7 +106,7 @@ pub fn reference_lines(references: Vec<Reference>) -> Canvas<()> {
                     line.move_to(point(bounds.left(), at));
                     line.line_to(point(bounds.right(), at));
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(theme::TEXT_MUTED));
+                        window.paint_path(path, rgb(theme::text_muted()));
                     }
                     paint_reference_label(&reference.label, at, bounds, window, cx);
                 }
@@ -196,7 +196,7 @@ fn shape_small(text: &str, window: &mut Window) -> gpui::ShapedLine {
     let run = TextRun {
         len: text.len(),
         font: window.text_style().font(),
-        color: rgb(theme::TEXT_MUTED).into(),
+        color: rgb(theme::text_muted()).into(),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -266,7 +266,7 @@ fn grid(bounds: Bounds<Pixels>, window: &mut Window) {
             .min(bounds.bottom() - px(1.));
         window.paint_quad(fill(
             Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
-            rgb(theme::BORDER),
+            rgb(theme::border()),
         ));
     }
 }
@@ -316,7 +316,7 @@ fn paint_run<const N: usize>(
     }
     outline.line_to(point(x(last), bounds.bottom()));
     if let Ok(path) = outline.build() {
-        window.paint_path(path, rgb(theme::TEXT_MUTED));
+        window.paint_path(path, rgb(theme::text_muted()));
     }
 }
 

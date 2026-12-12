@@ -77,8 +77,8 @@ pub fn toolbar(layout: Layout) -> Div {
     let bar = div()
         .flex_none()
         .flex()
-        .bg(rgb(theme::CHROME))
-        .border_color(rgb(theme::BORDER))
+        .bg(rgb(theme::chrome()))
+        .border_color(rgb(theme::border()))
         .text_sm();
     match layout.position {
         ToolbarPosition::Top | ToolbarPosition::Bottom => bar
@@ -186,9 +186,9 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
         .size(px(ICON_SIZE))
         .flex_none()
         .text_color(rgb(if selected {
-            theme::TEXT
+            theme::text()
         } else {
-            theme::TEXT_MUTED
+            theme::text_muted()
         }));
     let content = if layout.buttons == ToolbarButtons::TextBelow {
         div()
@@ -246,13 +246,13 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
         .cursor_pointer()
         .map(|d| {
             if selected {
-                d.border_color(rgb(theme::ACCENT))
-                    .bg(rgb(theme::BACKGROUND))
-                    .text_color(rgb(theme::TEXT))
+                d.border_color(rgb(theme::accent()))
+                    .bg(rgb(theme::background()))
+                    .text_color(rgb(theme::text()))
             } else {
                 d.border_color(gpui::transparent_black())
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|s| s.bg(rgb(theme::PANEL)))
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|s| s.bg(rgb(theme::panel())))
             }
         })
         // The meter fills the tab from the bottom, behind its icon and name.
@@ -264,7 +264,7 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
                     .right_0()
                     .bottom_0()
                     .h(relative(meter))
-                    .bg(rgb(theme::TAB_METER))
+                    .bg(rgb(theme::tab_meter()))
             }))
         })
         .child(main)
@@ -287,8 +287,8 @@ fn same_line_figure(figure: TabFigure) -> Div {
         // A little wider than the text, so the meter frames it.
         .w(px(TAB_FIGURE_WIDTH + 4.))
         .px_0p5()
-        .bg(rgb(theme::TAB_METER_TRACK))
-        .text_color(rgb(theme::TEXT))
+        .bg(rgb(theme::tab_meter_track()))
+        .text_color(rgb(theme::text()))
         .child(
             div()
                 .absolute()
@@ -296,7 +296,7 @@ fn same_line_figure(figure: TabFigure) -> Div {
                 .right_0()
                 .bottom_0()
                 .h(relative(figure.meter.clamp(0., 1.)))
-                .bg(rgb(theme::TAB_METER)),
+                .bg(rgb(theme::tab_meter())),
         )
         .child(div().relative().child(figure.text))
 }
@@ -320,8 +320,8 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
                 .rounded_sm()
                 .overflow_hidden()
                 .text_xs()
-                .bg(rgb(theme::TAB_METER_TRACK))
-                .text_color(rgb(theme::TEXT))
+                .bg(rgb(theme::tab_meter_track()))
+                .text_color(rgb(theme::text()))
                 .child(
                     div()
                         .absolute()
@@ -329,7 +329,7 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
                         .top_0()
                         .bottom_0()
                         .w(relative(figure.meter.clamp(0., 1.)))
-                        .bg(rgb(theme::TAB_METER)),
+                        .bg(rgb(theme::tab_meter())),
                 )
                 .child(div().relative().child(figure.text))
         }))
@@ -350,17 +350,17 @@ pub fn icon_button(
         .size(px(26.))
         .rounded_md()
         .cursor_pointer()
-        .when(active, |d| d.bg(rgb(theme::PANEL)))
-        .hover(|s| s.bg(rgb(theme::PANEL)))
+        .when(active, |d| d.bg(rgb(theme::panel())))
+        .hover(|s| s.bg(rgb(theme::panel())))
         .tooltip(tooltip::text(tip))
         .child(
             svg()
                 .path(icon)
                 .size(px(ICON_SIZE))
                 .text_color(rgb(if active {
-                    theme::TEXT
+                    theme::text()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 })),
         )
 }
@@ -398,7 +398,7 @@ pub fn admin_indicator(
         .size(px(26.))
         .rounded_md()
         .when(service.is_none() && !elevated && !waiting, |d| {
-            d.cursor_pointer().hover(|s| s.bg(rgb(theme::PANEL)))
+            d.cursor_pointer().hover(|s| s.bg(rgb(theme::panel())))
         })
         .tooltip(tooltip::text(tip))
         .child(svg().path(icon).size(px(ICON_SIZE)).text_color(rgb(color)))
@@ -407,9 +407,9 @@ pub fn admin_indicator(
 /// The administrator indicator's icon and colour.
 fn indicator_icon(elevated: bool, service: Option<u32>) -> (&'static str, u32) {
     match (elevated, service) {
-        (true, _) => (SHIELD_ICON, theme::GOOD),
-        (false, Some(_)) => (KIND_SERVICE_ICON, theme::GOOD),
-        (false, None) => (SHIELD_ICON, theme::BAD),
+        (true, _) => (SHIELD_ICON, theme::good()),
+        (false, Some(_)) => (KIND_SERVICE_ICON, theme::good()),
+        (false, None) => (SHIELD_ICON, theme::bad()),
     }
 }
 
@@ -443,14 +443,14 @@ mod tests {
 
     #[test]
     fn the_indicator_tells_where_privileged_data_comes_from() {
-        assert_eq!(indicator_icon(true, None), (SHIELD_ICON, theme::GOOD));
+        assert_eq!(indicator_icon(true, None), (SHIELD_ICON, theme::good()));
         // Elevated, the UI reads it itself even if the service runs.
-        assert_eq!(indicator_icon(true, Some(4)), (SHIELD_ICON, theme::GOOD));
+        assert_eq!(indicator_icon(true, Some(4)), (SHIELD_ICON, theme::good()));
         assert_eq!(
             indicator_icon(false, Some(4)),
-            (KIND_SERVICE_ICON, theme::GOOD)
+            (KIND_SERVICE_ICON, theme::good())
         );
-        assert_eq!(indicator_icon(false, None), (SHIELD_ICON, theme::BAD));
+        assert_eq!(indicator_icon(false, None), (SHIELD_ICON, theme::bad()));
     }
 
     #[test]

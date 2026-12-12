@@ -175,7 +175,7 @@ impl Render for NetworkView {
         });
         let content = match &frame {
             Some(frame) if frame.sample.adapters.is_empty() => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("No network adapter is connected.")
                 .into_any_element(),
             Some(frame) => div()
@@ -187,7 +187,7 @@ impl Render for NetworkView {
                 .child(details_panel(&frame.sample))
                 .into_any_element(),
             None => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Collecting network data…")
                 .into_any_element(),
         };
@@ -320,7 +320,7 @@ fn throughput_panel(view: &NetworkView, frame: &Frame, cx: &mut Context<NetworkV
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = i as f64 / f64::from(GRID_DIVISIONS);
             div()
@@ -501,8 +501,8 @@ fn adapter_tile(index: usize, a: &AdapterSample, max: u64, chart: Stateful<Div>)
         div()
             .px_1()
             .rounded_sm()
-            .bg(rgb(theme::TRACK))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::track()))
+            .text_color(rgb(theme::text()))
             .child(tag)
     });
     div()
@@ -512,9 +512,9 @@ fn adapter_tile(index: usize, a: &AdapterSample, max: u64, chart: Stateful<Div>)
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::CHROME))
+        .bg(rgb(theme::chrome()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .id(("network-tile-head", index))
@@ -529,7 +529,7 @@ fn adapter_tile(index: usize, a: &AdapterSample, max: u64, chart: Stateful<Div>)
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(a.info.name.clone()),
                 )
                 .child(
@@ -553,7 +553,7 @@ fn adapter_tile(index: usize, a: &AdapterSample, max: u64, chart: Stateful<Div>)
                 .children(link_speed(a).map(|speed| {
                     div()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(speed)
                 })),
         )
@@ -569,7 +569,7 @@ fn addresses_detail(label: &'static str, addresses: &[IpAddr]) -> Option<Div> {
             .justify_between()
             .gap_4()
             .text_sm()
-            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
+            .child(div().text_color(rgb(theme::text_muted())).child(label))
             .child(
                 div()
                     .min_w(px(0.))

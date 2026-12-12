@@ -59,7 +59,7 @@ crates/
       pipe.rs             the service's pipe: instances, client identity (token), security descriptor
       shm.rs              the service's shared sections: one per client, read-only for it
       service_control.rs  the service in Windows: state, install, start, stop, uninstall; running as a service
-      window.rs           the main window's minimum size, changeable while it runs (subclass answering WM_GETMINMAXINFO)
+      window.rs           the main window's minimum size, changeable while it runs (subclass answering WM_GETMINMAXINFO); its title bar dark or light
     src/provider/         worker threads without GPUI (see "Data provider")
       worker.rs           worker thread, demands, scheduling
       channel.rs          worker → consumer channel (a future, or blocking)
@@ -89,7 +89,7 @@ crates/
     src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
-    src/theme.rs          colours / spacing constants
+    src/theme.rs          colours (dark and light palettes) / spacing constants
     src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
@@ -297,6 +297,20 @@ CPU tab's total load are the same readings.
   not move the entries after it. Legend values are right-aligned in it, key
   figures left-aligned.
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
+- **Theme** (Settings › Display › Theme): As system (default), Dark or Light.
+  Dark is Task Manager's (Windows 11): neutral greys without a tint
+  (content `#191919`, toolbar `#202020`), white text, `#c5c5c5` secondary
+  text; Light is Windows 11's light look. The neutral colours are functions
+  (`theme::text()`, `theme::panel()`, …) returning the applied palette's, so a
+  switch (`theme::apply`: also gpui-component's theme, then every window
+  redrawn) needs nothing else; the series colours are one set for both. As
+  system follows Windows' app mode (`Window::appearance`) and switches with
+  it. Windows' own title bar is set to match
+  (`collectors::window::set_dark_title_bar`, `DWMWA_USE_IMMERSIVE_DARK_MODE`),
+  from a spawned task, since GPUI sets it to the system's mode after telling
+  the app of a change. Text on a light neutral bar segment (the light
+  palette's free memory) is the palette's, not white (`theme::is_light`).
+  `theme::tests` check the text contrast of both palettes.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
   view) to get a draggable overlay scrollbar. Tables use gpui-component's
@@ -450,7 +464,7 @@ view and collector follows these rules (the current mechanism is described under
   version gpui-component (Longbridge's GPUI Kit, 0.13.0, feature `gpui-pre`)
   is built for: its controls (tabs, input, buttons, menus, table) are used
   rather than duplicated (`gpui_component::init` and its `Root` around the
-  window, set up in `app.rs`; `theme::init_components` maps `theme.rs`'s colours
+  window, set up in `app.rs`; `theme::apply` maps `theme.rs`'s colours
   onto its theme; its icons come from `gpui-kit-assets`, behind ours in
   `assets.rs`). Zed's own `ui` crate needs Zed's git GPUI and cannot be mixed
   with it. All of these versions are pinned exactly (`=`) and move together.

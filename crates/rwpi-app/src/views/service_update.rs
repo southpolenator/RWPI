@@ -91,8 +91,8 @@ impl Render for ServiceUpdatePrompt {
                 .gap_2()
                 .child(
                     button("service-update", "Update")
-                        .bg(rgb(theme::ACCENT))
-                        .hover(|s| s.bg(rgb(theme::ACCENT)).opacity(0.85))
+                        .bg(rgb(theme::accent()))
+                        .hover(|s| s.bg(rgb(theme::accent())).opacity(0.85))
                         .on_click(cx.listener(|this, _, _, cx| this.update(cx))),
                 )
                 .child(
@@ -118,9 +118,9 @@ impl Render for ServiceUpdatePrompt {
             .gap_3()
             .p_5()
             .rounded_lg()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .shadow_lg()
             .child(heading("The RWPI service needs an update"))
             .child(

@@ -153,9 +153,9 @@ fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
                     .apply_along(axis, |_| px(geom.height)),
             );
             let color = if dragging || hitbox.is_hovered(window) {
-                theme::TEXT_MUTED
+                theme::text_muted()
             } else {
-                theme::TRACK
+                theme::track()
             };
             window.paint_quad(fill(thumb_bounds, rgb(color)).corner_radii(px(3.)));
 

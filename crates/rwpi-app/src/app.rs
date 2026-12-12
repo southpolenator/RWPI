@@ -2,7 +2,8 @@
 
 use gpui::{
     deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, DisplayId,
-    Entity, Focusable, Pixels, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Entity, Focusable, Pixels, Size, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -109,8 +110,9 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 },
             };
             gpui_component::init(cx);
-            theme::init_components(cx);
             cx.set_global(Settings::load());
+            // Before the window opens, so its first frame has the right colours.
+            apply_theme(cx.window_appearance(), cx);
             DataProvider::init(cx);
             let screen = restore.screen.as_deref().and_then(Screen::from_id);
             let opening = cx.open_window(
@@ -140,10 +142,32 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 // window by itself; the previous instance allowed it to take the
                 // foreground.
                 elevation::bring_own_window_to_front();
+                // GPUI drew the title bar as Windows' app mode is.
+                cx.update(sync_title_bar);
             })
             .detach();
         });
     handoff.take()
+}
+
+/// Draws the app with the palette Settings › Display › Theme picks while
+/// Windows' apps are drawn as `system`. Whether that changed the palette.
+fn apply_theme(system: WindowAppearance, cx: &mut App) -> bool {
+    let mode = cx.global::<Settings>().theme.mode(system.into());
+    theme::apply(mode, cx)
+}
+
+/// Draws the main window's title bar as the app's palette, once GPUI is done
+/// with the current event: it sets the title bar itself after notifying the app
+/// of a change of Windows' app mode.
+fn sync_title_bar(cx: &mut App) {
+    let dark = theme::mode().is_dark();
+    cx.spawn(async move |_| {
+        if let Err(e) = rwpi_data::collectors::window::set_dark_title_bar(dark) {
+            tracing::warn!("cannot set the title bar's colours: {e:#}");
+        }
+    })
+    .detach();
 }
 
 /// The saved window's bounds on its display, or on the primary display when that
@@ -498,8 +522,21 @@ impl RootView {
             save_window(window, cx);
             true
         });
-        // The toolbar follows Settings › Display › Toolbar.
-        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
+        // The toolbar follows Settings › Display › Toolbar, the colours its Theme.
+        cx.observe_global_in::<Settings>(window, |_, window, cx| {
+            if apply_theme(window.appearance(), cx) {
+                sync_title_bar(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        // "As system" follows Windows' app mode; GPUI also redraws the title bar
+        // then, as that mode is.
+        cx.observe_window_appearance(window, |_, window, cx| {
+            apply_theme(window.appearance(), cx);
+            sync_title_bar(cx);
+        })
+        .detach();
         let present = Present::of(cx);
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
         cx.subscribe_in(
@@ -938,8 +975,8 @@ impl Render for RootView {
             .size_full()
             .flex()
             .when(!layout.vertical(), |d| d.flex_col())
-            .bg(rgb(theme::BACKGROUND))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::background()))
+            .text_color(rgb(theme::text()))
             .relative()
             .children(parts)
             // Deferred, so they draw over the page.

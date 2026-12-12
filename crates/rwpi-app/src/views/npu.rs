@@ -233,7 +233,7 @@ fn y_labels(top: impl Fn(f64) -> String) -> Div {
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = f64::from(i) / f64::from(GRID_DIVISIONS);
             div()
@@ -387,7 +387,7 @@ fn utilization_panel(
             line_overlay(
                 speed_runs(&frame.history, npu),
                 SPEED_COLOR,
-                theme::PANEL,
+                theme::panel(),
                 CHART_PER_PX,
             )
             .absolute()

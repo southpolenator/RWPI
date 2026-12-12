@@ -1129,7 +1129,7 @@ impl ApplicationsView {
         let link_start = text.len();
         let text = format!("{text}{RESTART_LINK} {after}");
         let link = link_start..link_start + RESTART_LINK.len();
-        let accent = rgb(theme::ACCENT).into();
+        let accent = rgb(theme::accent()).into();
         let styled = StyledText::new(text).with_highlights([(
             link.clone(),
             HighlightStyle {
@@ -1195,7 +1195,7 @@ impl ApplicationsView {
             .items_center()
             .gap_2()
             .text_xs()
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::text_muted()))
             .child(
                 div()
                     .id("refresh-schedule")
@@ -1206,10 +1206,10 @@ impl ApplicationsView {
                     .py_0p5()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .tooltip(tooltip::text(full))
                     .when(battery, |d| {
-                        d.child(div().size(px(6.)).rounded_sm().bg(rgb(theme::WARNING)))
+                        d.child(div().size(px(6.)).rounded_sm().bg(rgb(theme::warning())))
                     })
                     .child(chip),
             )
@@ -1248,7 +1248,7 @@ impl ApplicationsView {
             .px_4()
             .py_2()
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_1()
@@ -1299,14 +1299,14 @@ impl ApplicationsView {
             .justify_center()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .hover(|s| s.bg(rgb(theme::border())))
             .tooltip(tooltip::text("Close"))
             .on_click(cx.listener(|this, _, _, cx| this.unselect(cx)))
             .child(
                 svg()
                     .path(CLOSE_ICON)
                     .size(px(12.))
-                    .text_color(rgb(theme::TEXT_MUTED)),
+                    .text_color(rgb(theme::text_muted())),
             )
     }
 
@@ -1332,7 +1332,7 @@ impl ApplicationsView {
                         .prefix(
                             Icon::empty()
                                 .path(SEARCH_ICON)
-                                .text_color(rgb(theme::TEXT_MUTED)),
+                                .text_color(rgb(theme::text_muted())),
                         ),
                 ),
             )
@@ -1476,7 +1476,7 @@ impl ApplicationsView {
             .when(expandable, |d| {
                 let key = key.clone();
                 d.rounded_sm()
-                    .hover(|s| s.bg(rgb(theme::BORDER)))
+                    .hover(|s| s.bg(rgb(theme::border())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&key) {
                             this.expanded.insert(key.clone());
@@ -1493,7 +1493,7 @@ impl ApplicationsView {
                                 CHEVRON_RIGHT_ICON
                             })
                             .size(px(12.))
-                            .text_color(rgb(theme::TEXT_MUTED)),
+                            .text_color(rgb(theme::text_muted())),
                     )
             });
         RowCells::new()
@@ -1607,8 +1607,8 @@ impl Render for ApplicationsView {
             .flex_col()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::PANEL))
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::panel()))
             .overflow_hidden()
             .child(header);
         let root = div()
@@ -1754,7 +1754,7 @@ impl Render for ApplicationsView {
             .min_h(px(0.))
             .flex()
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .relative()
@@ -1772,7 +1772,7 @@ impl Render for ApplicationsView {
                     .flex_none()
                     .h_full()
                     .border_l_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(self.close_detail(cx))
             }));
         root.child(
@@ -1812,7 +1812,7 @@ fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> RowCe
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(p.pid.to_string()),
                 )
                 .children(label.map(|label| div().flex_1().min_w(px(0.)).truncate().child(label)))
@@ -1821,7 +1821,7 @@ fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> RowCe
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(suffix)
                 })),
         )
@@ -1967,9 +1967,9 @@ fn role_badge(role: &str) -> Div {
         .flex_none()
         .px_1p5()
         .rounded_sm()
-        .bg(rgb(theme::BORDER))
+        .bg(rgb(theme::border()))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .child(role.to_string())
 }
 
@@ -2033,7 +2033,7 @@ fn app_header(
 /// Icon of an application kind, naming the kind in a tooltip.
 fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
     let (icon, color) = match kind {
-        AppKind::Application => (KIND_APP_ICON, theme::KIND_APP),
+        AppKind::Application => (KIND_APP_ICON, theme::kind_app()),
         AppKind::Service => (KIND_SERVICE_ICON, theme::KIND_SERVICE),
         AppKind::Windows => (KIND_WINDOWS_ICON, theme::KIND_WINDOWS),
         AppKind::Kernel => (KIND_KERNEL_ICON, theme::KIND_KERNEL),
@@ -2082,10 +2082,10 @@ fn notice(text: impl IntoElement) -> Div {
         .py_1()
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::CHROME))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::chrome()))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .child(text)
 }
 
@@ -2163,7 +2163,7 @@ fn breakdown_detail(parts: &[(&'static str, Part, String)], max: f64) -> Div {
                 .child(
                     div()
                         .flex_1()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(*label),
                 )
                 .child(value.clone())
@@ -2177,7 +2177,7 @@ fn legend(items: &[(&'static str, u32)]) -> Div {
         .gap_x_5()
         .gap_y_1()
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children(items.iter().map(|&(label, color)| {
             div()
                 .flex()
@@ -2192,9 +2192,9 @@ fn small_header(first: &'static str, rest: [&'static str; 3]) -> Div {
     div()
         .flex()
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .border_b_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .pb_1()
         .child(div().flex_1().child(first))
         .children(rest.map(|h| div().w(px(72.)).flex().justify_end().child(h)))

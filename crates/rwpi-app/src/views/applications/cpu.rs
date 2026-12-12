@@ -182,7 +182,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let total = cpu.processes_total();
     let mut legend_items = vec![("Kernel", KERNEL_COLOR), ("User mode", USER_COLOR)];
     if cpu.exit_events {
-        legend_items.push(("Exited, not split (estimated)", ESTIMATED_COLOR));
+        legend_items.push(("Exited, not split (estimated)", estimated_color()));
     }
     let mut lines = vec![
         muted(format!(
@@ -205,7 +205,9 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
 }
 
 /// Processor time of exited processes known only from cycles.
-const ESTIMATED_COLOR: u32 = theme::TRACK;
+fn estimated_color() -> u32 {
+    theme::track()
+}
 
 fn parts(usage: &CpuUse) -> [Part; 3] {
     [
@@ -218,7 +220,7 @@ fn parts(usage: &CpuUse) -> [Part; 3] {
             amount: usage.user,
         },
         Part {
-            color: ESTIMATED_COLOR,
+            color: estimated_color(),
             amount: usage.estimated,
         },
     ]
@@ -426,7 +428,7 @@ pub(super) fn detail(
                     (usage.estimated > 0.).then(|| {
                         share(
                             "Exited, not split (estimated)",
-                            ESTIMATED_COLOR,
+                            estimated_color(),
                             usage.estimated,
                         )
                     }),

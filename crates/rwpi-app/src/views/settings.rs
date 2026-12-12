@@ -141,7 +141,7 @@ impl SettingsDialog {
             .px_5()
             .pt_2()
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(div().pb_1p5().text_lg().child("Settings"))
             .children(Tab::ALL.iter().enumerate().map(|(i, &tab)| {
                 tab_button(("settings-tab", i), tab.label(), tab == self.tab)
@@ -178,11 +178,12 @@ impl SettingsDialog {
                         .flex()
                         .flex_col()
                         .gap_4()
+                        .child(self.theme_section(cx))
                         .child(self.toolbar_section(cx))
                         .child(self.uncertainty_section(cx)),
                     format!(
-                        "Defaults: toolbar at the top, icon + short text, usage on the next line; \
-                         marks on, {}% and {} MiB.",
+                        "Defaults: theme as system; toolbar at the top, icon + short text, usage \
+                         on the next line; marks on, {}% and {} MiB.",
                         marks.fraction * 100.,
                         marks.min_bytes / MIB
                     ),
@@ -585,6 +586,23 @@ impl SettingsDialog {
             ))
     }
 
+    fn theme_section(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Settings>().theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Theme"))
+            .child(row(
+                "Colors",
+                self.choices(cx, "theme", theme, |s, v| s.theme = v),
+            ))
+            .child(muted(
+                "\"As system\" follows Windows' app mode (Settings › Personalization › \
+                 Colors) and switches with it.",
+            ))
+    }
+
     fn toolbar_section(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
         div()
@@ -719,7 +737,7 @@ impl Render for SettingsDialog {
             .px_5()
             .py_2()
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_1()
@@ -745,9 +763,9 @@ impl Render for SettingsDialog {
             .flex_col()
             .overflow_hidden()
             .rounded_lg()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .shadow_lg()
             .child(self.header(cx))
             .child(
@@ -807,12 +825,12 @@ fn tab_button(
         .border_b_2()
         .map(|d| {
             if selected {
-                d.border_color(rgb(theme::ACCENT))
-                    .text_color(rgb(theme::TEXT))
+                d.border_color(rgb(theme::accent()))
+                    .text_color(rgb(theme::text()))
             } else {
                 d.border_color(gpui::transparent_black())
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|s| s.text_color(rgb(theme::text())))
             }
         })
         .child(label)
@@ -892,7 +910,7 @@ pub(crate) fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> Sta
         .rounded_md()
         .text_sm()
         .cursor_pointer()
-        .bg(rgb(theme::SELECTED))
-        .hover(|s| s.bg(rgb(theme::TRACK)))
+        .bg(rgb(theme::selected()))
+        .hover(|s| s.bg(rgb(theme::track())))
         .child(label)
 }

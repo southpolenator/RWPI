@@ -36,7 +36,9 @@ const COL_SMALL: f32 = 72.;
 
 const KERNEL_COLOR: u32 = theme::SERIES[1];
 const USER_COLOR: u32 = theme::SERIES[0];
-const ESTIMATED_COLOR: u32 = theme::TRACK;
+fn estimated_color() -> u32 {
+    theme::track()
+}
 
 const AVERAGE_TOOLTIP: &str = "Average share of all logical processors' time since the \
                                clear: processor time used, divided by the time measured \
@@ -248,7 +250,7 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
     lines.push(legend(&[
         ("Kernel", KERNEL_COLOR),
         ("User mode", USER_COLOR),
-        ("Exited, not split (estimated)", ESTIMATED_COLOR),
+        ("Exited, not split (estimated)", estimated_color()),
     ]));
     lines
 }
@@ -264,7 +266,7 @@ fn parts(t: &CpuTotals) -> [Part; 3] {
             amount: t.user,
         },
         Part {
-            color: ESTIMATED_COLOR,
+            color: estimated_color(),
             amount: t.estimated,
         },
     ]
@@ -408,7 +410,7 @@ pub(super) fn detail(
                     (t.estimated > 0.).then(|| {
                         seconds(
                             "Exited, not split (estimated)",
-                            ESTIMATED_COLOR,
+                            estimated_color(),
                             t.estimated,
                         )
                     }),

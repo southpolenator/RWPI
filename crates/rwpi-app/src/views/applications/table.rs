@@ -159,13 +159,13 @@ impl TableDelegate for AppsTable {
         header_cell(col_ix, c.right)
             .text_xs()
             .text_color(rgb(if sorted.is_some() {
-                theme::TEXT
+                theme::text()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             }))
             .when_some(c.sort, |d, column| {
                 d.cursor_pointer()
-                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                    .hover(|s| s.text_color(rgb(theme::text())))
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |view, cx| view.sort_by(column, cx));
                     })
@@ -197,7 +197,7 @@ impl TableDelegate for AppsTable {
             .insert(row_ix, row.cells.into_iter().map(Some).collect());
         let view = self.view.clone();
         tr.when(row.dim, |d| d.opacity(EXITED_OPACITY))
-            .when(row.selected, |d| d.bg(rgb(theme::SELECTED)))
+            .when(row.selected, |d| d.bg(rgb(theme::selected())))
             .when_some(row.select, |d, key| {
                 d.cursor_pointer().on_click(move |_, _, cx| {
                     let _ = view.update(cx, |view, cx| view.select(key.clone(), cx));
@@ -230,7 +230,7 @@ impl TableDelegate for AppsTable {
             .justify_center()
             .pt_6()
             .text_sm()
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::text_muted()))
             .child(self.empty)
     }
 }

@@ -19,10 +19,10 @@ impl Render for TextTooltip {
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::PANEL))
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::panel()))
             .text_xs()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(self.0.clone())
     }
 }

@@ -234,7 +234,7 @@ fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
             categories: vec![Category {
                 label: "Free & zeroed",
                 description: "unused pages".into(),
-                color: theme::TRACK,
+                color: theme::track(),
                 bytes: b.free,
                 kind: Kind::Free,
             }],
@@ -264,7 +264,7 @@ impl Render for MemoryView {
                     .into_any_element()
             }
             None => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Collecting memory data…")
                 .into_any_element(),
         };
@@ -342,11 +342,11 @@ fn chart_bands(p: &MemoryUsePoint) -> [(&'static str, Option<u32>, u64); 4] {
     [
         (
             "Hardware reserved",
-            Some(theme::CHROME),
+            Some(theme::chrome()),
             p.hardware_reserved,
         ),
         ("In use", Some(theme::SERIES[0]), p.in_use),
-        ("Cache", Some(theme::TRACK), p.cache),
+        ("Cache", Some(theme::track()), p.cache),
         ("Free", None, p.free),
     ]
 }
@@ -358,9 +358,9 @@ const BAND_ORDER: [usize; 4] = [1, 2, 3, 0];
 fn band_swatch(color: Option<u32>) -> Div {
     match color {
         Some(color) => swatch(color),
-        None => swatch(theme::PANEL)
+        None => swatch(theme::panel())
             .border_1()
-            .border_color(rgb(theme::TEXT_MUTED)),
+            .border_color(rgb(theme::text_muted())),
     }
 }
 
@@ -374,7 +374,7 @@ fn band_entry((label, color, bytes): (&'static str, Option<u32>, u64)) -> Div {
         .whitespace_nowrap()
         .text_xs()
         .child(band_swatch(color).self_center())
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
+        .child(div().text_color(rgb(theme::text_muted())).child(label))
         .child(super::cpu::legend_value(label, format_bytes(bytes)))
 }
 
@@ -414,7 +414,7 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
         .w(px(Y_LABEL_WIDTH))
         .h(px(HISTORY_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = i as f32 / GRID_DIVISIONS as f32;
             let bytes = (max as f64 * f64::from(fraction)) as u64;
@@ -468,7 +468,7 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
                         .bottom_0()
                         .right(px(from_right))
                         .w(px(1.))
-                        .bg(rgb(theme::TEXT)),
+                        .bg(rgb(theme::text())),
                 )
                 .child(chart_tooltip(p, from_right, view.chart_bounds.width()))
         });
@@ -524,12 +524,12 @@ fn chart_tooltip(p: &MemoryUsePoint, from_right: f32, chart_width: Option<Pixels
         .py_1()
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::PANEL))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::panel()))
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(time.with_millis()),
         )
         .children(BAND_ORDER.map(|i| band_entry(chart_bands(p)[i])));
@@ -578,7 +578,7 @@ fn physical_panel(
                     .border_t_1()
                     .border_l_1()
                     .border_r_1()
-                    .border_color(rgb(theme::TEXT_MUTED))
+                    .border_color(rgb(theme::text_muted()))
                     .child(bracket_label(g, total).size_full()),
             )
     }));
@@ -614,7 +614,7 @@ fn physical_panel(
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.85))
                         .when(picker.is_selected(cat.kind), |d| {
-                            d.border_2().border_color(rgb(theme::TEXT))
+                            d.border_2().border_color(rgb(theme::text()))
                         })
                         .tooltip(tooltip::text(tip))
                         .on_click(picker.on_click(cat.kind))
@@ -679,7 +679,7 @@ fn legend_toggle(expanded: bool, cx: &mut Context<MemoryView>) -> Stateful<Div> 
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme::CHROME)))
+        .hover(|s| s.bg(rgb(theme::chrome())))
         .tooltip(tooltip::text(if expanded {
             "Hide legend"
         } else {
@@ -697,7 +697,7 @@ fn legend_toggle(expanded: bool, cx: &mut Context<MemoryView>) -> Stateful<Div> 
                     CHEVRON_RIGHT_ICON
                 })
                 .size(px(12.))
-                .text_color(rgb(theme::TEXT_MUTED)),
+                .text_color(rgb(theme::text_muted())),
         )
 }
 
@@ -720,8 +720,12 @@ fn part(text: impl Into<String>, bold: bool, color: u32) -> Part {
 /// of the segment's colour, its size in bold white, its share tinted. Parts are
 /// dropped while it does not fit: the category first, then the share.
 fn segment_label(category: &'static str, size: String, share: String, bg: u32) -> Canvas<()> {
-    let light = theme::tint(bg, LABEL_TINT);
-    let white = theme::ON_SERIES;
+    // The light palette's neutral segments (free memory) are too light for white.
+    let (light, white) = if theme::is_light(bg) {
+        (theme::text_muted(), theme::text())
+    } else {
+        (theme::tint(bg, LABEL_TINT), theme::ON_SERIES)
+    };
     fitted_label(
         vec![
             vec![
@@ -742,19 +746,19 @@ fn segment_label(category: &'static str, size: String, share: String, bg: u32) -
 /// room for that, nothing.
 fn bracket_label(g: &Group, total: u64) -> Canvas<()> {
     let mut full = vec![
-        part(g.label, true, theme::TEXT),
-        part(format_bytes(g.bytes()), true, theme::TEXT),
+        part(g.label, true, theme::text()),
+        part(format_bytes(g.bytes()), true, theme::text()),
         part(
             format!("({:.1}%)", pct(g.bytes(), total)),
             false,
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         ),
     ];
     if !g.description.is_empty() {
         full.push(part(
             format!("– {}", g.description),
             false,
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         ));
     }
     let candidates = (1..=full.len())
@@ -851,11 +855,13 @@ fn legend_entry(cat: &Category, picker: &Picker) -> Stateful<Div> {
         .rounded_md()
         .cursor_pointer()
         .whitespace_nowrap()
-        .hover(|s| s.bg(rgb(theme::CHROME)))
-        .when(picker.is_selected(cat.kind), |d| d.bg(rgb(theme::SELECTED)))
+        .hover(|s| s.bg(rgb(theme::chrome())))
+        .when(picker.is_selected(cat.kind), |d| {
+            d.bg(rgb(theme::selected()))
+        })
         .on_click(picker.on_click(cat.kind))
         .child(swatch(cat.color))
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(cat.label))
+        .child(div().text_color(rgb(theme::text_muted())).child(cat.label))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -911,7 +917,7 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64) -> Div {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::text_muted()))
                                     .child(label),
                             )
                             .child(div().flex_none().child(format_bytes(bytes)))
@@ -1084,9 +1090,9 @@ fn compression_details(c: &MemoryCounters) -> Div {
             .flex()
             .justify_between()
             .text_xs()
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::text_muted()))
             .child(left)
-            .child(div().text_color(rgb(theme::TEXT)).child(right))
+            .child(div().text_color(rgb(theme::text())).child(right))
     };
 
     details
@@ -1097,22 +1103,22 @@ fn compression_details(c: &MemoryCounters) -> Div {
                 .child(figure(
                     "Data held in RAM",
                     format!("≈{}", format_bytes(in_ram.data)),
-                    theme::TEXT,
+                    theme::text(),
                 ))
                 .child(figure(
                     "RAM used",
                     format_bytes(c.compression_store),
-                    theme::TEXT,
+                    theme::text(),
                 ))
                 .child(figure(
                     "Saved",
                     format!("≈{}", format_bytes(in_ram.saved)),
-                    theme::GOOD,
+                    theme::good(),
                 ))
                 .child(figure(
                     "Ratio",
                     format!("{:.1} : 1", in_ram.ratio),
-                    theme::TEXT,
+                    theme::text(),
                 )),
         )
         .child(
@@ -1135,7 +1141,7 @@ fn compression_details(c: &MemoryCounters) -> Div {
                 ))
                 .child(bar(vec![
                     (in_ram_part, color, 1.0),
-                    (not_in_ram, theme::TRACK, 1.0),
+                    (not_in_ram, theme::track(), 1.0),
                 ])),
         )
         .child(muted(
@@ -1186,13 +1192,17 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
             "Memory promised to programs (RAM + page file)"
         }))
         .child(
-            div().h(px(6.)).rounded(px(3.)).bg(rgb(theme::TRACK)).child(
-                div()
-                    .h_full()
-                    .w(relative(fraction))
-                    .rounded(px(3.))
-                    .bg(rgb(theme::SERIES[6])),
-            ),
+            div()
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(rgb(theme::track()))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fraction))
+                        .rounded(px(3.))
+                        .bg(rgb(theme::SERIES[6])),
+                ),
         )
         .child(kv("Committed", format_bytes(c.commit_total)))
         .child(kv("Limit", format_bytes(c.commit_limit)))

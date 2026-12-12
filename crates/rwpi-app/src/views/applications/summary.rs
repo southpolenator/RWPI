@@ -611,7 +611,7 @@ pub(super) fn page_link(
     div()
         .id(label)
         .text_sm()
-        .text_color(gpui::rgb(theme::ACCENT))
+        .text_color(gpui::rgb(theme::accent()))
         .cursor_pointer()
         .hover(|s| s.underline())
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowPage(page))))

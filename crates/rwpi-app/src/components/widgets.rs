@@ -11,9 +11,9 @@ pub fn panel() -> Div {
         .gap_3()
         .p_4()
         .rounded_lg()
-        .bg(rgb(theme::PANEL))
+        .bg(rgb(theme::panel()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
 }
 
 pub fn heading(text: impl Into<SharedString>) -> Div {
@@ -26,7 +26,7 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div()
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .child(text.into())
 }
 
@@ -35,7 +35,7 @@ pub fn kv(key: &'static str, value: String) -> Div {
         .flex()
         .justify_between()
         .text_sm()
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(key))
+        .child(div().text_color(rgb(theme::text_muted())).child(key))
         .child(value)
 }
 

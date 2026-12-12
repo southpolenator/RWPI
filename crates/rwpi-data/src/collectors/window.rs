@@ -5,8 +5,11 @@
 //! runs. The window is therefore subclassed: after GPUI's own handling of
 //! `WM_GETMINMAXINFO`, the subclass sets the minimum tracking size from the
 //! latest [`set_min_client_size`].
+//!
+//! Its title bar is Windows' own, which GPUI draws dark or light as Windows' app
+//! mode is; [`set_dark_title_bar`] makes it follow the app's theme instead.
 
-pub use imp::set_min_client_size;
+pub use imp::{set_dark_title_bar, set_min_client_size};
 
 #[cfg(windows)]
 mod imp {
@@ -15,6 +18,7 @@ mod imp {
     use anyhow::Context;
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -63,6 +67,31 @@ mod imp {
             }
         };
         grow_to_minimum(hwnd, min)
+    }
+
+    /// Draws the main window's (GPUI's window created on this thread) title bar
+    /// dark or light.
+    ///
+    /// GPUI sets it from Windows' app mode when the window opens and when that
+    /// mode changes, after notifying the app: call this on the UI thread, later
+    /// than that notification (from a spawned task), to have the last word.
+    pub fn set_dark_title_bar(dark: bool) -> anyhow::Result<()> {
+        let hwnd = match WINDOW.get() {
+            Some(hwnd) => HWND(hwnd as *mut _),
+            None => gpui_window().context("the main window was not found")?,
+        };
+        let value = BOOL::from(dark);
+        // SAFETY: `hwnd` is a live window of this thread; the attribute takes a
+        // BOOL, passed by pointer with its size, which outlives the call.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const value).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        }
+        .context("DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)")
     }
 
     /// Enlarges `hwnd` to a client area of at least `min`, keeping its position.
@@ -179,6 +208,10 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn set_min_client_size(_width: u32, _height: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn set_dark_title_bar(_dark: bool) -> anyhow::Result<()> {
         Ok(())
     }
 }

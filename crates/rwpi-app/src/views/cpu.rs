@@ -235,7 +235,7 @@ pub(super) fn marker(from_right: f32) -> Div {
         .bottom_0()
         .right(px(from_right))
         .w(px(1.))
-        .bg(rgb(theme::TEXT))
+        .bg(rgb(theme::text()))
 }
 
 /// How far `p` is drawn from the right edge of a chart ending at `latest`.
@@ -258,13 +258,13 @@ pub(super) fn tooltip_box(at: Instant, title: Option<String>, entries: Vec<Div>)
         .py_1()
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::PANEL))
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::panel()))
         .child(
             div()
                 .text_xs()
                 .whitespace_nowrap()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(heading),
         )
         .children(entries)
@@ -300,7 +300,7 @@ impl Render for CpuView {
                 )
                 .into_any_element(),
             None => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Collecting processor data…")
                 .into_any_element(),
         };
@@ -380,7 +380,7 @@ pub(super) fn legend_entry(label: &'static str, key: Option<Div>, value: String)
         .whitespace_nowrap()
         .text_xs()
         .children(key.map(|key| key.self_center()))
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
+        .child(div().text_color(rgb(theme::text_muted())).child(label))
         .child(legend_value(label, value))
 }
 
@@ -498,7 +498,7 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = i as f32 / GRID_DIVISIONS as f32;
             div()
@@ -538,7 +538,7 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
             line_overlay(
                 speed_runs(&frame.history, frame.speeds, None, |p| p.mhz),
                 SPEED_COLOR,
-                theme::PANEL,
+                theme::panel(),
                 CHART_PER_PX,
             )
             .absolute()
@@ -669,7 +669,7 @@ fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>
                         point.processors.get(i)?.mhz.map(f64::from)
                     }),
                     SPEED_COLOR,
-                    theme::CHROME,
+                    theme::chrome(),
                     CHART_PER_PX,
                 )
                 .absolute()
@@ -758,7 +758,7 @@ fn socket_label(index: usize, name: Option<&str>) -> Div {
 
 /// A horizontal line above a group, setting it apart from the one before.
 pub(super) fn separated(group: Div) -> Div {
-    group.pt_3().border_t_1().border_color(rgb(theme::BORDER))
+    group.pt_3().border_t_1().border_color(rgb(theme::border()))
 }
 
 /// A logical processor's tile: label and load, `chart`, core class and speed.
@@ -776,8 +776,8 @@ fn processor_tile(
         div()
             .px_1()
             .rounded_sm()
-            .bg(rgb(theme::TRACK))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::track()))
+            .text_color(rgb(theme::text()))
             .child(tag)
     });
     div()
@@ -787,9 +787,9 @@ fn processor_tile(
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::CHROME))
+        .bg(rgb(theme::chrome()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .id(("cpu-tile-head", index))
@@ -804,7 +804,7 @@ fn processor_tile(
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(label),
                 )
                 .child(
@@ -826,7 +826,7 @@ fn processor_tile(
                 .child(div().flex_1())
                 .children(mhz.map(|mhz| {
                     div()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format_mhz(mhz))
                 })),
         )
@@ -840,7 +840,11 @@ pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedStri
         .justify_between()
         .gap_4()
         .text_sm()
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label.into()))
+        .child(
+            div()
+                .text_color(rgb(theme::text_muted()))
+                .child(label.into()),
+        )
         .child(value.into())
 }
 

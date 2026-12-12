@@ -176,7 +176,7 @@ impl Render for BluetoothView {
                 .child(radio_panel(&frame, &usage))
                 .into_any_element(),
             None => div()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Collecting Bluetooth data…")
                 .into_any_element(),
         };
@@ -300,7 +300,7 @@ fn traffic_panel(
         .w(px(Y_LABEL_WIDTH))
         .h(px(CHART_HEIGHT))
         .text_xs()
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .children((0..=GRID_DIVISIONS).map(|i| {
             let fraction = i as f64 / f64::from(GRID_DIVISIONS);
             div()
@@ -476,8 +476,8 @@ fn device_tile(
     let badge = div()
         .px_1()
         .rounded_sm()
-        .bg(rgb(theme::TRACK))
-        .text_color(rgb(theme::TEXT))
+        .bg(rgb(theme::track()))
+        .text_color(rgb(theme::text()))
         .child(transports(d));
     div()
         .w(px(TILE_WIDTH))
@@ -486,9 +486,9 @@ fn device_tile(
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::CHROME))
+        .bg(rgb(theme::chrome()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .id(("bluetooth-tile-head", index))
@@ -503,7 +503,7 @@ fn device_tile(
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(d.name.to_string()),
                 )
                 .child(
@@ -529,7 +529,7 @@ fn device_tile(
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(kind)
                 })),
         )
