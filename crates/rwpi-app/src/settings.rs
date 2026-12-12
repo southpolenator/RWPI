@@ -37,6 +37,8 @@ const POWER_UPDATE_KEY: &str = "power_update";
 const TOOLBAR_POSITION_KEY: &str = "toolbar_position";
 const TOOLBAR_BUTTONS_KEY: &str = "toolbar_buttons";
 const TOOLBAR_USAGE_KEY: &str = "toolbar_usage";
+const METER_COLOR_KEY: &str = "toolbar_meter_color";
+const OUTLINE_KEY: &str = "toolbar_figure_outline";
 const THEME_KEY: &str = "theme";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
@@ -382,6 +384,59 @@ impl Choice for ToolbarUsage {
     }
 }
 
+/// What colour a tab's meter fills with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterColor {
+    /// The theme's blue, whatever the figure.
+    Accent,
+    /// From green through yellow and orange to red as the meter fills
+    /// (`theme::meter_color`); the whole fill takes one colour.
+    Usage,
+}
+
+impl Choice for MeterColor {
+    const ALL: &'static [Self] = &[Self::Accent, Self::Usage];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Accent => "accent",
+            Self::Usage => "usage",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accent => "Blue",
+            Self::Usage => "By usage",
+        }
+    }
+}
+
+/// Whether a tab's figure is outlined, to stand out on any meter colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FigureOutline {
+    Off,
+    On,
+}
+
+impl Choice for FigureOutline {
+    const ALL: &'static [Self] = &[Self::Off, Self::On];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::On => "On",
+        }
+    }
+}
+
 /// Which palette the app is drawn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -453,6 +508,8 @@ pub struct Settings {
     pub toolbar_position: ToolbarPosition,
     pub toolbar_buttons: ToolbarButtons,
     pub toolbar_usage: ToolbarUsage,
+    pub meter_color: MeterColor,
+    pub figure_outline: FigureOutline,
     pub theme: ThemeChoice,
 }
 
@@ -481,6 +538,8 @@ impl Default for Settings {
             toolbar_position: ToolbarPosition::Top,
             toolbar_buttons: ToolbarButtons::ShortText,
             toolbar_usage: ToolbarUsage::NextLine,
+            meter_color: MeterColor::Usage,
+            figure_outline: FigureOutline::Off,
             theme: ThemeChoice::System,
         }
     }
@@ -562,6 +621,8 @@ impl Settings {
                 (TOOLBAR_POSITION_KEY, _) => parse_into(&mut settings.toolbar_position, value),
                 (TOOLBAR_BUTTONS_KEY, _) => parse_into(&mut settings.toolbar_buttons, value),
                 (TOOLBAR_USAGE_KEY, _) => parse_into(&mut settings.toolbar_usage, value),
+                (METER_COLOR_KEY, _) => parse_into(&mut settings.meter_color, value),
+                (OUTLINE_KEY, _) => parse_into(&mut settings.figure_outline, value),
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 _ => {}
             }
@@ -595,6 +656,8 @@ impl Settings {
              {TOOLBAR_POSITION_KEY} = {}\n\
              {TOOLBAR_BUTTONS_KEY} = {}\n\
              {TOOLBAR_USAGE_KEY} = {}\n\
+             {METER_COLOR_KEY} = {}\n\
+             {OUTLINE_KEY} = {}\n\
              {THEME_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
@@ -620,6 +683,8 @@ impl Settings {
             self.toolbar_position.key(),
             self.toolbar_buttons.key(),
             self.toolbar_usage.key(),
+            self.meter_color.key(),
+            self.figure_outline.key(),
             self.theme.key(),
         )
     }
@@ -670,6 +735,8 @@ mod tests {
             toolbar_position: ToolbarPosition::Right,
             toolbar_buttons: ToolbarButtons::TextBelow,
             toolbar_usage: ToolbarUsage::Background,
+            meter_color: MeterColor::Accent,
+            figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
@@ -713,6 +780,8 @@ mod tests {
         check::<ToolbarButtons>();
         check::<ToolbarUsage>();
         check::<ThemeChoice>();
+        check::<MeterColor>();
+        check::<FigureOutline>();
     }
 
     #[test]

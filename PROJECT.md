@@ -229,7 +229,14 @@ CPU tab's total load are the same readings.
   the administrator indicator follows); **usage** (the live figure) on the same
   line (as above), on a line of its own under the name (default; the meter
   fills from the left), as the tab's background only (the meter fills the
-  whole tab from the bottom, the figure in the tooltip), or off. When
+  whole tab from the bottom, the figure in the tooltip), or off. The
+  **meter colour** is by usage (default: one colour for the whole fill, mixed
+  between stops from green at 0 % through yellow at 50 % and orange at 75 % to
+  red at 100 %, `theme::meter_color`; deep in Dark under white text, pastel in
+  Light under dark text, `theme::tests` check the contrast) or the theme's
+  blue; the **figure outline** (off by default) draws the figure over its meter
+  with a 1 px outline in the opposite of the text colour (eight offset copies:
+  GPUI has no text stroke). When
   the tabs do not fit, they scroll (Shift+wheel on a horizontal toolbar) and the
   administrator indicator and Settings stay in view.
 - **Minimum window size** (`window_size.rs`): the toolbar's minimum along it is

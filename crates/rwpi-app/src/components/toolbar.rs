@@ -11,7 +11,9 @@ use gpui::{
 use crate::{
     assets::{KIND_SERVICE_ICON, SHIELD_ICON},
     components::tooltip,
-    settings::{Settings, ToolbarButtons, ToolbarPosition, ToolbarUsage},
+    settings::{
+        FigureOutline, MeterColor, Settings, ToolbarButtons, ToolbarPosition, ToolbarUsage,
+    },
     theme,
 };
 
@@ -34,6 +36,8 @@ pub struct Layout {
     pub position: ToolbarPosition,
     pub buttons: ToolbarButtons,
     pub usage: ToolbarUsage,
+    pub meter_color: MeterColor,
+    pub outline: FigureOutline,
 }
 
 impl Layout {
@@ -42,6 +46,8 @@ impl Layout {
             position: settings.toolbar_position,
             buttons: settings.toolbar_buttons,
             usage: settings.toolbar_usage,
+            meter_color: settings.meter_color,
+            outline: settings.figure_outline,
         }
     }
 
@@ -58,6 +64,14 @@ impl Layout {
         match self.usage {
             ToolbarUsage::NextLine => main + FIGURE_LINE_HEIGHT,
             _ => main,
+        }
+    }
+
+    /// Colour of a meter filled to `share`.
+    fn meter_fill(self, share: f32) -> u32 {
+        match self.meter_color {
+            MeterColor::Accent => theme::tab_meter(),
+            MeterColor::Usage => theme::meter_color(share),
         }
     }
 
@@ -222,7 +236,7 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
             ToolbarButtons::TextBelow | ToolbarButtons::IconOnly => d.px_2(),
         })
         .child(content.flex_1())
-        .children(same_line.map(same_line_figure));
+        .children(same_line.map(|figure| same_line_figure(figure, layout)));
 
     div()
         .id(id)
@@ -264,12 +278,12 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
                     .right_0()
                     .bottom_0()
                     .h(relative(meter))
-                    .bg(rgb(theme::tab_meter()))
+                    .bg(rgb(layout.meter_fill(meter)))
             }))
         })
         .child(main)
         .when(layout.usage == ToolbarUsage::NextLine, |d| {
-            d.child(next_line_figure(next_line))
+            d.child(next_line_figure(next_line, layout))
         })
         .when_some(tip, |d, tip| d.tooltip(tooltip::text(tip)))
 }
@@ -277,7 +291,8 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
 /// The figure after the name, spanning the tab's height, so its meter rises from
 /// the tab's bottom; the text is centred over it. The text is `TEXT`, not muted,
 /// to stay readable on a filled meter.
-fn same_line_figure(figure: TabFigure) -> Div {
+fn same_line_figure(figure: TabFigure, layout: Layout) -> Div {
+    let meter = figure.meter.clamp(0., 1.);
     div()
         .relative()
         .flex_none()
@@ -295,15 +310,15 @@ fn same_line_figure(figure: TabFigure) -> Div {
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .h(relative(figure.meter.clamp(0., 1.)))
-                .bg(rgb(theme::tab_meter())),
+                .h(relative(meter))
+                .bg(rgb(layout.meter_fill(meter))),
         )
-        .child(div().relative().child(figure.text))
+        .child(figure_text(figure.text, layout.outline))
 }
 
 /// The figure on a line of its own under the name, over a meter filling from the
 /// left. Tabs without a figure keep the line empty, so all tabs line up.
-fn next_line_figure(figure: Option<TabFigure>) -> Div {
+fn next_line_figure(figure: Option<TabFigure>, layout: Layout) -> Div {
     div()
         .flex_none()
         .h(px(FIGURE_LINE_HEIGHT))
@@ -311,6 +326,7 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
         .pb_0p5()
         .flex()
         .children(figure.map(|figure| {
+            let meter = figure.meter.clamp(0., 1.);
             div()
                 .relative()
                 .flex_1()
@@ -328,11 +344,42 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(relative(figure.meter.clamp(0., 1.)))
-                        .bg(rgb(theme::tab_meter())),
+                        .w(relative(meter))
+                        .bg(rgb(layout.meter_fill(meter))),
                 )
-                .child(div().relative().child(figure.text))
+                .child(figure_text(figure.text, layout.outline))
         }))
+}
+
+/// A figure over its meter, outlined if asked: GPUI has no text stroke, so the
+/// outline is the text drawn in `theme::text_outline` one pixel off in each of
+/// eight directions, behind it.
+fn figure_text(text: String, outline: FigureOutline) -> Div {
+    const OFFSETS: [(f32, f32); 8] = [
+        (-1., -1.),
+        (0., -1.),
+        (1., -1.),
+        (-1., 0.),
+        (1., 0.),
+        (-1., 1.),
+        (0., 1.),
+        (1., 1.),
+    ];
+    let copies = match outline {
+        FigureOutline::On => &OFFSETS[..],
+        FigureOutline::Off => &[],
+    };
+    div()
+        .relative()
+        .children(copies.iter().map(|&(x, y)| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .text_color(rgb(theme::text_outline()))
+                .child(text.clone())
+        }))
+        .child(div().relative().child(text))
 }
 
 /// An icon-only toolbar button, named by its tooltip. The caller adds `on_click`.
@@ -422,6 +469,8 @@ mod tests {
             position: ToolbarPosition::Top,
             buttons,
             usage,
+            meter_color: MeterColor::Usage,
+            outline: FigureOutline::Off,
         }
     }
 

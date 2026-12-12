@@ -45,6 +45,10 @@ struct Palette {
     good: u32,
     bad: u32,
     warning: u32,
+    /// Colours of a tab's meter by its fill (`meter_color`), at rising shares.
+    meter_stops: [(f32, u32); 4],
+    /// Outline around text on a meter: the opposite of `text`.
+    outline: u32,
 }
 
 /// Task Manager's dark look (Windows 11): near-black neutral greys without a
@@ -66,6 +70,14 @@ const DARK: Palette = Palette {
     good: 0x40c463,
     bad: 0xe5484d,
     warning: 0xe5a50a,
+    // Deep enough for white `text` (>= 4.5:1) all the way.
+    meter_stops: [
+        (0.0, 0x217a3c),  // green
+        (0.5, 0x8a6d00),  // amber
+        (0.75, 0xb04a16), // orange
+        (1.0, 0xb3262d),  // red
+    ],
+    outline: 0x000000,
 };
 
 /// Windows 11's light look: white panels on light grey, near-black text, the
@@ -88,6 +100,14 @@ const LIGHT: Palette = Palette {
     good: 0x0f7b0f,
     bad: 0xc42b1c,
     warning: 0x9d5d00,
+    // Light enough for near-black `text` (>= 7:1) all the way.
+    meter_stops: [
+        (0.0, 0xa6e0b4),  // green
+        (0.5, 0xf3d77a),  // yellow
+        (0.75, 0xf7b27f), // orange
+        (1.0, 0xf29a96),  // red
+    ],
+    outline: 0xffffff,
 };
 
 /// The applied mode: 0 none yet, else `Mode as u8 + 1`.
@@ -160,6 +180,41 @@ pub fn bad() -> u32 {
 /// Calls attention without alarm: running on battery, figures that are lower bounds.
 pub fn warning() -> u32 {
     palette().warning
+}
+
+/// Colour of a tab's meter filled to `share` (0 to 1) when it is coloured by
+/// usage: green when idle, through yellow and orange, red when full; between
+/// two stops, mixed in proportion. The whole fill takes this one colour.
+pub fn meter_color(share: f32) -> u32 {
+    palette().meter_color(share)
+}
+
+impl Palette {
+    fn meter_color(&self, share: f32) -> u32 {
+        let stops = &self.meter_stops;
+        let share = share.clamp(0., 1.);
+        let upper = stops
+            .iter()
+            .position(|&(at, _)| at >= share)
+            .unwrap_or(stops.len() - 1)
+            .max(1);
+        let ((from, a), (to, b)) = (stops[upper - 1], stops[upper]);
+        mix(a, b, (share - from) / (to - from))
+    }
+}
+
+/// Outline drawn around text on a meter, so it stands out on any fill.
+pub fn text_outline() -> u32 {
+    palette().outline
+}
+
+/// `a` and `b` mixed: `amount` 0 gives `a`, 1 gives `b`.
+fn mix(a: u32, b: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (a, b) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
+        ((a + (b - a) * amount.clamp(0., 1.)).round() as u32).min(255) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 /// Draws the app with `mode`'s palette from the next frame on: dresses
@@ -331,6 +386,23 @@ mod tests {
         for p in [&DARK, &LIGHT] {
             assert_eq!(is_light(p.track), std::ptr::eq(p, &LIGHT));
         }
+    }
+
+    #[test]
+    fn usage_meter_runs_through_its_stops_with_legible_text() {
+        for p in [&DARK, &LIGHT] {
+            let min = if std::ptr::eq(p, &DARK) { 4.5 } else { 7. };
+            for i in 0..=100 {
+                let share = i as f32 / 100.;
+                let c = p.meter_color(share);
+                assert!(contrast(p.text, c) >= min, "text on {c:06x} at {share}");
+            }
+            assert!(contrast(p.outline, p.text) >= 15.);
+        }
+        assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
+        assert_eq!(DARK.meter_color(-1.), DARK.meter_stops[0].1);
+        assert_eq!(DARK.meter_color(0.5), DARK.meter_stops[1].1);
+        assert_eq!(DARK.meter_color(2.), DARK.meter_stops[3].1);
     }
 
     #[test]

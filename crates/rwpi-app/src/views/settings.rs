@@ -183,7 +183,7 @@ impl SettingsDialog {
                         .child(self.uncertainty_section(cx)),
                     format!(
                         "Defaults: theme as system; toolbar at the top, icon + short text, usage \
-                         on the next line; marks on, {}% and {} MiB.",
+                         on the next line, meters by usage, no outline; marks on, {}% and {} MiB.",
                         marks.fraction * 100.,
                         marks.min_bytes / MIB
                     ),
@@ -628,11 +628,28 @@ impl SettingsDialog {
                     s.toolbar_usage = v
                 }),
             ))
+            .child(row(
+                "Meter color",
+                self.choices(cx, "toolbar-meter-color", settings.meter_color, |s, v| {
+                    s.meter_color = v
+                }),
+            ))
+            .child(row(
+                "Figure outline",
+                self.choices(
+                    cx,
+                    "toolbar-figure-outline",
+                    settings.figure_outline,
+                    |s, v| s.figure_outline = v,
+                ),
+            ))
             .child(muted(
                 "Usage is the live figure on the CPU, RAM, Network, Disk, GPU, NPU, \
                  Bluetooth and Power tabs. \"Background\" shows it only as a meter filling \
-                 the tab, with the figure in the tab's tooltip. Short text and icons alone \
-                 leave the full name in the tooltip.",
+                 the tab, with the figure in the tab's tooltip. \"By usage\" colours a meter from \
+                 green when idle through yellow and orange to red when full; the outline sets \
+                 the figure apart from any meter colour. Short text and icons alone leave the \
+                 full name in the tooltip.",
             ))
     }
 
