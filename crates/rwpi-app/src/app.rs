@@ -2,9 +2,11 @@
 
 use gpui::{
     deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, DisplayId,
-    Div, Entity, Focusable, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Entity, Focusable, Pixels, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
+
+use gpui_component::Root;
 
 use rwpi_data::collectors::elevation::{
     self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
@@ -19,12 +21,9 @@ use crate::{
         Assets, APPLICATIONS_ICON, BLUETOOTH_ICON, CPU_ICON, DISK_ICON, GPU_ICON, MEMORY_ICON,
         NETWORK_ICON, NPU_ICON, OVERVIEW_ICON, POWER_ICON, SETTINGS_ICON,
     },
-    components::{
-        toolbar::{
-            admin_indicator, area_tab, controls, icon_button, place_views, spacer, strip_thickness,
-            tab_list, toolbar, view_strip, views_group, AreaTab, Layout, TabFigure,
-        },
-        widgets::segment,
+    components::toolbar::{
+        admin_indicator, area_tab, controls, icon_button, spacer, tab_list, toolbar, AreaTab,
+        Layout, TabFigure,
     },
     provider::{DataProvider, Present},
     restore::{Placement, Restore},
@@ -46,12 +45,10 @@ use crate::{
         settings::{Dismissed, SettingsDialog},
         MinSize,
     },
-    window_size::{MinWindowSize, ViewNeed},
+    window_size::MinWindowSize,
 };
 
 const WINDOW_TITLE: &str = "Windows Performance Insights";
-/// How long the views pop-up stays after the mouse leaves its tab and itself.
-const MENU_CLOSE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// How long a restarting instance waits for the elevated copy's window before it
 /// exits anyway.
@@ -111,10 +108,12 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                     ),
                 },
             };
+            gpui_component::init(cx);
+            theme::init_components(cx);
             cx.set_global(Settings::load());
             DataProvider::init(cx);
             let screen = restore.screen.as_deref().and_then(Screen::from_id);
-            let opened = cx.open_window(
+            let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     display_id,
@@ -124,17 +123,25 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| RootView::new(screen, slot, window, cx)),
+                move |window, cx| {
+                    let view = cx.new(|cx| RootView::new(screen, slot, window, cx));
+                    // gpui-component's root hosts its pop-ups (menus, selects).
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
             );
-            if let Err(e) = opened {
-                tracing::error!("failed to open main window: {e:#}");
-                cx.quit();
-                return;
-            }
-            // `App::activate` does nothing on Windows. An elevated restart was
-            // started by the UAC service, so Windows does not raise its window by
-            // itself; the previous instance allowed it to take the foreground.
-            elevation::bring_own_window_to_front();
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    tracing::error!("failed to open main window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                // `App::activate` does nothing on Windows. An elevated restart
+                // was started by the UAC service, so Windows does not raise its
+                // window by itself; the previous instance allowed it to take the
+                // foreground.
+                elevation::bring_own_window_to_front();
+            })
+            .detach();
         });
     handoff.take()
 }
@@ -367,27 +374,6 @@ impl Screen {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Screen::Overview => "Overview",
-            Screen::Cpu => "CPU",
-            Screen::Memory => "RAM",
-            Screen::Network => "Network",
-            Screen::Disk => "Disk",
-            Screen::Gpu => "GPU",
-            Screen::Npu => "NPU",
-            Screen::Bluetooth => "Bluetooth",
-            Screen::Power => "Power",
-            Screen::ApplicationsSummary => "Summary",
-            Screen::ApplicationsCpu => "CPU",
-            Screen::ApplicationsMemory => "Memory",
-            Screen::ApplicationsNetwork => "Network",
-            Screen::ApplicationsDisk => "Disk",
-            Screen::ApplicationsGpu => "GPU",
-            Screen::ApplicationsNpu => "NPU",
-        }
-    }
-
     const ALL: [Screen; 16] = [
         Screen::Overview,
         Screen::Cpu,
@@ -452,12 +438,6 @@ struct RootView {
     /// Last screen shown in each area with drill-down views, opened when the
     /// area's tab is clicked.
     last_screens: Vec<Screen>,
-    /// Area tab under the mouse.
-    hovered_area: Option<Area>,
-    /// The area whose view menu is showing (or was last), and whether the mouse is
-    /// over that menu. The menu stays open while the mouse is over the tab or menu.
-    menu_area: Option<Area>,
-    menu_hovered: bool,
     overview: Entity<OverviewView>,
     cpu: Entity<CpuView>,
     memory: Entity<MemoryView>,
@@ -521,7 +501,7 @@ impl RootView {
         // The toolbar follows Settings › Display › Toolbar.
         cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         let present = Present::of(cx);
-        let applications = cx.new(ApplicationsView::new);
+        let applications = cx.new(|cx| ApplicationsView::new(window, cx));
         cx.subscribe_in(
             &applications,
             window,
@@ -549,9 +529,6 @@ impl RootView {
         let mut this = Self {
             screen: Screen::Overview,
             last_screens: Vec::new(),
-            hovered_area: None,
-            menu_area: None,
-            menu_hovered: false,
             overview: cx.new(|_| OverviewView::new()),
             cpu: cx.new(CpuView::new),
             memory: cx.new(MemoryView::new),
@@ -582,7 +559,6 @@ impl RootView {
             self.last_screens.retain(|s| s.area() != screen.area());
             self.last_screens.push(screen);
         }
-        self.close_menu();
         // Sample only what is visible: the working-set scan is expensive, and any
         // periodic wake-up costs battery.
         self.applications
@@ -609,17 +585,6 @@ impl RootView {
             .find(|s| s.area() == area)
             .unwrap_or_else(|| area.default_screen());
         self.show(screen, cx);
-    }
-
-    fn close_menu(&mut self) {
-        self.menu_area = None;
-        self.hovered_area = None;
-        self.menu_hovered = false;
-    }
-
-    /// Area whose views pop-up is showing. It is closed by `schedule_menu_close`.
-    fn open_menu(&self) -> Option<Area> {
-        self.menu_area.filter(|&area| area != self.screen.area())
     }
 
     fn active_view(&self) -> AnyElement {
@@ -765,7 +730,6 @@ impl RootView {
         .detach();
         prompt.read(cx).focus_handle(cx).focus(window, cx);
         self.service_update = Some(prompt);
-        self.close_menu();
         cx.notify();
     }
 
@@ -782,23 +746,7 @@ impl RootView {
         // Focused so that Escape reaches it.
         dialog.read(cx).focus_handle(cx).focus(window, cx);
         self.settings = Some(dialog);
-        self.close_menu();
         cx.notify();
-    }
-
-    /// Closes the pop-up shortly after the mouse left both the tab and the pop-up,
-    /// so crossing the toolbar's border between them does not close it.
-    fn schedule_menu_close(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MENU_CLOSE_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.menu_hovered && this.hovered_area != this.menu_area {
-                    this.menu_area = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     /// A live figure shown on an area's tab: the CPU tab's total load, the RAM
@@ -885,130 +833,45 @@ impl RootView {
         }
     }
 
-    /// Area tab. Next to the shown area's tab sit its views (the strip); hovering
-    /// another area's tab pops up that area's views in the same place.
+    /// Area tab; an area with several views (Applications) shows them in its
+    /// page.
     fn tab(&self, area: Area, layout: Layout, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.screen.area() == area;
-        let open = self.open_menu() == Some(area);
-        let views = if shown && !area.screens().is_empty() {
-            Some(self.views_row(area, layout, false, cx))
-        } else if open {
-            Some(self.views_row(area, layout, true, cx))
-        } else {
-            None
-        };
         let tab = AreaTab {
             icon: area.icon(),
             label: area.label(),
             short_label: area.short_label(),
             figure: self.figure(area, cx),
-            selected: shown,
-            open,
-            has_views: !area.screens().is_empty(),
+            selected: self.screen.area() == area,
         };
         area_tab(area.label(), layout, tab)
             .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered_area = Some(area);
-                    // The shown area's views are already in the strip.
-                    if !area.screens().is_empty() && area != this.screen.area() {
-                        this.menu_area = Some(area);
-                    }
-                } else if this.hovered_area == Some(area) {
-                    this.hovered_area = None;
-                    this.schedule_menu_close(cx);
-                }
-                cx.notify();
-            }))
-            .when_some(views, |tab, views| {
-                tab.child(place_views(
-                    layout.position,
-                    views,
-                    if open { 2 } else { 1 },
-                ))
-            })
             .into_any_element()
     }
 
-    /// `area`'s views; `popup` adds the pop-up frame and hover tracking.
-    fn views_row(
-        &self,
-        area: Area,
-        layout: Layout,
-        popup: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        views_group(
-            if popup { "views-popup" } else { "views" },
-            layout.position,
-            popup,
-        )
-        .when(popup, |d| {
-            d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.menu_hovered = *hovered;
-                if !*hovered {
-                    this.schedule_menu_close(cx);
-                }
-                cx.notify();
-            }))
-        })
-        .children(self.view_buttons(area, if popup { "popup-view" } else { "view" }, cx))
-    }
-
-    /// Buttons for `area`'s views, as shown in the strip and the hover pop-up.
-    fn view_buttons(
-        &self,
-        area: Area,
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Vec<impl IntoElement> {
-        area.screens()
-            .iter()
-            .filter(|s| s.shown(self.present))
-            .map(|&screen| {
-                segment((id, screen as usize), screen.label(), screen == self.screen)
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(screen, cx)))
-            })
-            .collect()
-    }
-
-    /// What each screen shown on this machine needs of the window.
-    fn view_needs(&self, cx: &App) -> Vec<ViewNeed> {
+    /// The smallest page each screen shown on this machine can be drawn on.
+    fn view_needs(&self, cx: &App) -> Vec<Size<Pixels>> {
         Screen::ALL
             .into_iter()
             .filter(|s| s.shown(self.present))
-            .map(|screen| {
-                let page = match screen {
-                    Screen::Overview => self.overview.read(cx).min_size(cx),
-                    Screen::Cpu => self.cpu.read(cx).min_size(cx),
-                    Screen::Memory => self.memory.read(cx).min_size(cx),
-                    Screen::Network => self.network.read(cx).min_size(cx),
-                    Screen::Disk => self.disk.read(cx).min_size(cx),
-                    Screen::Gpu => self.gpu.read(cx).min_size(cx),
-                    Screen::Npu => self.npu.read(cx).min_size(cx),
-                    Screen::Bluetooth => self.bluetooth.read(cx).min_size(cx),
-                    Screen::Power => self.power.read(cx).min_size(cx),
-                    Screen::ApplicationsSummary
-                    | Screen::ApplicationsCpu
-                    | Screen::ApplicationsMemory
-                    | Screen::ApplicationsNetwork
-                    | Screen::ApplicationsDisk
-                    | Screen::ApplicationsGpu
-                    | Screen::ApplicationsNpu => self.applications.read(cx).min_size(cx),
-                };
-                ViewNeed {
-                    page,
-                    strip: !screen.area().screens().is_empty(),
-                }
+            .map(|screen| match screen {
+                Screen::Overview => self.overview.read(cx).min_size(cx),
+                Screen::Cpu => self.cpu.read(cx).min_size(cx),
+                Screen::Memory => self.memory.read(cx).min_size(cx),
+                Screen::Network => self.network.read(cx).min_size(cx),
+                Screen::Disk => self.disk.read(cx).min_size(cx),
+                Screen::Gpu => self.gpu.read(cx).min_size(cx),
+                Screen::Npu => self.npu.read(cx).min_size(cx),
+                Screen::Bluetooth => self.bluetooth.read(cx).min_size(cx),
+                Screen::Power => self.power.read(cx).min_size(cx),
+                Screen::ApplicationsSummary
+                | Screen::ApplicationsCpu
+                | Screen::ApplicationsMemory
+                | Screen::ApplicationsNetwork
+                | Screen::ApplicationsDisk
+                | Screen::ApplicationsGpu
+                | Screen::ApplicationsNpu => self.applications.read(cx).min_size(cx),
             })
             .collect()
-    }
-
-    /// Space next to the toolbar for the shown area's views (drawn by its tab);
-    /// none for single-page areas.
-    fn view_strip(&self, layout: Layout) -> Option<Div> {
-        (!self.screen.area().screens().is_empty()).then(|| view_strip(layout.position))
     }
 }
 
@@ -1061,37 +924,15 @@ impl Render for RootView {
                 }
             })
             .child(self.active_view());
-        let strip = self.view_strip(layout);
-        // Toolbar, strip and page in order from the toolbar's edge.
+        // Toolbar and page in order from the toolbar's edge.
         let (bar, page) = (bar.into_any_element(), page.into_any_element());
-        let parts = match layout.position {
-            ToolbarPosition::Top | ToolbarPosition::Left => {
-                vec![
-                    Some(bar),
-                    strip.map(IntoElement::into_any_element),
-                    Some(page),
-                ]
-            }
-            ToolbarPosition::Bottom | ToolbarPosition::Right => {
-                vec![
-                    Some(page),
-                    strip.map(IntoElement::into_any_element),
-                    Some(bar),
-                ]
-            }
+        let (parts, toolbar_index) = match layout.position {
+            ToolbarPosition::Top | ToolbarPosition::Left => ([bar, page], 0),
+            ToolbarPosition::Bottom | ToolbarPosition::Right => ([page, bar], 1),
         };
-        let toolbar_index = match layout.position {
-            ToolbarPosition::Top | ToolbarPosition::Left => 0,
-            ToolbarPosition::Bottom | ToolbarPosition::Right => {
-                parts.iter().flatten().count().saturating_sub(1)
-            }
-        };
-        let on_root = self.min_size.on_root(
-            vertical,
-            toolbar_index,
-            strip_thickness(layout.position),
-            self.view_needs(cx),
-        );
+        let on_root = self
+            .min_size
+            .on_root(vertical, toolbar_index, self.view_needs(cx));
         div()
             .on_children_prepainted(on_root)
             .size_full()
@@ -1100,9 +941,8 @@ impl Render for RootView {
             .bg(rgb(theme::BACKGROUND))
             .text_color(rgb(theme::TEXT))
             .relative()
-            .children(parts.into_iter().flatten())
-            // Deferred above the views strip and pop-up (priorities 1 and 2), which
-            // are deferred too and would otherwise draw over the modal dialog.
+            .children(parts)
+            // Deferred, so they draw over the page.
             .children(
                 self.settings
                     .clone()

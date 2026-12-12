@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{AppsCpu, CpuUse, ProcessCpu};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu_period::format_period;
@@ -17,7 +17,8 @@ use rwpi_data::model::process_map::ProcessId;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -162,6 +163,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &Source::new(cpu, view.disk.as_deref()),
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -187,7 +189,7 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+    let mut lines = Vec::new();
     let Some(cpu) = &view.cpu else {
         return lines;
     };
@@ -245,18 +247,18 @@ fn parts((read, write): (f64, f64)) -> [Part; 2] {
     ]
 }
 
-fn cells(row: Stateful<Div>, r: Rates, height: f32) -> Stateful<Div> {
+fn cells(row: RowCells, r: Rates, height: f32) -> RowCells {
     row.when_some(r.disk, |row, (read, write)| {
-        row.child(cell(COL_RATE, format_rate(read + write)).font_weight(FontWeight::SEMIBOLD))
-            .child(cell(COL_RATE, format_rate(read)))
-            .child(cell(COL_RATE, format_rate(write)))
+        row.child(cell(format_rate(read + write)).font_weight(FontWeight::SEMIBOLD))
+            .child(cell(format_rate(read)))
+            .child(cell(format_rate(write)))
     })
     .child(
-        cell(COL_RATE, format_rate(r.file_total()))
+        cell(format_rate(r.file_total()))
             .when(r.disk.is_none(), |d| d.font_weight(FontWeight::SEMIBOLD)),
     )
-    .child(cell(COL_RATE, format_rate(r.file.0)))
-    .child(cell(COL_RATE, format_rate(r.file.1)))
+    .child(cell(format_rate(r.file.0)))
+    .child(cell(format_rate(r.file.1)))
     .child(bar_cell(composition_bar(&parts(r.shown()), px(height))))
 }
 
@@ -265,7 +267,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
     let disk = view.disk.as_deref();
     let rates = |usage: &CpuUse, processes: &[usize]| {
@@ -279,12 +281,11 @@ pub(super) fn row(
                 rates(&a.usage, &a.processes),
                 8.,
             )
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
-            cells(row, rates(&p.usage, &[process]), 6.).into_any_element()
+            cells(row, rates(&p.usage, &[process]), 6.)
         }
         TableRow::Exited { app } => {
             let (images, usage) = super::cpu::exited_of(cpu, cpu.apps.get(app)?);
@@ -294,7 +295,7 @@ pub(super) fn row(
                 .copied()
                 .filter(|&p| cpu.processes[p].exit.is_some())
                 .collect();
-            cells(exited_row(i, &images), rates(&usage, &exited), 6.).into_any_element()
+            cells(exited_row(i, &images), rates(&usage, &exited), 6.)
         }
     })
 }

@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::attribution::{
     AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, ProcessAttribution, SharedMode,
@@ -11,13 +11,13 @@ use rwpi_data::model::attribution::{
 use rwpi_data::model::memory::format_bytes;
 
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, labeled_toggle,
-    legend, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, legend,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
 };
 use crate::{
-    components::widgets::{heading, kv, muted, segment},
+    components::widgets::{heading, kv, muted},
     settings::Settings,
     theme,
 };
@@ -124,6 +124,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -155,40 +156,41 @@ pub(super) fn columns(mode: SharedMode, device: Option<&'static str>) -> Vec<Col
 }
 
 /// "Shared pages" and "Bars" toggles.
-pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> [Div; 2] {
-    let mode = |mode: SharedMode, label: &'static str| {
-        segment(("mode", mode as usize), label, view.mode == mode).on_click(cx.listener(
-            move |this, _, _, cx| {
+pub(super) fn controls(
+    view: &ApplicationsView,
+    compact: bool,
+    cx: &mut Context<ApplicationsView>,
+) -> [Div; 2] {
+    [
+        super::choice(
+            "mode",
+            "Shared pages",
+            &[
+                (SharedMode::Fair, "Split fairly"),
+                (SharedMode::Full, "Charge fully"),
+            ],
+            view.mode,
+            compact,
+            cx,
+            |this, mode, cx| {
                 this.mode = mode;
                 cx.notify();
             },
-        ))
-    };
-    let breakdown = |breakdown: Breakdown, label: &'static str| {
-        segment(
-            ("breakdown", breakdown as usize),
-            label,
-            view.breakdown == breakdown,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.breakdown = breakdown;
-            cx.notify();
-        }))
-    };
-    [
-        labeled_toggle(
-            "Shared pages",
-            [
-                mode(SharedMode::Fair, "Split fairly"),
-                mode(SharedMode::Full, "Charge fully"),
-            ],
         ),
-        labeled_toggle(
+        super::choice(
+            "breakdown",
             "Bars",
-            [
-                breakdown(Breakdown::Sharing, "By sharing"),
-                breakdown(Breakdown::Content, "By content"),
+            &[
+                (Breakdown::Sharing, "By sharing"),
+                (Breakdown::Content, "By content"),
             ],
+            view.breakdown,
+            compact,
+            cx,
+            |this, breakdown, cx| {
+                this.breakdown = breakdown;
+                cx.notify();
+            },
         ),
     ]
 }
@@ -213,7 +215,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         a.scan_duration.as_millis(),
         a.reused_processes,
     ));
-    let mut lines = vec![view.refresh_row(cx), summary];
+    let mut lines = vec![summary];
     if a.inaccessible_processes > 0 {
         lines.push(view.access_notice(a, cx));
     }
@@ -229,7 +231,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let a = &view.memory.as_ref()?.attribution;
     let marks = cx.global::<Settings>().uncertainty_marks;
     Some(match row {
@@ -246,7 +248,6 @@ pub(super) fn row(
                 &parts(&app.usage, view.mode, view.breakdown),
                 px(8.),
             )))
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = a.processes.get(process)?;
@@ -260,7 +261,6 @@ pub(super) fn row(
                 &parts(&p.usage, view.mode, view.breakdown),
                 px(6.),
             )))
-            .into_any_element()
         }
         // A memory scan lists only running processes.
         TableRow::Exited { .. } => return None,
@@ -268,62 +268,44 @@ pub(super) fn row(
 }
 
 fn app_cells(
-    row: Stateful<Div>,
+    row: RowCells,
     app: &AppAttribution,
     mode: SharedMode,
     marks: Option<Noticeable>,
     npu: bool,
-) -> Stateful<Div> {
+) -> RowCells {
     let unknown_shared = app.inaccessible_processes == app.processes.len();
     let limited = app.inaccessible_processes > 0;
-    row.child(cell(COL_BYTES, freed(app, marks)).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_BYTES, format_bytes(app.usage.private_total())))
-        .child(cell(
-            COL_SHARED,
-            if unknown_shared {
-                "–".to_string()
-            } else {
-                uncertain(
-                    at_least(app.usage.shared_total(mode), limited),
-                    fair_uncertain(marks, &app.usage, mode, app.usage.shared_total(mode)),
-                )
-            },
-        ))
-        .child(cell(
-            COL_BYTES,
+    row.child(cell(freed(app, marks)).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_bytes(app.usage.private_total())))
+        .child(cell(if unknown_shared {
+            "–".to_string()
+        } else {
             uncertain(
-                at_least(app.total(mode), limited),
-                fair_uncertain(marks, &app.usage, mode, app.total(mode)),
-            ),
-        ))
-        .when(npu, |row| {
-            row.child(cell(COL_BYTES, format_bytes(app.usage.device)))
-        })
-        .child(cell(COL_COMMIT, format_bytes(app.private_commit)))
+                at_least(app.usage.shared_total(mode), limited),
+                fair_uncertain(marks, &app.usage, mode, app.usage.shared_total(mode)),
+            )
+        }))
+        .child(cell(uncertain(
+            at_least(app.total(mode), limited),
+            fair_uncertain(marks, &app.usage, mode, app.total(mode)),
+        )))
+        .when(npu, |row| row.child(cell(format_bytes(app.usage.device))))
+        .child(cell(format_bytes(app.private_commit)))
 }
 
-fn process_cells(
-    row: Stateful<Div>,
-    p: &ProcessAttribution,
-    mode: SharedMode,
-    npu: bool,
-) -> Stateful<Div> {
+fn process_cells(row: RowCells, p: &ProcessAttribution, mode: SharedMode, npu: bool) -> RowCells {
     let limited = !p.accessible;
-    row.child(cell(COL_BYTES, process_freed_as(p, format_bytes)))
-        .child(cell(COL_BYTES, format_bytes(p.usage.private_total())))
-        .child(cell(
-            COL_SHARED,
-            if limited {
-                "–".to_string()
-            } else {
-                format_bytes(p.usage.shared_total(mode))
-            },
-        ))
-        .child(cell(COL_BYTES, at_least(p.usage.total(mode), limited)))
-        .when(npu, |row| {
-            row.child(cell(COL_BYTES, format_bytes(p.usage.device)))
-        })
-        .child(cell(COL_COMMIT, format_bytes(p.private_commit)))
+    row.child(cell(process_freed_as(p, format_bytes)))
+        .child(cell(format_bytes(p.usage.private_total())))
+        .child(cell(if limited {
+            "–".to_string()
+        } else {
+            format_bytes(p.usage.shared_total(mode))
+        }))
+        .child(cell(at_least(p.usage.total(mode), limited)))
+        .when(npu, |row| row.child(cell(format_bytes(p.usage.device))))
+        .child(cell(format_bytes(p.private_commit)))
 }
 
 /// "Freed if closed" of an application, marked as a lower bound or uncertain.

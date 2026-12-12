@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
 use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::apps::AppKind;
@@ -20,13 +20,12 @@ use rwpi_data::model::power::format_watts;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{
-    app_header, big_number, cell, exited_row, labeled_toggle, process_label, process_row,
-    small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec,
-    MemoryData, Page, ProcessIdentity, Rows, ShowPage, Sort, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
+    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
+    ProcessIdentity, RowCells, Rows, ShowPage, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
-    components::widgets::{heading, muted, segment},
+    components::widgets::{heading, muted},
     settings::Settings,
     theme,
 };
@@ -121,21 +120,22 @@ pub(super) fn units_label(values: Values) -> &'static str {
 }
 
 /// The "Values: Exact / Percent" switch.
-pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
-    let option = |values: Values, label: &'static str| {
-        segment(("values", values as usize), label, view.values == values).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.values = values;
-                cx.notify();
-            },
-        ))
-    };
-    labeled_toggle(
+pub(super) fn controls(
+    view: &ApplicationsView,
+    compact: bool,
+    cx: &mut Context<ApplicationsView>,
+) -> Div {
+    super::choice(
+        "values",
         "Values",
-        [
-            option(Values::Exact, "Exact"),
-            option(Values::Percent, "Percent"),
-        ],
+        &[(Values::Exact, "Exact"), (Values::Percent, "Percent")],
+        view.values,
+        compact,
+        cx,
+        |this, values, cx| {
+            this.values = values;
+            cx.notify();
+        },
     )
 }
 
@@ -286,6 +286,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -354,7 +355,7 @@ pub(super) fn network_note(view: &ApplicationsView) -> Option<Div> {
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+    let mut lines = Vec::new();
     if let Some(cpu) = &view.cpu {
         let base = match (view.values, view.usable_ram) {
             (Values::Percent, Some(total)) => format!(
@@ -413,7 +414,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
@@ -470,7 +471,6 @@ pub(super) fn row(
                     power: power(&app.processes),
                 },
             )
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
@@ -487,7 +487,6 @@ pub(super) fn row(
                     power: power(&[process]),
                 },
             )
-            .into_any_element()
         }
         TableRow::Exited { app } => {
             let app = cpu.apps.get(app)?;
@@ -510,7 +509,6 @@ pub(super) fn row(
                     power: power(&exited),
                 },
             )
-            .into_any_element()
         }
     })
 }
@@ -585,7 +583,7 @@ struct Figures {
     power: Option<String>,
 }
 
-fn cells(row: Stateful<Div>, figures: Figures) -> Stateful<Div> {
+fn cells(row: RowCells, figures: Figures) -> RowCells {
     let Figures {
         ram,
         cpu,
@@ -595,13 +593,13 @@ fn cells(row: Stateful<Div>, figures: Figures) -> Stateful<Div> {
         npu,
         power,
     } = figures;
-    row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
-        .children(network.map(|n| cell(COL_NETWORK, n).font_weight(FontWeight::SEMIBOLD)))
-        .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
-        .children(gpu.map(|g| cell(COL_GPU, g).font_weight(FontWeight::SEMIBOLD)))
-        .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
-        .children(power.map(|p| cell(COL_POWER, p).font_weight(FontWeight::SEMIBOLD)))
+    row.child(cell(ram).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(cpu).font_weight(FontWeight::SEMIBOLD))
+        .children(network.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
+        .child(cell(io).font_weight(FontWeight::SEMIBOLD))
+        .children(gpu.map(|g| cell(g).font_weight(FontWeight::SEMIBOLD)))
+        .children(npu.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
+        .children(power.map(|p| cell(p).font_weight(FontWeight::SEMIBOLD)))
 }
 
 /// A link to another page, for the selected application.

@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
 use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::gpu::{
@@ -26,7 +26,8 @@ use rwpi_data::model::process_map::ProcessId;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -217,6 +218,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -245,8 +247,8 @@ pub(super) fn columns(discrete: bool, traced: bool) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     let Some((_, gpu)) = data(view) else {
         return lines;
     };
@@ -296,24 +298,24 @@ fn engine_name(view: &ApplicationsView, gpu: &AppsGpu, u: &GpuProcess) -> String
 
 fn cells(
     view: &ApplicationsView,
-    row: Stateful<Div>,
+    row: RowCells,
     gpu: &AppsGpu,
     f: &Figures,
     height: f32,
-) -> Stateful<Div> {
+) -> RowCells {
     let u = &f.use_;
     let row = row
-        .child(cell(COL_GPU, format_share(share(gpu, u))).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_ENGINE, engine_name(view, gpu, u)));
+        .child(cell(format_share(share(gpu, u))).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(engine_name(view, gpu, u)));
     let row = match f.memory {
         Some((resident, allocated)) => row
-            .child(cell(COL_MEMORY, format_bytes(resident)))
-            .child(cell(COL_MEMORY, format_bytes(allocated))),
+            .child(cell(format_bytes(resident)))
+            .child(cell(format_bytes(allocated))),
         None => row
             .when(view.discrete_gpu, |row| {
-                row.child(cell(COL_MEMORY, format_bytes(u.dedicated)))
+                row.child(cell(format_bytes(u.dedicated)))
             })
-            .child(cell(COL_MEMORY, format_bytes(u.shared))),
+            .child(cell(format_bytes(u.shared))),
     };
     row.child(bar_cell(composition_bar(&parts(view, u), px(height))))
 }
@@ -323,19 +325,19 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (cpu, gpu) = data(view)?;
     Some(match row {
         TableRow::App(app) => {
             let a = cpu.apps.get(app)?;
             let f = figures(view, cpu, gpu, &a.processes);
-            cells(view, view.app_row(i, a.into(), cx), gpu, &f, 8.).into_any_element()
+            cells(view, view.app_row(i, a.into(), cx), gpu, &f, 8.)
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
             let f = figures(view, cpu, gpu, &[process]);
-            cells(view, row, gpu, &f, 6.).into_any_element()
+            cells(view, row, gpu, &f, 6.)
         }
         TableRow::Exited { app } => {
             let (images, _) = super::cpu::exited_of(cpu, cpu.apps.get(app)?);
@@ -346,7 +348,7 @@ pub(super) fn row(
                 .filter(|&p| cpu.processes[p].exit.is_some())
                 .collect();
             let f = figures(view, cpu, gpu, &exited);
-            cells(view, exited_row(i, &images), gpu, &f, 6.).into_any_element()
+            cells(view, exited_row(i, &images), gpu, &f, 6.)
         }
     })
 }

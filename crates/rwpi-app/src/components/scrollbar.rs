@@ -5,13 +5,13 @@
 //! out, so it never lags a frame behind. The thumb can be dragged; clicking the
 //! track jumps there.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, Along, Axis, Bounds, DispatchPhase, Div,
     ElementId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollHandle, UniformList, UniformListScrollHandle, UniformListScrollState,
+    Pixels, Point, ScrollHandle,
 };
 
 use crate::theme;
@@ -23,68 +23,17 @@ const MIN_THUMB: Pixels = px(24.);
 #[derive(Clone)]
 pub struct ScrollState {
     handle: ScrollHandle,
-    /// The same scroll position, for a `uniform_list` ([`scroll_table`]).
-    list: UniformListScrollHandle,
     /// While dragging: where in the thumb it was grabbed (distance from its start).
     grab: Rc<Cell<Option<Pixels>>>,
 }
 
 impl Default for ScrollState {
     fn default() -> Self {
-        let handle = ScrollHandle::new();
         Self {
-            list: UniformListScrollHandle(Rc::new(RefCell::new(UniformListScrollState {
-                base_handle: handle.clone(),
-                ..Default::default()
-            }))),
-            handle,
+            handle: ScrollHandle::new(),
             grab: Rc::default(),
         }
     }
-}
-
-/// A table: `header` above the rows of a `uniform_list`, which builds and lays
-/// out only the visible rows (that matters for long tables: every hover redraws
-/// the window). Header and rows are at least `min_width` wide and
-/// scrolled horizontally together when the table is narrower; the rows also
-/// scroll vertically. The vertical scrollbar stays at the table's right edge,
-/// beside the rows, wherever it is scrolled horizontally. Size the returned
-/// element (e.g. `flex_1()`); the table fills it.
-pub fn scroll_table(
-    id: impl Into<ElementId>,
-    x: &ScrollState,
-    y: &ScrollState,
-    header: impl IntoElement,
-    mut list: UniformList,
-    min_width: Pixels,
-) -> Div {
-    // Otherwise the list turns a horizontal wheel (Shift+wheel) into a vertical
-    // scroll, as the table does a vertical one into a horizontal scroll.
-    list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
-    div()
-        .relative()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .child(
-            div()
-                .id(id)
-                .size_full()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&x.handle)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(min_width)
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(header)
-                        .child(list.w_full().flex_1().min_h(px(0.)).track_scroll(&y.list)),
-                ),
-        )
-        .child(scrollbar(y, Axis::Vertical))
-        .child(scrollbar(x, Axis::Horizontal))
 }
 
 /// `content` scrolled vertically, with a scrollbar. Size the returned element

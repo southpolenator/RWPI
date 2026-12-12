@@ -51,8 +51,8 @@ RWPI_SERVICE_CONSOLE=1 target/release/rwpi.exe
 The UI uses a service it did not find installed only with `RWPI_SERVICE_CONSOLE`
 set.
 
-The first build takes several minutes because GPUI is compiled from the Zed repository
-(pinned to a fixed commit in `Cargo.toml`).
+The first build takes several minutes because GPUI and gpui-component are compiled
+(versions pinned in `Cargo.toml`).
 
 ### Logs
 

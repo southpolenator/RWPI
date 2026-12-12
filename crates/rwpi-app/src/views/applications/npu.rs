@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
 use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::memory::format_bytes;
@@ -14,8 +14,8 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
+    Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -109,6 +109,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -124,8 +125,8 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     let Some((_, npu)) = data(view) else {
         return lines;
     };
@@ -149,9 +150,9 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     lines
 }
 
-fn cells(row: Stateful<Div>, npu: &AppsNpu, u: NpuProcess) -> Stateful<Div> {
-    row.child(cell(COL_NPU, format_share(npu.share(u.busy))).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_MEMORY, format_bytes(u.memory)))
+fn cells(row: RowCells, npu: &AppsNpu, u: NpuProcess) -> RowCells {
+    row.child(cell(format_share(npu.share(u.busy))).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_bytes(u.memory)))
 }
 
 pub(super) fn row(
@@ -159,7 +160,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (cpu, npu) = data(view)?;
     Some(match row {
         TableRow::App(app) => {
@@ -169,12 +170,11 @@ pub(super) fn row(
                 npu,
                 npu_of(cpu, npu, &a.processes),
             )
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
-            cells(row, npu, npu_of(cpu, npu, &[process])).into_any_element()
+            cells(row, npu, npu_of(cpu, npu, &[process]))
         }
         TableRow::Exited { app } => {
             let (images, _) = super::cpu::exited_of(cpu, cpu.apps.get(app)?);
@@ -184,7 +184,7 @@ pub(super) fn row(
                 .copied()
                 .filter(|&p| cpu.processes[p].exit.is_some())
                 .collect();
-            cells(exited_row(i, &images), npu, npu_of(cpu, npu, &exited)).into_any_element()
+            cells(exited_row(i, &images), npu, npu_of(cpu, npu, &exited))
         }
     })
 }

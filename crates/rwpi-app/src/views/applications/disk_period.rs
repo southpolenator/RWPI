@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::cpu_period::{CpuPeriod, CpuTotals, ProcessTotals};
 use rwpi_data::model::disk::{DiskBytes, DiskPeriod};
 use rwpi_data::model::memory::format_bytes;
@@ -16,7 +16,8 @@ use super::summary_period::instance;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -137,6 +138,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -162,7 +164,7 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+    let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if let Some((_, disk)) = data(view) {
         match disk {
@@ -213,18 +215,18 @@ fn parts((read, write): (u64, u64)) -> [Part; 2] {
     ]
 }
 
-fn cells(row: Stateful<Div>, t: Totals, height: f32) -> Stateful<Div> {
+fn cells(row: RowCells, t: Totals, height: f32) -> RowCells {
     row.when_some(t.disk, |row, d| {
-        row.child(cell(COL_BYTES, format_bytes(d.total())).font_weight(FontWeight::SEMIBOLD))
-            .child(cell(COL_BYTES, format_bytes(d.read)))
-            .child(cell(COL_BYTES, format_bytes(d.written)))
+        row.child(cell(format_bytes(d.total())).font_weight(FontWeight::SEMIBOLD))
+            .child(cell(format_bytes(d.read)))
+            .child(cell(format_bytes(d.written)))
     })
     .child(
-        cell(COL_BYTES, format_bytes(t.file_total()))
+        cell(format_bytes(t.file_total()))
             .when(t.disk.is_none(), |d| d.font_weight(FontWeight::SEMIBOLD)),
     )
-    .child(cell(COL_BYTES, format_bytes(t.file.0)))
-    .child(cell(COL_BYTES, format_bytes(t.file.1)))
+    .child(cell(format_bytes(t.file.0)))
+    .child(cell(format_bytes(t.file.1)))
     .child(bar_cell(composition_bar(&parts(t.shown()), px(height))))
 }
 
@@ -233,18 +235,18 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (period, disk) = data(view)?;
     Some(match row {
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let t = Totals::of(period, disk, &a.totals, &a.processes);
-            cells(view.app_row(i, a.into(), cx), t, 8.).into_any_element()
+            cells(view.app_row(i, a.into(), cx), t, 8.)
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
-            cells(row, totals(period, disk, &[process]), 6.).into_any_element()
+            cells(row, totals(period, disk, &[process]), 6.)
         }
         TableRow::Exited { app } => {
             let a = period.apps.get(app)?;
@@ -258,7 +260,7 @@ pub(super) fn row(
                 .iter()
                 .map(|&p| period.processes[p].name.as_str())
                 .collect();
-            cells(exited_row(i, &images), totals(period, disk, &exited), 6.).into_any_element()
+            cells(exited_row(i, &images), totals(period, disk, &exited), 6.)
         }
     })
 }

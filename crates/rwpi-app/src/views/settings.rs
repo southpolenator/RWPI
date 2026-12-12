@@ -4,7 +4,7 @@
 //! scrolls, so every option stays reachable.
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, Context, Div, EventEmitter, FocusHandle, Focusable,
+    div, prelude::*, px, rgb, rgba, AnyElement, Context, Div, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, Stateful, Window,
 };
 use rwpi_data::collectors::service_control::{self, Status};
@@ -16,8 +16,9 @@ use rwpi_data::service::source::{with_running_service, Origin};
 
 use crate::{
     components::{
+        choice,
         scrollbar::{scroll_y, ScrollState},
-        widgets::{heading, muted, segment, segmented},
+        widgets::{heading, muted},
     },
     provider::{DataProvider, Present},
     settings::{Choice, Settings},
@@ -321,20 +322,20 @@ impl SettingsDialog {
             })
             .child(row("Service", controls))
             .when_some(self.background, |d, background| {
-                let speeds =
+                let mut speeds =
                     |id: &'static str,
                      current: BackgroundSpeed,
                      with: fn(Background, BackgroundSpeed) -> Background| {
-                        segmented(
+                        choice::buttons(
+                            id,
                             BackgroundSpeed::ALL
                                 .into_iter()
-                                .enumerate()
-                                .map(|(i, speed)| {
-                                    segment((id, i), background_label(speed), current == speed)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_background(with(background, speed), cx)
-                                        }))
-                                }),
+                                .map(|speed| (speed, background_label(speed))),
+                            current,
+                            cx,
+                            move |this: &mut Self, speed, cx| {
+                                this.set_background(with(background, speed), cx)
+                            },
                         )
                     };
                 d.child(heading("Background refresh"))
@@ -623,45 +624,52 @@ impl SettingsDialog {
         // Thresholds stay visible, and editable, while marks are off.
         let thresholds = marks.unwrap_or_default();
 
-        let toggle = |value: bool, label: &'static str| {
-            segment(("marks", usize::from(value)), label, on == value).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.update(cx, |s| {
-                        s.uncertainty_marks =
-                            value.then_some(s.uncertainty_marks.unwrap_or_default());
-                    })
-                },
-            ))
-        };
-        let percent = PERCENT_CHOICES
-            .iter()
-            .enumerate()
-            .map(|(i, &(percent, label))| {
-                let selected = (thresholds.fraction * 100. - percent).abs() < 1e-6;
-                segment(("percent", i), label, selected).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.update(cx, |s| {
-                            let mut t = s.uncertainty_marks.unwrap_or_default();
-                            t.fraction = percent / 100.;
-                            s.uncertainty_marks = Some(t);
-                        })
-                    },
-                ))
-            });
-        let bytes = BYTES_CHOICES
-            .iter()
-            .enumerate()
-            .map(|(i, &(bytes, label))| {
-                segment(("bytes", i), label, thresholds.min_bytes == bytes).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.update(cx, |s| {
-                            let mut t = s.uncertainty_marks.unwrap_or_default();
-                            t.min_bytes = bytes;
-                            s.uncertainty_marks = Some(t);
-                        })
-                    },
-                ))
-            });
+        let marks_on = choice::buttons(
+            "marks",
+            [(true, "On"), (false, "Off")],
+            on,
+            cx,
+            |this: &mut Self, value, cx| {
+                this.update(cx, |s| {
+                    s.uncertainty_marks = value.then_some(s.uncertainty_marks.unwrap_or_default());
+                })
+            },
+        );
+        // By index: the shares are floats, matched to the setting within rounding.
+        let percent = choice::buttons(
+            "percent",
+            PERCENT_CHOICES
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, label))| (Some(i), label)),
+            PERCENT_CHOICES
+                .iter()
+                .position(|&(percent, _)| (thresholds.fraction * 100. - percent).abs() < 1e-6),
+            cx,
+            |this: &mut Self, i, cx| {
+                let Some(&(percent, _)) = i.and_then(|i| PERCENT_CHOICES.get(i)) else {
+                    return;
+                };
+                this.update(cx, |s| {
+                    let mut t = s.uncertainty_marks.unwrap_or_default();
+                    t.fraction = percent / 100.;
+                    s.uncertainty_marks = Some(t);
+                })
+            },
+        );
+        let bytes = choice::buttons(
+            "bytes",
+            BYTES_CHOICES.iter().map(|&(bytes, label)| (bytes, label)),
+            thresholds.min_bytes,
+            cx,
+            |this: &mut Self, bytes, cx| {
+                this.update(cx, |s| {
+                    let mut t = s.uncertainty_marks.unwrap_or_default();
+                    t.min_bytes = bytes;
+                    s.uncertainty_marks = Some(t);
+                })
+            },
+        );
 
         div()
             .flex()
@@ -674,26 +682,26 @@ impl SettingsDialog {
                  be marked with *. Almost every application has a little such memory, \
                  so only values it could change noticeably are marked.",
             ))
-            .child(row(
-                "Mark with *",
-                segmented([toggle(true, "On"), toggle(false, "Off")]),
-            ))
-            .child(row("When off by at least", segmented(percent)).when(!on, |d| d.opacity(0.5)))
-            .child(row("and at least", segmented(bytes)).when(!on, |d| d.opacity(0.5)))
+            .child(row("Mark with *", marks_on))
+            .child(row("When off by at least", percent).when(!on, |d| d.opacity(0.5)))
+            .child(row("and at least", bytes).when(!on, |d| d.opacity(0.5)))
     }
 
-    /// One segment per value of `C`, the current one selected.
+    /// One button per value of `C`, the current one selected.
     fn choices<C: Choice>(
         &self,
         cx: &mut Context<Self>,
         id: &'static str,
         current: C,
         set: fn(&mut Settings, C),
-    ) -> Div {
-        segmented(C::ALL.iter().enumerate().map(|(i, &value)| {
-            segment((id, i), value.label(), value == current)
-                .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |s| set(s, value))))
-        }))
+    ) -> AnyElement {
+        choice::buttons(
+            id,
+            C::ALL.iter().map(|&value| (value, value.label())),
+            current,
+            cx,
+            move |this: &mut Self, value, cx| this.update(cx, |s| set(s, value)),
+        )
     }
 }
 
@@ -774,7 +782,7 @@ fn background_label(speed: BackgroundSpeed) -> &'static str {
     }
 }
 
-fn row(label: &'static str, control: Div) -> Div {
+fn row(label: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_wrap()

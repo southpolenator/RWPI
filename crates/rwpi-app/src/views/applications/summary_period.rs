@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu_period::{CpuPeriod, ProcessTotals};
@@ -23,7 +23,7 @@ use super::summary::{
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
-    ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -214,6 +214,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -249,7 +250,7 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+    let mut lines = Vec::new();
     lines.extend(super::period::lines(view, network(view).is_some()));
     lines.push(muted(format!(
         "RAM: freed if closed, from the latest scan (\"{UNKNOWN}\": exited, or started \
@@ -272,20 +273,20 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
 }
 
 fn cells(
-    row: Stateful<Div>,
+    row: RowCells,
     ram: String,
     cpu: String,
     data: Option<String>,
     io: String,
     gpu: Option<String>,
     npu: Option<String>,
-) -> Stateful<Div> {
-    row.child(cell(COL_RAM, ram).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_CPU, cpu).font_weight(FontWeight::SEMIBOLD))
-        .children(data.map(|d| cell(COL_NETWORK, d).font_weight(FontWeight::SEMIBOLD)))
-        .child(cell(COL_DISK, io).font_weight(FontWeight::SEMIBOLD))
-        .children(gpu.map(|g| cell(COL_GPU, g).font_weight(FontWeight::SEMIBOLD)))
-        .children(npu.map(|n| cell(COL_NPU, n).font_weight(FontWeight::SEMIBOLD)))
+) -> RowCells {
+    row.child(cell(ram).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(cpu).font_weight(FontWeight::SEMIBOLD))
+        .children(data.map(|d| cell(d).font_weight(FontWeight::SEMIBOLD)))
+        .child(cell(io).font_weight(FontWeight::SEMIBOLD))
+        .children(gpu.map(|g| cell(g).font_weight(FontWeight::SEMIBOLD)))
+        .children(npu.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
 }
 
 pub(super) fn row(
@@ -293,7 +294,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let period = &view.period_data.as_ref()?.cpu;
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
@@ -325,7 +326,6 @@ pub(super) fn row(
                 average_gpu(&a.processes),
                 average_npu(&a.processes),
             )
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
@@ -339,7 +339,6 @@ pub(super) fn row(
                 average_gpu(&[process]),
                 average_npu(&[process]),
             )
-            .into_any_element()
         }
         TableRow::Exited { app } => {
             let a = period.apps.get(app)?;
@@ -366,7 +365,6 @@ pub(super) fn row(
                 average_gpu(&exited),
                 average_npu(&exited),
             )
-            .into_any_element()
         }
     })
 }

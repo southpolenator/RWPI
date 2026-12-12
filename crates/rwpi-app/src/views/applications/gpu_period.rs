@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::gpu::GpuPeriod;
@@ -18,8 +18,8 @@ use super::gpu::COL_GPU;
 use super::summary_period::instance;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
+    Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -120,6 +120,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -136,8 +137,8 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if data(view).is_some() {
         lines.push(muted(
@@ -157,13 +158,13 @@ fn engine_name(view: &ApplicationsView, busy: &[Duration]) -> String {
 
 fn cells(
     view: &ApplicationsView,
-    row: Stateful<Div>,
+    row: RowCells,
     period: &CpuPeriod,
     busy: &[Duration],
-) -> Stateful<Div> {
-    row.child(cell(COL_TIME, format_busy(busiest_time(busy))).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_GPU, format_share(average(period, busy))))
-        .child(cell(COL_ENGINE, engine_name(view, busy)))
+) -> RowCells {
+    row.child(cell(format_busy(busiest_time(busy))).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_share(average(period, busy))))
+        .child(cell(engine_name(view, busy)))
         .child(div().w(px(super::COL_BAR)).flex_none())
 }
 
@@ -172,18 +173,18 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (period, gpu) = data(view)?;
     Some(match row {
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let busy = busy_of(period, gpu, &a.processes);
-            cells(view, view.app_row(i, a.into(), cx), period, &busy).into_any_element()
+            cells(view, view.app_row(i, a.into(), cx), period, &busy)
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
-            cells(view, row, period, &busy_of(period, gpu, &[process])).into_any_element()
+            cells(view, row, period, &busy_of(period, gpu, &[process]))
         }
         TableRow::Exited { app } => {
             let a = period.apps.get(app)?;
@@ -198,7 +199,7 @@ pub(super) fn row(
                 .map(|&p| period.processes[p].name.as_str())
                 .collect();
             let busy = busy_of(period, gpu, &exited);
-            cells(view, exited_row(i, &images), period, &busy).into_any_element()
+            cells(view, exited_row(i, &images), period, &busy)
         }
     })
 }

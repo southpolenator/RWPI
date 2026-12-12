@@ -1,4 +1,5 @@
-//! Assets compiled into the binary (icons), served to GPUI by path.
+//! Assets compiled into the binary (icons), served to GPUI by path; what is
+//! not ours (gpui-component's icons) comes from `gpui_kit_assets`.
 
 use std::borrow::Cow;
 
@@ -26,6 +27,9 @@ pub const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub const REFRESH_ICON: &str = "icons/refresh.svg";
 pub const CLOSE_ICON: &str = "icons/close.svg";
+/// gpui-component's (Lucide) icons, served by `gpui_kit_assets`.
+pub const SEARCH_ICON: &str = "icons/search.svg";
+pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
 
 const ASSETS: &[(&str, &[u8])] = &[
     (REFRESH_ICON, include_bytes!("../assets/icons/refresh.svg")),
@@ -84,17 +88,20 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        Ok(ASSETS
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        match ASSETS.iter().find(|(name, _)| *name == path) {
+            Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
+            // The icons gpui-component draws.
+            None => gpui_kit_assets::Assets.load(path),
+        }
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(ASSETS
+        let mut names: Vec<SharedString> = ASSETS
             .iter()
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
-            .collect())
+            .collect();
+        names.extend(gpui_kit_assets::Assets.list(path)?);
+        Ok(names)
     }
 }

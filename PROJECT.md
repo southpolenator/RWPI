@@ -94,7 +94,7 @@ crates/
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
-    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading/segmented helpers, grow_only: a box whose width only grows)
+    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows)
 ```
 
 ## Architecture
@@ -182,7 +182,8 @@ CPU tab's total load are the same readings.
   Overview (an elevated restart on the screen it was restarted from). Applications
   has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
-  are single pages (the strip under the toolbar costs height). Summary, CPU,
+  are single pages. Applications' pages are tabs at the top of the page
+  (gpui-component's `TabBar`; those that do not fit go into its menu). Summary, CPU,
   Network, Disk, GPU and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
   Summary's RAM column is the latest scan in both). Summary's "Values" switch
@@ -193,13 +194,8 @@ CPU tab's total load are the same readings.
   panel, clicking it again or the panel's close button unselects it. The
   selection is one for all Applications pages: a page that does not list it
   (filtered out, exited) shows no panel, and it is selected again on a page
-  that does. An area
-  with drill-down views shows them in a strip under the toolbar, centred under the
-  area's tab (snapped inside the window near its edges). Hovering the tab of another
-  area pops up that area's views in exactly the place its strip would be, so the
-  pop-up previews the page and any view is one click away; it closes 150 ms after
-  the mouse leaves tab and pop-up. Clicking the tab itself
-  opens the area's last shown view. Pages do not repeat the area/view name as
+  that does. Clicking the Applications tab
+  opens its last shown page. Pages do not repeat the area/view name as
   a title. The CPU tab shows the total load after its label (fixed width, so the
   tab does not move), from the CPU charts' samples, and the RAM tab memory in use
   as a share of the RAM Windows can use (as Task Manager), from the RAM Usage
@@ -227,16 +223,13 @@ CPU tab's total load are the same readings.
   opening Settings.
 - The toolbar's look is the user's (Settings › Display › Toolbar,
   `components::toolbar::Layout`), so it can take less room: **position** top
-  (default), left, right or bottom (the views strip and pop-up sit between
-  toolbar and page: a row under or over a horizontal toolbar, a column beside a
-  vertical one, level with the area's tab); **buttons** icon + text,
+  (default), left, right or bottom; **buttons** icon + text,
   icon + short text (default; `Area::short_label`, at most four letters: "Net", "Apps"),
   text under the icon, or icon only (the shortened names in the tab's tooltip;
   the administrator indicator follows); **usage** (the live figure) on the same
   line (as above), on a line of its own under the name (default; the meter
   fills from the left), as the tab's background only (the meter fills the
-  whole tab from the bottom, the figure in the tooltip), or off. A tab with a
-  views pop-up (Applications) gets no tooltip: the pop-up shows instead. When
+  whole tab from the bottom, the figure in the tooltip), or off. When
   the tabs do not fit, they scroll (Shift+wheel on a horizontal toolbar) and the
   administrator indicator and Settings stay in view.
 - **Minimum window size** (`window_size.rs`): the toolbar's minimum along it is
@@ -244,10 +237,10 @@ CPU tab's total load are the same readings.
   measured as laid out (`on_children_prepainted` on the tab list, toolbar and
   root: the toolbar's length less what its tab list and spacer got, plus the
   tabs' full length), so every toolbar look has its own without its sizes
-  repeated. Across it, the toolbar adds its thickness, and the views strip for
-  areas with several views. Each view implements `views::MinSize`, the smallest
-  page it can be drawn on (a 100 × 100 px placeholder in every view until the
-  views get layouts for small windows); the window's minimum fits the toolbar
+  repeated. Across it, the toolbar adds its thickness. Each view implements
+  `views::MinSize`, the smallest page it can be drawn on (Applications: 520 ×
+  320 px; a 100 × 100 px placeholder in the other views until they get layouts
+  for small windows); the window's minimum fits the toolbar
   and every view shown on the machine, not only the current one, so switching
   views does not resize the window. It is recomputed on every frame and set
   only when it changes (a toolbar setting, the indicator's label, the display's
@@ -273,11 +266,13 @@ CPU tab's total load are the same readings.
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that
   depend on them re-render via `observe_global`. The dialog (`views/settings.rs`)
   is a modal overlay owned by `RootView` while open; Escape, a click outside or
-  "Close" dismisses it. GPUI has no text input, so options are segmented choices.
+  "Close" dismisses it. Its options are button groups (`components::choice::buttons`,
+  gpui-component's `ButtonGroup`), the same control as Applications' options, so
+  a theme restyles both at once; the other views' controls are still hand-made.
   Options are grouped into tabs (currently Refresh, Scanning, Display, Service; to be
   regrouped by view once there are more). The dialog has a fixed size, shrunk to
   fit a small window, and its tab's content scrolls. It is `deferred` above the
-  views strip and pop-up, which are deferred too.
+  page.
 - Optional hardware and Windows features are hidden where the machine lacks
   them, not shown empty or as zeros: without a GPU or NPU, its tab, Applications
   page, Summary column (and the NPU's Applications › Memory column) and setting
@@ -304,9 +299,27 @@ CPU tab's total load are the same readings.
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
-  view) to get a draggable overlay scrollbar; tables use `scroll_table` with a
-  `uniform_list` instead (rows scroll vertically, header and rows together
-  horizontally once narrower than the columns need).
+  view) to get a draggable overlay scrollbar. Tables use gpui-component's
+  `DataTable` (Applications: `views/applications/table.rs`).
+- **Applications layout**:
+  one framed panel. A header with the page tabs (a menu for those that do not
+  fit, shown only then) and, at their end, a chip with the schedule (and "On
+  battery"), when the data is from and the refresh button; under it, on the
+  left, the name filter (gpui-component `Input`: the application's name or one
+  of its processes' image names, case-insensitive) and Show (kind), on the
+  right Summary's Values, Memory's Shared pages and Bars, and the Period with
+  Clear (always buttons: it changes what the figures mean); the table, which
+  takes the height left (and the detail panel beside it); a footer with what
+  the figures cover (notices, legends), one line each, cut short unless
+  expanded with its chevron. The page measures its own width (`Fit`): from
+  1100 px the options are button groups, below that buttons opening a menu each
+  (`choice`), below 700 px the filter is narrower and the chip and refresh time
+  short (in full in the chip's tooltip).
+  The table (`AppsTable`, a `TableDelegate`) has the Name column frozen on the
+  left, taking the width the others leave (at least 220 px; a narrower table
+  scrolls sideways under it); its header sorts as before (`Sort::clicked`).
+  Each page still builds a whole row (`RowCells`): the table asks for a row as
+  it lays it out, so only rows in view are built, and takes its cells one by one.
 
 ### Battery and CPU use
 
@@ -339,8 +352,8 @@ view and collector follows these rules (the current mechanism is described under
 - **Do not spawn processes** (CLI tools such as `code --status`) to collect data,
   and avoid one-off costs of seconds; per-application detail that needs them
   belongs in an on-demand explorer view, not in an overview.
-- **Build only what is visible.** Long lists use `uniform_list`
-  (`components::scrollbar::scroll_table`), so a redraw builds and lays out only
+- **Build only what is visible.** Long lists use `uniform_list` (directly, or
+  through gpui-component's `DataTable`), so a redraw builds and lays out only
   the rows in view; rows then need one fixed height.
 - **Render only on change.** Re-render when data or settings change, not on a timer:
   show when data is from as a wall-clock time ("Updated 12:44:17"), not as an age
@@ -431,16 +444,23 @@ view and collector follows these rules (the current mechanism is described under
 
 ### GPUI
 
-- GPUI is not published on crates.io in usable form; it is a git dependency on the
-  Zed repository, **pinned to a specific `rev`** in the root `Cargo.toml`. `gpui` and
-  `gpui_platform` must always use the same `rev`.
+- GPUI comes from the `gpui-pre` crates (`gpui-pre`, `gpui-pre-platform`,
+  renamed to `gpui` and `gpui_platform` in the root `Cargo.toml`): snapshots of
+  Zed's GPUI published on crates.io, here 0.3.16 (zed@344bcda). That is the
+  version gpui-component (Longbridge's GPUI Kit, 0.13.0, feature `gpui-pre`)
+  is built for: its controls (tabs, input, buttons, menus, table) are used
+  rather than duplicated (`gpui_component::init` and its `Root` around the
+  window, set up in `app.rs`; `theme::init_components` maps `theme.rs`'s colours
+  onto its theme; its icons come from `gpui-kit-assets`, behind ours in
+  `assets.rs`). Zed's own `ui` crate needs Zed's git GPUI and cannot be mixed
+  with it. All of these versions are pinned exactly (`=`) and move together.
 - The app is created with `gpui_platform::application()` (at this revision
   `gpui::Application::new()` does not exist).
-- GPUI's API changes frequently. Bumping the `rev` is a deliberate task: update both
-  entries, fix compile errors, and run the app.
-- The GPUI source for the pinned revision is in
-  `~/.cargo/git/checkouts/zed-*/<rev>/crates/gpui*` — consult it (and its `examples/`)
-  instead of guessing the API.
+- GPUI's API changes frequently. Moving to a newer version is a deliberate task:
+  update GPUI and gpui-component together, fix compile errors, and run the app.
+- The sources are in `~/.cargo/registry/src/*/gpui-pre-0.3.16` and
+  `gpui-component-0.13.0` (its `examples/`, and `gpui-base` for the text input)
+  — consult them instead of guessing the API.
 
 ### Windows APIs
 
@@ -1241,9 +1261,9 @@ Browser tab reading was removed (see "Applications, services, Windows, kernel").
 Each row's bar shows what the app or process consists of (by sharing or by
 content), always full width, not its size relative to other rows; the columns
 give the sizes. The Name column takes the width the fixed columns leave, down to
-220 px; a narrower table scrolls horizontally (Shift+wheel or the scrollbar).
+220 px; a narrower table scrolls horizontally under the frozen Name column.
 
-The Applications table is a `uniform_list` (`components::scrollbar::scroll_table`):
+The Applications table is gpui-component's `DataTable`, a `uniform_list` inside:
 only the visible rows are built and laid out, which matters because every hover
 change redraws the window. Moving the mouse over the table for 5 s cost ~500 ms
 of CPU with all ~215 rows built and ~70 ms afterwards. GPUI itself wakes the main
@@ -1790,7 +1810,7 @@ through the service (traces, exits of other users' processes, GPU allocations).
 
 ### Build profile overrides
 
-- `[profile.dev.package.gpui_windows] debug-assertions = false` disables GPUI's DirectX
+- `[profile.dev.package.gpui-pre-windows] debug-assertions = false` disables GPUI's DirectX
   debug-layer probe, which otherwise logs a spurious ERROR on machines without the
   optional Windows "Graphics Tools" feature.
 

@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::collectors::app_cpu::INSPECTED_THREADS;
 use rwpi_data::model::app_cpu::{
     format_cpu_time, format_rate, format_share, thread_state, AppCpu, AppsCpu, CpuUse, ProcessCpu,
@@ -17,7 +17,8 @@ use rwpi_data::model::cpu_period::format_period;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -105,6 +106,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &Source { cpu },
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -183,7 +185,6 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         legend_items.push(("Exited, not split (estimated)", ESTIMATED_COLOR));
     }
     let mut lines = vec![
-        view.refresh_row(cx),
         muted(format!(
             "{} apps · {} services · {} Windows · {} kernel · {} processes · {} threads · \
              {} handles · CPU over the {} since the refresh before",
@@ -223,15 +224,15 @@ fn parts(usage: &CpuUse) -> [Part; 3] {
     ]
 }
 
-fn cells(row: Stateful<Div>, usage: &CpuUse, height: f32) -> Stateful<Div> {
-    row.child(cell(COL_SHARE, format_share(usage.total())).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_SHARE, format_share(usage.kernel)))
-        .child(cell(COL_COUNT, format_count(u64::from(usage.threads))))
-        .child(cell(COL_COUNT, format_count(u64::from(usage.handles))))
-        .child(cell(COL_RATE, format_rate(usage.context_switches)))
-        .child(cell(COL_RATE, format_rate(usage.page_faults)))
-        .child(cell(COL_COUNT, format_rate(usage.io())))
-        .child(cell(COL_TIME, format_cpu_time(usage.cpu_time)))
+fn cells(row: RowCells, usage: &CpuUse, height: f32) -> RowCells {
+    row.child(cell(format_share(usage.total())).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_share(usage.kernel)))
+        .child(cell(format_count(u64::from(usage.threads))))
+        .child(cell(format_count(u64::from(usage.handles))))
+        .child(cell(format_rate(usage.context_switches)))
+        .child(cell(format_rate(usage.page_faults)))
+        .child(cell(format_rate(usage.io())))
+        .child(cell(format_cpu_time(usage.cpu_time)))
         .child(bar_cell(composition_bar(&parts(usage), px(height))))
 }
 
@@ -240,22 +241,22 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
     Some(match row {
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
-            cells(view.app_row(i, app.into(), cx), &app.usage, 8.).into_any_element()
+            cells(view.app_row(i, app.into(), cx), &app.usage, 8.)
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
             // The name takes the process-count column too.
-            cells(row, &p.usage, 6.).into_any_element()
+            cells(row, &p.usage, 6.)
         }
         TableRow::Exited { app } => {
             let (images, usage) = exited_of(cpu, cpu.apps.get(app)?);
-            cells(exited_row(i, &images), &usage, 6.).into_any_element()
+            cells(exited_row(i, &images), &usage, 6.)
         }
     })
 }

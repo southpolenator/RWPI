@@ -6,7 +6,11 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    Sizable as _,
+};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::cpu_period::{
@@ -15,16 +19,13 @@ use rwpi_data::model::cpu_period::{
 use rwpi_data::model::memory::format_bytes;
 
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
-    labeled_toggle, legend, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, Part, Period, PeriodView, ProcessIdentity,
-    Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, Period, PeriodView, ProcessIdentity, RowCells, Rows, Sort, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::{
-    components::{
-        tooltip,
-        widgets::{heading, kv, muted, segment, segmented},
-    },
+    components::widgets::{heading, kv, muted},
     theme,
 };
 
@@ -127,6 +128,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
             period: period(view)?,
         },
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -150,26 +152,34 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
 
 /// "Period: Last refresh / Since clear", and Clear while adding up; the same on
 /// every page that shows use over time.
+/// The Period switch and, over a period, Clear. Always buttons, at every
+/// width: it changes what every figure means.
 pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
-    let option = |period: Period, label: &'static str| {
-        segment(("period", period as usize), label, view.period == period)
-            .on_click(cx.listener(move |this, _, _, cx| this.set_period(period, cx)))
-    };
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(labeled_toggle(
+        .child(super::choice(
+            "period",
             "Period",
-            [
-                option(Period::LastRefresh, "Last refresh"),
-                option(Period::SinceClear, "Since clear"),
+            &[
+                (Period::LastRefresh, "Last refresh"),
+                (Period::SinceClear, "Since clear"),
             ],
+            view.period,
+            false,
+            cx,
+            |this, period, cx| this.set_period(period, cx),
         ))
         .when(view.period == Period::SinceClear, |d| {
-            d.child(segmented([segment("clear", "Clear", false)
-                .tooltip(tooltip::text("Start adding up again from now"))
-                .on_click(cx.listener(|this, _, _, cx| this.clear(cx)))]))
+            d.child(
+                Button::new("clear")
+                    .small()
+                    .ghost()
+                    .label("Clear")
+                    .tooltip("Start adding up again from now")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+            )
         })
 }
 
@@ -232,8 +242,8 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
 /// Traffic counted for less than the period by more than this is noted.
 const COVERAGE_SLACK: Duration = Duration::from_secs(5);
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     lines.extend(self::lines(view, false));
     lines.push(legend(&[
         ("Kernel", KERNEL_COLOR),
@@ -265,24 +275,22 @@ fn count(n: f64) -> String {
 }
 
 fn cells(
-    row: Stateful<Div>,
+    row: RowCells,
     period: &CpuPeriod,
     t: &CpuTotals,
     started: String,
     exited: String,
     height: f32,
-) -> Stateful<Div> {
-    row.child(
-        cell(COL_SHARE, format_share(period.share(t.time()))).font_weight(FontWeight::SEMIBOLD),
-    )
-    .child(cell(COL_SHARE, format_share(period.share(t.kernel))))
-    .child(cell(COL_TIME, format_seconds(t.time())))
-    .child(cell(COL_COUNT, count(t.context_switches)))
-    .child(cell(COL_COUNT, count(t.page_faults)))
-    .child(cell(COL_COUNT, count(t.io())))
-    .child(cell(COL_SMALL, started))
-    .child(cell(COL_SMALL, exited))
-    .child(bar_cell(composition_bar(&parts(t), px(height))))
+) -> RowCells {
+    row.child(cell(format_share(period.share(t.time()))).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_share(period.share(t.kernel))))
+        .child(cell(format_seconds(t.time())))
+        .child(cell(count(t.context_switches)))
+        .child(cell(count(t.page_faults)))
+        .child(cell(count(t.io())))
+        .child(cell(started))
+        .child(cell(exited))
+        .child(bar_cell(composition_bar(&parts(t), px(height))))
 }
 
 pub(super) fn row(
@@ -290,7 +298,7 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let period = period(view)?;
     let yes = |b: bool| if b { "yes" } else { "" }.to_string();
     Some(match row {
@@ -304,7 +312,6 @@ pub(super) fn row(
                 app.exited.to_string(),
                 8.,
             )
-            .into_any_element()
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
@@ -317,7 +324,6 @@ pub(super) fn row(
                 yes(p.exit.is_some()),
                 6.,
             )
-            .into_any_element()
         }
         TableRow::Exited { app } => {
             let app = period.apps.get(app)?;
@@ -340,7 +346,6 @@ pub(super) fn row(
                 exited.to_string(),
                 6.,
             )
-            .into_any_element()
         }
     })
 }

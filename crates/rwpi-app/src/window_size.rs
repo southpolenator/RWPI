@@ -13,14 +13,6 @@ use std::{cell::Cell, rc::Rc};
 use gpui::{px, size, App, Bounds, Pixels, Size, Window};
 use rwpi_data::collectors::window::set_min_client_size;
 
-/// What a view needs: the smallest page it can be drawn on, and whether the
-/// views strip sits next to it (an area with several views).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewNeed {
-    pub page: Size<Pixels>,
-    pub strip: bool,
-}
-
 /// The toolbar's minimum size: `along` it (its width when horizontal, its height
 /// when vertical) to show every tab and control, and `across` it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,13 +31,12 @@ pub fn toolbar_length(toolbar: Pixels, tabs_shown: Pixels, spacer: Pixels, tabs:
 
 /// The smallest window that fits the toolbar and, next to it, every view: with
 /// a horizontal toolbar, as wide as the widest of them and as tall as the
-/// toolbar, the views strip (for views that have it) and the tallest page
-/// together; with a vertical toolbar, the same turned by 90°.
+/// toolbar and the tallest page together; with a vertical toolbar, the same
+/// turned by 90°. `views` are the smallest pages the views can be drawn on.
 pub fn window_min_size(
     vertical: bool,
     toolbar: ToolbarNeed,
-    strip: Pixels,
-    views: &[ViewNeed],
+    views: &[Size<Pixels>],
 ) -> Size<Pixels> {
     views.iter().fold(
         if vertical {
@@ -53,12 +44,11 @@ pub fn window_min_size(
         } else {
             size(toolbar.along, toolbar.across)
         },
-        |min, view| {
-            let chrome = toolbar.across + if view.strip { strip } else { px(0.) };
+        |min, page| {
             let needed = if vertical {
-                size(chrome + view.page.width, view.page.height)
+                size(toolbar.across + page.width, page.height)
             } else {
-                size(view.page.width, chrome + view.page.height)
+                size(page.width, toolbar.across + page.height)
             };
             size(min.width.max(needed.width), min.height.max(needed.height))
         },
@@ -140,8 +130,7 @@ impl MinWindowSize {
         self: &Rc<Self>,
         vertical: bool,
         toolbar: usize,
-        strip: Pixels,
-        views: Vec<ViewNeed>,
+        views: Vec<Size<Pixels>>,
     ) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let this = self.clone();
         move |children, window, cx| {
@@ -157,7 +146,7 @@ impl MinWindowSize {
                 ),
                 across: across(vertical, bar.size),
             };
-            let mut min = window_min_size(vertical, need, strip, &views);
+            let mut min = window_min_size(vertical, need, &views);
             // A minimum beyond the screen would leave part of the window off
             // it; the tab list scrolls instead.
             if let Some(display) = window.display(cx) {
@@ -190,11 +179,8 @@ impl MinWindowSize {
 mod tests {
     use super::*;
 
-    fn page(width: f32, height: f32, strip: bool) -> ViewNeed {
-        ViewNeed {
-            page: size(px(width), px(height)),
-            strip,
-        }
+    fn page(width: f32, height: f32) -> Size<Pixels> {
+        size(px(width), px(height))
     }
 
     #[test]
@@ -217,16 +203,10 @@ mod tests {
             along: px(800.),
             across: px(40.),
         };
-        let views = [page(100., 100., false), page(900., 200., true)];
+        let views = [page(100., 100.), page(900., 200.)];
         assert_eq!(
-            window_min_size(false, toolbar, px(33.), &views),
-            size(px(900.), px(40. + 33. + 200.))
-        );
-        // The strip counts only for views that have it.
-        let views = [page(100., 300., false), page(100., 200., true)];
-        assert_eq!(
-            window_min_size(false, toolbar, px(33.), &views),
-            size(px(800.), px(340.))
+            window_min_size(false, toolbar, &views),
+            size(px(900.), px(40. + 200.))
         );
     }
 
@@ -236,10 +216,10 @@ mod tests {
             along: px(600.),
             across: px(120.),
         };
-        let views = [page(100., 100., false), page(100., 100., true)];
+        let views = [page(100., 100.), page(150., 100.)];
         assert_eq!(
-            window_min_size(true, toolbar, px(91.), &views),
-            size(px(120. + 91. + 100.), px(600.))
+            window_min_size(true, toolbar, &views),
+            size(px(120. + 150.), px(600.))
         );
     }
 
@@ -250,7 +230,7 @@ mod tests {
             across: px(55.),
         };
         assert_eq!(
-            window_min_size(false, toolbar, px(33.), &[]),
+            window_min_size(false, toolbar, &[]),
             size(px(500.), px(55.))
         );
     }

@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::net::SocketAddr;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ProcessCpu};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu::format_count;
@@ -21,7 +21,8 @@ use rwpi_data::model::process_map::ProcessId;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -142,6 +143,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &Source::new(cpu, network),
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -168,7 +170,7 @@ pub(super) fn columns(traffic: bool) -> Vec<ColumnSpec> {
 }
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+    let mut lines = Vec::new();
     let (Some(cpu), Some(network)) = (&view.cpu, &view.network) else {
         return lines;
     };
@@ -248,19 +250,19 @@ fn rate(n: &ProcessNetwork, f: fn(Throughput) -> f64) -> String {
         .map_or_else(|| "–".into(), |t| format_throughput(f(t)))
 }
 
-fn cells(row: Stateful<Div>, n: &ProcessNetwork, traffic: bool, height: f32) -> Stateful<Div> {
+fn cells(row: RowCells, n: &ProcessNetwork, traffic: bool, height: f32) -> RowCells {
     let c = n.counts;
     row.when(traffic, |row| {
-        row.child(cell(COL_RATE, rate(n, Throughput::total)).font_weight(FontWeight::SEMIBOLD))
-            .child(cell(COL_RATE, rate(n, |t| t.received)))
-            .child(cell(COL_RATE, rate(n, |t| t.sent)))
+        row.child(cell(rate(n, Throughput::total)).font_weight(FontWeight::SEMIBOLD))
+            .child(cell(rate(n, |t| t.received)))
+            .child(cell(rate(n, |t| t.sent)))
     })
     .child(
-        cell(COL_COUNT, format_count(c.connections.into()))
+        cell(format_count(c.connections.into()))
             .when(!traffic, |d| d.font_weight(FontWeight::SEMIBOLD)),
     )
-    .child(cell(COL_COUNT, format_count(c.listening.into())))
-    .child(cell(COL_COUNT, format_count(c.udp.into())))
+    .child(cell(format_count(c.listening.into())))
+    .child(cell(format_count(c.udp.into())))
     .when(traffic, |row| {
         row.child(bar_cell(composition_bar(&parts(n), px(height))))
     })
@@ -271,20 +273,20 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (cpu, network) = (view.cpu.as_ref()?, view.network.as_ref()?);
     let traffic = network.traffic;
     Some(match row {
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
             let n = use_of(cpu, network, &app.processes);
-            cells(view.app_row(i, app.into(), cx), &n, traffic, 8.).into_any_element()
+            cells(view.app_row(i, app.into(), cx), &n, traffic, 8.)
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
             let n = network.sum(&[instance(p)]);
-            cells(row, &n, traffic, 6.).into_any_element()
+            cells(row, &n, traffic, 6.)
         }
         TableRow::Exited { app } => {
             let app = cpu.apps.get(app)?;
@@ -299,7 +301,7 @@ pub(super) fn row(
                 .map(|&i| cpu.processes[i].name.as_str())
                 .collect();
             let n = use_of(cpu, network, &exited);
-            cells(exited_row(i, &images), &n, traffic, 6.).into_any_element()
+            cells(exited_row(i, &images), &n, traffic, 6.)
         }
     })
 }

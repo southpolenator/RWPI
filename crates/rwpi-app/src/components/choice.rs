@@ -1,0 +1,86 @@
+//! One of a few options, as gpui-component draws them: a group of buttons, the
+//! chosen one selected, or, where there is no room, a button naming the choice
+//! that opens a menu of them. Every view's options use it, so they look alike
+//! (and change look together, with the theme).
+
+use std::rc::Rc;
+
+use gpui::{AnyElement, Context, ElementId, IntoElement, SharedString};
+use gpui_component::{
+    button::{Button, ButtonGroup},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    Selectable as _, Sizable as _,
+};
+
+/// Called with the option the user picked.
+type Pick<V, T> = Rc<dyn Fn(&mut V, T, &mut Context<V>)>;
+
+/// The options as a button group, the one equal to `current` selected.
+pub fn buttons<V: 'static, T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
+    current: T,
+    cx: &mut Context<V>,
+    pick: impl Fn(&mut V, T, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let options: Vec<(T, SharedString)> = options
+        .into_iter()
+        .map(|(value, label)| (value, label.into()))
+        .collect();
+    let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
+    let pick: Pick<V, T> = Rc::new(pick);
+    ButtonGroup::new(id)
+        .small()
+        .outline()
+        .children(options.into_iter().enumerate().map(|(i, (value, label))| {
+            Button::new(ElementId::from((id, i)))
+                .label(label)
+                .selected(value == current)
+        }))
+        .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
+            if let Some(&value) = clicked.first().and_then(|&i| values.get(i)) {
+                pick(this, value, cx);
+            }
+        }))
+        .into_any_element()
+}
+
+/// A button reading "`label`: <current option>" that opens a menu of the
+/// options, the current one checked.
+pub fn menu<V: 'static, T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
+    current: T,
+    cx: &mut Context<V>,
+    pick: impl Fn(&mut V, T, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let options: Vec<(T, SharedString)> = options
+        .into_iter()
+        .map(|(value, label)| (value, label.into()))
+        .collect();
+    let chosen = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map_or_else(SharedString::default, |(_, text)| text.clone());
+    let pick: Pick<V, T> = Rc::new(pick);
+    let view = cx.entity().downgrade();
+    Button::new(id)
+        .small()
+        .outline()
+        .label(format!("{label}: {chosen}"))
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            options.iter().fold(menu, |menu, (value, text)| {
+                let (value, view, pick) = (*value, view.clone(), pick.clone());
+                menu.item(
+                    PopupMenuItem::new(text.clone())
+                        .checked(value == current)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| pick(this, value, cx));
+                        }),
+                )
+            })
+        })
+        .into_any_element()
+}

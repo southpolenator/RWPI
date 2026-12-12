@@ -25,6 +25,8 @@ pub const TAB_METER_TRACK: u32 = 0x313244;
 pub const GOOD: u32 = 0x40c463;
 /// Status: something needs attention (e.g. not running elevated).
 pub const BAD: u32 = 0xe5484d;
+/// Calls attention without alarm: running on battery, figures that are lower bounds.
+pub const WARNING: u32 = 0xe5a50a;
 
 /// Categorical series colours, assigned in this order. Validated for colour-vision
 /// deficiency separation and contrast against `BACKGROUND` and `PANEL`.
@@ -64,3 +66,61 @@ pub const KIND_TILE_ALPHA: u32 = 0x33;
 /// bar (orange, aqua) and the Applications memory bars (orange, blue; lavender
 /// `SERIES[6]` is lighter and bluer), dark enough for `ON_SERIES` text.
 pub const GRAPHICS_MEMORY: u32 = 0x7f3f98;
+
+/// Dresses gpui-component's controls (inputs, menus, tabs, tables) in these
+/// colours, so they look like the rest of the app. Call once at startup,
+/// after `gpui_component::init`.
+pub fn init_components(cx: &mut gpui::App) {
+    use gpui::{rgb, Hsla};
+    use gpui_component::{Theme, ThemeMode};
+
+    let c = |hex: u32| -> Hsla { rgb(hex).into() };
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        let t = &mut theme.colors;
+        t.background = c(BACKGROUND);
+        t.foreground = c(TEXT);
+        t.border = c(BORDER);
+        t.input = c(BORDER);
+        t.ring = c(ACCENT);
+        t.caret = c(TEXT);
+        t.selection = c(ACCENT).opacity(0.4);
+        t.muted = c(CHROME);
+        t.muted_foreground = c(TEXT_MUTED);
+        t.accent = c(PANEL);
+        t.accent_foreground = c(TEXT);
+        t.primary = c(ACCENT);
+        t.primary_hover = c(ACCENT).opacity(0.9);
+        t.primary_active = c(ACCENT).opacity(0.8);
+        t.primary_foreground = c(ON_SERIES);
+        t.secondary = c(CHROME);
+        t.secondary_hover = c(PANEL);
+        t.secondary_active = c(SELECTED);
+        t.secondary_foreground = c(TEXT);
+        t.popover = c(CHROME);
+        t.popover_foreground = c(TEXT);
+        t.list = c(CHROME);
+        t.list_hover = c(PANEL);
+        t.list_active = c(SELECTED);
+        t.list_active_border = c(SELECTED);
+        t.tab_bar = c(PANEL);
+        t.tab_bar_segmented = c(CHROME);
+        t.tab = c(PANEL);
+        t.tab_active = c(PANEL);
+        t.tab_foreground = c(TEXT_MUTED);
+        t.tab_active_foreground = c(TEXT);
+        t.table = c(PANEL);
+        t.table_even = c(PANEL);
+        t.table_head = c(PANEL);
+        t.table_head_foreground = c(TEXT_MUTED);
+        t.table_hover = c(CHROME);
+        t.table_active = c(SELECTED);
+        t.table_active_border = c(SELECTED);
+        t.table_row_border = c(BORDER);
+        t.table_foot = c(CHROME);
+        t.table_foot_foreground = c(TEXT_MUTED);
+        t.scrollbar = gpui::transparent_black();
+        t.scrollbar_thumb = c(TRACK);
+        t.scrollbar_thumb_hover = c(TEXT_MUTED);
+    });
+}

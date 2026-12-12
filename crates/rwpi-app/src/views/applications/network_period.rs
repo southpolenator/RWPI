@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::memory::format_bytes;
@@ -14,8 +14,8 @@ use super::summary_period::traffic_of;
 use super::{
     app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
     notice, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, Rows, Sort, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -110,6 +110,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &Source::new(period, network),
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -146,8 +147,8 @@ pub(super) fn unavailable(view: &ApplicationsView, cx: &mut Context<Applications
     }
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     lines.extend(super::period::lines(view, true));
     if let Some((_, network)) = data(view) {
         let all = network.total();
@@ -189,11 +190,11 @@ fn parts(t: Traffic) -> [Part; 2] {
     ]
 }
 
-fn cells(row: Stateful<Div>, t: Traffic, network: &NetworkPeriod, height: f32) -> Stateful<Div> {
-    row.child(cell(COL_BYTES, format_bytes(total(t))).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_BYTES, format_bytes(t.received)))
-        .child(cell(COL_BYTES, format_bytes(t.sent)))
-        .child(cell(COL_RATE, average(t, network)))
+fn cells(row: RowCells, t: Traffic, network: &NetworkPeriod, height: f32) -> RowCells {
+    row.child(cell(format_bytes(total(t))).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_bytes(t.received)))
+        .child(cell(format_bytes(t.sent)))
+        .child(cell(average(t, network)))
         .child(bar_cell(composition_bar(&parts(t), px(height))))
 }
 
@@ -202,18 +203,18 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (period, network) = data(view)?;
     Some(match row {
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let t = traffic_of(period, network, &a.processes);
-            cells(view.app_row(i, a.into(), cx), t, network, 8.).into_any_element()
+            cells(view.app_row(i, a.into(), cx), t, network, 8.)
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
-            cells(row, traffic_of(period, network, &[process]), network, 6.).into_any_element()
+            cells(row, traffic_of(period, network, &[process]), network, 6.)
         }
         TableRow::Exited { app } => {
             let a = period.apps.get(app)?;
@@ -228,7 +229,7 @@ pub(super) fn row(
                 .map(|&p| period.processes[p].name.as_str())
                 .collect();
             let t = traffic_of(period, network, &exited);
-            cells(exited_row(i, &images), t, network, 6.).into_any_element()
+            cells(exited_row(i, &images), t, network, 6.)
         }
     })
 }

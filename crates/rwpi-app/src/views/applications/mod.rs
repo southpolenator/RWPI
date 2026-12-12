@@ -1,7 +1,12 @@
 //! Applications: what each application, service, Windows component and kernel
-//! group uses. Six pages share the table, kind filter, expanded rows and
-//! selection: Summary (RAM freed if closed, CPU, network, disk, NPU), CPU,
-//! Memory, Network, Disk and NPU.
+//! group uses. Seven pages share the table, kind and name filters, expanded
+//! rows and selection: Summary (RAM freed if closed, CPU, network, disk, GPU,
+//! NPU, power), CPU, Memory, Network, Disk, GPU and NPU.
+//!
+//! Layout: a header
+//! with the page tabs and when the data is from, then the filters and the
+//! page's options; the table, which takes the height left; a footer with what
+//! the figures cover. In a narrow page the options become menus.
 
 mod cpu;
 mod disk;
@@ -16,17 +21,24 @@ mod npu_period;
 mod period;
 mod summary;
 mod summary_period;
+mod table;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, App, Context, Div, ElementId,
-    Entity, EventEmitter, HighlightStyle, InteractiveText, SharedString, Stateful, StyledText,
-    Task, UnderlineStyle, Window,
+    canvas, div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Context, Div, ElementId, Entity,
+    EventEmitter, HighlightStyle, InteractiveText, Pixels, ScrollHandle, SharedString, Stateful,
+    StyledText, Task, UnderlineStyle, WeakEntity, Window,
+};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+    tab::{Tab, TabBar},
+    table::{DataTable, TableState},
+    Icon, Sizable as _,
 };
 use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
@@ -43,13 +55,14 @@ use rwpi_data::model::roles::MAIN_ROLE;
 
 use crate::{
     assets::{
-        CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CLOSE_ICON, KIND_APP_ICON, KIND_KERNEL_ICON,
-        KIND_SERVICE_ICON, KIND_WINDOWS_ICON, REFRESH_ICON,
+        CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, CHEVRON_UP_ICON, CLOSE_ICON, KIND_APP_ICON,
+        KIND_KERNEL_ICON, KIND_SERVICE_ICON, KIND_WINDOWS_ICON, REFRESH_ICON, SEARCH_ICON,
     },
     components::{
-        scrollbar::{scroll_table, scroll_y, ScrollState},
+        choice,
+        scrollbar::{scroll_y, ScrollState},
         tooltip,
-        widgets::{muted, segment, segmented, swatch},
+        widgets::{muted, swatch},
     },
     provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, Present, Schedule},
     settings::Settings,
@@ -58,6 +71,7 @@ use crate::{
 
 use memory::Breakdown;
 use summary::Values;
+use table::{AppsTable, RowCells, TableCol};
 
 /// How often the power source is checked, to switch to manual refresh on battery.
 const POWER_CHECK: Duration = Duration::from_secs(30);
@@ -74,9 +88,16 @@ const NAME_MIN: f32 = 220.;
 const EXPANDER: f32 = 16.;
 /// Kind icon tile in front of an application's name.
 const KIND_ICON: f32 = 22.;
-/// Height of every table row; a `uniform_list` needs rows of one height.
-const ROW_HEIGHT: f32 = 32.;
 const DETAIL_WIDTH: f32 = 360.;
+/// Page width below which the options become menus and the refresh time is
+/// shortened.
+const COMPACT_WIDTH: f32 = 1100.;
+/// Page width below which the name filter is narrower.
+const NARROW_WIDTH: f32 = 700.;
+/// Smallest page the view is laid out for: the header's controls on two
+/// lines, the frozen name column and a few rows.
+const MIN_WIDTH: f32 = 520.;
+const MIN_HEIGHT: f32 = 320.;
 
 /// Text of the link in the access notice that restarts the app elevated.
 const RESTART_LINK: &str = "Restart as administrator";
@@ -92,6 +113,65 @@ pub enum Page {
     Disk,
     Gpu,
     Npu,
+}
+
+impl Page {
+    const ALL: [Page; 7] = [
+        Page::Summary,
+        Page::Cpu,
+        Page::Memory,
+        Page::Network,
+        Page::Disk,
+        Page::Gpu,
+        Page::Npu,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::Summary => "Summary",
+            Page::Cpu => "CPU",
+            Page::Memory => "Memory",
+            Page::Network => "Network",
+            Page::Disk => "Disk",
+            Page::Gpu => "GPU",
+            Page::Npu => "NPU",
+        }
+    }
+
+    /// The pages this machine has: GPU and NPU only with the hardware.
+    fn shown(present: Present) -> Vec<Page> {
+        Page::ALL
+            .into_iter()
+            .filter(|page| match page {
+                Page::Gpu => present.gpu,
+                Page::Npu => present.npu,
+                _ => true,
+            })
+            .collect()
+    }
+}
+
+/// How much room the page has for its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Options as button groups, the refresh time in full.
+    Wide,
+    /// Options as menus.
+    Compact,
+    /// Options as menus, a narrower name filter and a short refresh time.
+    Narrow,
+}
+
+impl Fit {
+    fn of(width: f32) -> Fit {
+        if width >= COMPACT_WIDTH {
+            Fit::Wide
+        } else if width >= NARROW_WIDTH {
+            Fit::Compact
+        } else {
+            Fit::Narrow
+        }
+    }
 }
 
 /// Emitted when the user asks to restart elevated; `RootView` owns the restart.
@@ -340,7 +420,17 @@ struct Rows {
     selected: Option<String>,
 }
 
-/// The applications of kind `filter` (all when `None`) sorted by `sort`, each
+/// Whether the name filter `query` (lower case) keeps application `app`: its
+/// name or one of its processes' image names contains it. An empty query
+/// keeps every application.
+fn matches_query(s: &impl TableSource, app: usize, query: &str) -> bool {
+    let has = |name: &str| name.to_lowercase().contains(query);
+    let app = s.app(app);
+    query.is_empty() || has(app.name) || app.processes.iter().any(|&p| has(s.process(p).name))
+}
+
+/// The applications of kind `filter` (all when `None`) whose name or
+/// processes' names contain `query` (case-insensitive), sorted by `sort`, each
 /// followed by its processes when its key is in `expanded` and it has more than
 /// one: running ones first, then exited ones (summed up in one row when there are
 /// more than `EXITED_ROWS`). Ties are ordered by name (applications) or PID
@@ -348,6 +438,7 @@ struct Rows {
 fn table_rows(
     s: &impl TableSource,
     filter: Option<AppKind>,
+    query: &str,
     sort: Sort,
     expanded: &HashSet<String>,
     selected: Option<&str>,
@@ -359,8 +450,10 @@ fn table_rows(
             .cmp(&lower(b.name))
             .then_with(|| a.key.cmp(b.key))
     };
+    let query = query.trim().to_lowercase();
     let mut apps: Vec<usize> = (0..s.app_count())
         .filter(|&i| filter.is_none_or(|kind| s.app(i).kind == kind))
+        .filter(|&i| matches_query(s, i, &query))
         .collect();
     apps.sort_by(|&a, &b| {
         let order = match sort.column {
@@ -695,9 +788,19 @@ pub struct ApplicationsView {
     refreshing: bool,
     /// Wall-clock time of the latest refresh.
     updated_at: Option<ClockTime>,
-    table_scroll: ScrollState,
-    /// Horizontal scroll of the table, when the window is too narrow for it.
-    table_scroll_x: ScrollState,
+    /// The shown page's rows, in display order, as the table lists them.
+    rows: Vec<TableRow>,
+    table: Entity<TableState<AppsTable>>,
+    /// The name filter (lower case is not required: matching ignores case).
+    query: String,
+    query_input: Entity<InputState>,
+    /// Width of the page and of the table, as last laid out.
+    width: Pixels,
+    table_width: Pixels,
+    /// The page tabs' scroll range: they overflow when it is not empty.
+    tabs_scroll: ScrollHandle,
+    /// The footer shows its notes in full rather than a line each.
+    footer_open: bool,
     detail_scroll: ScrollState,
     /// Running as administrator; changes what the "could not be read" notices say.
     elevated: bool,
@@ -709,7 +812,7 @@ pub struct ApplicationsView {
 }
 
 impl ApplicationsView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
         let present = Present::of(cx);
@@ -722,6 +825,25 @@ impl ApplicationsView {
         let elevated = data.read(cx).elevated();
         let device_memory = device_memory_label(elevated, integrated_gpu, present.npu);
         let gpu_ids = gpus.iter().map(|g| g.id).collect();
+        let view = cx.entity().downgrade();
+        let table = cx.new(|cx| {
+            // Rows select through the view (a click on the selected one
+            // unselects it); headers sort through it.
+            TableState::new(AppsTable::new(view, Sort::by(Column::Freed)), window, cx)
+                .row_selectable(false)
+                .col_selectable(false)
+                .col_resizable(false)
+                .col_movable(false)
+                .sortable(false)
+        });
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
+        cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                view.query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
             cx.notify();
@@ -799,8 +921,14 @@ impl ApplicationsView {
             power,
             refreshing: false,
             updated_at: None,
-            table_scroll: ScrollState::default(),
-            table_scroll_x: ScrollState::default(),
+            rows: Vec::new(),
+            table,
+            query: String::new(),
+            query_input,
+            width: px(0.),
+            table_width: px(0.),
+            tabs_scroll: ScrollHandle::new(),
+            footer_open: false,
             detail_scroll: ScrollState::default(),
             elevated,
             values: Values::Exact,
@@ -881,8 +1009,10 @@ impl ApplicationsView {
     /// Shows `page`, or with `None` hides the view.
     pub fn show(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
         self.shown = page;
-        if let Some(page) = page {
-            self.page = page;
+        match page {
+            Some(page) => self.page = page,
+            // Its demands go, and with them perhaps the reading that would end it.
+            None => self.refreshing = false,
         }
         self.update_demands(cx);
         cx.notify();
@@ -905,9 +1035,10 @@ impl ApplicationsView {
 
     /// Refreshes what the page shows now, whatever the schedule.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refreshing = true;
+        // Only when a reading will come back to end it: the button spins until then.
         for demand in self.demands.iter().flatten() {
             demand.refresh();
+            self.refreshing = true;
         }
         cx.notify();
     }
@@ -1020,59 +1151,138 @@ impl ApplicationsView {
         ))
     }
 
-    /// A refresh button, when the shown memory data is from and when the next
-    /// scan is.
-    fn refresh_row(&self, cx: &mut Context<Self>) -> Div {
+    /// How the data is refreshed (a chip, in full in its tooltip), when it is
+    /// from and the refresh button: the end of the header's first line. Short,
+    /// so the page tabs keep their room.
+    fn refresh_stamp(&self, fit: Fit, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>();
-        let schedule = match settings.applications_schedule(self.power) {
+        let battery = self.power == PowerSource::Battery;
+        let (schedule, full) = match settings.applications_schedule(self.power) {
             Schedule::Every(interval) if interval.as_secs() >= 60 => {
-                format!("refreshes every {} min", interval.as_secs() / 60)
+                let minutes = interval.as_secs() / 60;
+                (
+                    format!("every {minutes} min"),
+                    format!("Refreshes every {minutes} min (Settings)."),
+                )
             }
-            Schedule::Every(interval) => format!("refreshes every {} s", interval.as_secs()),
-            Schedule::Manual if self.power == PowerSource::Battery => {
-                "on battery: refreshes only when asked (Settings)".into()
+            Schedule::Every(interval) => {
+                let seconds = interval.as_secs();
+                (
+                    format!("every {seconds} s"),
+                    format!("Refreshes every {seconds} s (Settings)."),
+                )
             }
-            Schedule::Manual => "refreshes only when asked (Settings)".into(),
+            Schedule::Manual if battery => (
+                "manual".into(),
+                "On battery: refreshes only when asked (Settings).".into(),
+            ),
+            Schedule::Manual => (
+                "manual".into(),
+                "Refreshes only when asked (Settings).".into(),
+            ),
         };
-        let updated = self
-            .updated_at
-            .map_or_else(String::new, |t| format!("Updated {t} · "));
-        let tooltip = if self.refreshing {
-            "Refreshing…"
-        } else {
-            "Refresh now"
+        let chip = match (battery, fit) {
+            (true, Fit::Narrow) | (false, _) => schedule,
+            (true, _) => format!("On battery · {schedule}"),
         };
+        let updated = self.updated_at.map(|t| match fit {
+            Fit::Narrow => t.to_string(),
+            _ => format!("Updated {t}"),
+        });
         div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_2()
+            .text_xs()
+            .text_color(rgb(theme::TEXT_MUTED))
             .child(
                 div()
-                    .id("refresh")
-                    .flex_none()
-                    .size(px(26.))
+                    .id("refresh-schedule")
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_0p5()
                     .rounded_md()
-                    .tooltip(tooltip::text(tooltip))
-                    .map(|d| {
-                        if self.refreshing {
-                            d.opacity(0.5)
-                        } else {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(rgb(theme::CHROME)))
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                        }
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .tooltip(tooltip::text(full))
+                    .when(battery, |d| {
+                        d.child(div().size(px(6.)).rounded_sm().bg(rgb(theme::WARNING)))
                     })
-                    .child(
-                        svg()
-                            .path(REFRESH_ICON)
-                            .size(px(16.))
-                            .text_color(rgb(theme::TEXT)),
-                    ),
+                    .child(chip),
             )
-            .child(muted(format!("{updated}{schedule}")))
+            .children(updated)
+            .child(
+                Button::new("refresh")
+                    .outline()
+                    .small()
+                    .icon(Icon::empty().path(REFRESH_ICON))
+                    // Spins the icon until the refresh's data arrives: an
+                    // animation only while work runs, none at rest.
+                    .loading(self.refreshing)
+                    .loading_icon(Icon::empty().path(REFRESH_ICON))
+                    .tooltip(if self.refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh now"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.refreshing {
+                            this.refresh(cx);
+                        }
+                    })),
+            )
+    }
+
+    /// What the figures cover, notices and legends, under the table: one line
+    /// each, so the table keeps its height in a narrow page, or in full.
+    fn footer(&self, status: Vec<Div>, cx: &mut Context<Self>) -> Div {
+        let open = self.footer_open;
+        div()
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(status.into_iter().map(|line| {
+                        if open {
+                            line
+                        } else {
+                            line.flex_nowrap().truncate()
+                        }
+                    })),
+            )
+            .child(
+                Button::new("footer-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::empty().path(if open {
+                        CHEVRON_DOWN_ICON
+                    } else {
+                        CHEVRON_UP_ICON
+                    }))
+                    .tooltip(if open {
+                        "One line per note"
+                    } else {
+                        "Show the notes in full"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.footer_open = !this.footer_open;
+                        cx.notify();
+                    })),
+            )
     }
 
     /// The button in the detail panel's top-right corner that unselects the
@@ -1100,48 +1310,79 @@ impl ApplicationsView {
             )
     }
 
-    fn controls(&self, cx: &mut Context<Self>) -> Div {
-        let filter = |kind: Option<AppKind>, label: &'static str| {
-            segment(
-                ("filter", kind.map_or(0, |k| k as usize + 1)),
-                label,
-                self.filter == kind,
+    /// The name filter and the page's options: the header's second line.
+    /// Filters on the left, the page's options on the right; they wrap only
+    /// when even the menus do not fit.
+    fn controls(&self, fit: Fit, cx: &mut Context<Self>) -> Div {
+        let compact = fit != Fit::Wide;
+        // No `min_w(0)`: the group keeps the filter's minimum and Show, so when
+        // they and the options do not fit the options wrap onto a line of their own
+        // instead of overlapping Show.
+        let filters = div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                // Gives way to the options in a narrow page.
+                div().flex_1().min_w(px(120.)).max_w(px(260.)).child(
+                    Input::new(&self.query_input)
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::empty()
+                                .path(SEARCH_ICON)
+                                .text_color(rgb(theme::TEXT_MUTED)),
+                        ),
+                ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.filter = kind;
-                cx.notify();
-            }))
-        };
-        div()
+            .child(choice(
+                "show",
+                "Show",
+                &[
+                    (None, "All"),
+                    (Some(AppKind::Application), "Apps"),
+                    (Some(AppKind::Service), "Services"),
+                    (Some(AppKind::Windows), "Windows"),
+                    (Some(AppKind::Kernel), "Kernel"),
+                ],
+                self.filter,
+                compact,
+                cx,
+                |this, kind, cx| {
+                    this.filter = kind;
+                    cx.notify();
+                },
+            ));
+        let options = div()
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x_6()
-            .gap_y_2()
-            .child(labeled_toggle(
-                "Show",
-                [
-                    filter(None, "All"),
-                    filter(Some(AppKind::Application), "Apps"),
-                    filter(Some(AppKind::Service), "Services"),
-                    filter(Some(AppKind::Windows), "Windows"),
-                    filter(Some(AppKind::Kernel), "Kernel"),
-                ],
-            ))
+            .gap_3()
             .when(self.page == Page::Summary, |d| {
-                d.child(summary::controls(self, cx))
+                d.child(summary::controls(self, compact, cx))
             })
             // One period for every page showing use over time.
             .when(self.page != Page::Memory, |d| {
                 d.child(period::controls(self, cx))
             })
             .when(self.page == Page::Memory, |d| {
-                d.children(memory::controls(self, cx))
-            })
+                d.children(memory::controls(self, compact, cx))
+            });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x_4()
+            .gap_y_2()
+            .child(filters)
+            .child(options)
     }
 
     /// A row of the shown page's table; `i` is its index.
-    fn table_row(&self, i: usize, row: TableRow, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn table_row(&self, i: usize, row: TableRow, cx: &mut Context<Self>) -> Option<RowCells> {
         match (self.page, self.since_clear()) {
             (Page::Summary, false) => summary::row(self, i, row, cx),
             (Page::Summary, true) => summary_period::row(self, i, row, cx),
@@ -1159,88 +1400,67 @@ impl ApplicationsView {
         }
     }
 
+    /// The cells of the table's row `i`; the table asks for a row as it lays
+    /// it out, so only rows in view are built.
+    fn row_cells(&mut self, i: usize, cx: &mut Context<Self>) -> Option<RowCells> {
+        let row = *self.rows.get(i)?;
+        self.table_row(i, row, cx)
+    }
+
+    /// Sorts the shown page's table by `column`, or reverses it when it is
+    /// sorted by it already.
+    fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
+        let page = self.page as usize;
+        self.sorts[page] = self.sorts[page].clicked(column);
+        cx.notify();
+    }
+
     /// The shown page shows use since the period started (every page but Memory
     /// follows the one Period choice).
     fn since_clear(&self) -> bool {
         self.period == Period::SinceClear && self.page != Page::Memory
     }
 
-    fn table(
-        &self,
-        rows: Vec<TableRow>,
-        columns: &[ColumnSpec],
-        bar: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        // Only the rows in view are built and laid out; the table is redrawn on
-        // every hover change, so building all of them costs CPU time.
-        let list = uniform_list(
-            "app-table",
-            rows.len(),
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                range
-                    .filter_map(|i| this.table_row(i, *rows.get(i)?, cx))
-                    .collect::<Vec<AnyElement>>()
-            }),
-        );
-        let sort = self.sort();
-        let header_cell = |column: Column, label: &'static str, base: Div| {
-            let sorted = (sort.column == column).then_some(sort.descending);
-            let arrow = match sorted {
-                Some(true) => " ▾",
-                Some(false) => " ▴",
-                None => "",
-            };
-            base.id(("sort", column as usize))
-                .py_1()
-                .cursor_pointer()
-                .hover(|s| s.text_color(rgb(theme::TEXT)))
-                .when(sorted.is_some(), |d| d.text_color(rgb(theme::TEXT)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let page = this.page as usize;
-                    this.sorts[page] = this.sorts[page].clicked(column);
-                    cx.notify();
-                }))
-                .child(format!("{label}{arrow}"))
-        };
-        let header = div()
-            .flex()
-            .text_xs()
-            .text_color(rgb(theme::TEXT_MUTED))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(header_cell(Column::Name, "Name", name_cell()))
-            .children(columns.iter().map(|c| {
-                header_cell(c.column, c.label, numeric_cell(c.width))
-                    .when_some(c.tooltip, |d, tip| d.tooltip(tooltip::text(tip)))
-            }))
-            .when(bar, |d| d.child(div().w(px(COL_BAR)).flex_none()));
-        let min_width = NAME_MIN
-            + columns.iter().map(|c| c.width).sum::<f32>()
-            + if bar { COL_BAR } else { 0. };
-
-        crate::components::widgets::panel()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .gap_0()
-            .p_2()
-            .child(
-                scroll_table(
-                    "app-table-x",
-                    &self.table_scroll_x,
-                    &self.table_scroll,
-                    header,
-                    list,
-                    px(min_width),
-                )
-                .flex_1(),
-            )
+    /// The table's columns: the frozen name, the page's own and, on pages with
+    /// one, the bar. The name takes what the others leave of the table's
+    /// width, at least `NAME_MIN`; a narrower table scrolls sideways.
+    fn table_columns(&self, columns: &[ColumnSpec], bar: bool) -> Vec<TableCol> {
+        let others = columns.iter().map(|c| c.width).sum::<f32>() + if bar { COL_BAR } else { 0. };
+        let name = name_width(f32::from(self.table_width), others);
+        let mut cols = Vec::with_capacity(columns.len() + 2);
+        cols.push(TableCol {
+            key: "name".into(),
+            label: "Name",
+            width: name,
+            tooltip: None,
+            sort: Some(Column::Name),
+            right: false,
+        });
+        cols.extend(columns.iter().map(|c| TableCol {
+            key: format!("{:?}", c.column).into(),
+            label: c.label,
+            width: c.width,
+            tooltip: c.tooltip,
+            sort: Some(c.column),
+            right: true,
+        }));
+        if bar {
+            cols.push(TableCol {
+                key: "bar".into(),
+                label: "",
+                width: COL_BAR,
+                tooltip: None,
+                sort: None,
+                right: false,
+            });
+        }
+        cols
     }
 
     /// The row of an application: selectable, with an expander when it has
-    /// several processes, its kind icon and name. The caller adds the values.
-    fn app_row(&self, i: usize, app: AppIdentity, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// several processes, its kind icon and name, and its process count. The
+    /// caller adds the values.
+    fn app_row(&self, i: usize, app: AppIdentity, cx: &mut Context<Self>) -> RowCells {
         let key = app.key.to_string();
         let is_selected = self.selected.as_deref() == Some(app.key);
         // A single process is already the whole row; the detail panel names it.
@@ -1276,46 +1496,127 @@ impl ApplicationsView {
                             .text_color(rgb(theme::TEXT_MUTED)),
                     )
             });
-        table_row(i)
-            .cursor_pointer()
-            .map(|d| {
-                if is_selected {
-                    d.bg(rgb(theme::SELECTED))
-                } else {
-                    d.hover(|s| s.bg(rgb(theme::CHROME)))
-                }
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.select(key.clone(), cx)))
+        RowCells::new()
+            .selects(key, is_selected)
+            .dim(app.exited)
             .child(
                 name_cell()
-                    .flex()
-                    .items_center()
                     .gap_2()
                     .child(expander)
                     .child(kind_icon(("app-kind", i), app.kind))
                     .child(div().min_w(px(0.)).truncate().child(app.name.to_string())),
             )
-            .child(cell(COL_PROCESSES, app.processes.len().to_string()))
-            .when(app.exited, |d| d.opacity(EXITED_OPACITY))
+            .child(cell(app.processes.len().to_string()))
+    }
+}
+
+/// Width of the name column: what the other columns leave of the table's
+/// `table` width (its border and a pixel of rounding off), at least
+/// `NAME_MIN`.
+fn name_width(table: f32, others: f32) -> f32 {
+    (table - others - 3.).max(NAME_MIN)
+}
+
+/// Records in the view the width its parent was laid out at, and re-renders
+/// the view when it changed (the layout depends on it).
+fn measure(
+    view: WeakEntity<ApplicationsView>,
+    slot: fn(&mut ApplicationsView) -> &mut Pixels,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            let _ = view.update(cx, |view, cx| {
+                let width = slot(view);
+                if *width != bounds.size.width {
+                    *width = bounds.size.width;
+                    cx.notify();
+                }
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// One of a few options: a labelled button group where there is room, else a
+/// button naming the choice that opens a menu of them.
+fn choice<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    options: &[(T, &'static str)],
+    current: T,
+    compact: bool,
+    cx: &mut Context<ApplicationsView>,
+    pick: fn(&mut ApplicationsView, T, &mut Context<ApplicationsView>),
+) -> Div {
+    let options = options.iter().copied();
+    let control = div().flex_none().flex().items_center().gap_2();
+    if compact {
+        control.child(choice::menu(id, label, options, current, cx, pick))
+    } else {
+        control
+            .child(muted(label))
+            .child(choice::buttons(id, options, current, cx, pick))
     }
 }
 
 impl crate::views::MinSize for ApplicationsView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        gpui::size(px(MIN_WIDTH), px(MIN_HEIGHT))
     }
 }
 
 impl Render for ApplicationsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = div()
-            .size_full()
-            .p_5()
+        let fit = Fit::of(f32::from(self.width));
+        let view = cx.entity().downgrade();
+        let pages = Page::shown(self.present);
+        // The overflow menu only when the tabs do not fit (it would show
+        // regardless): known from the tabs' scroll range at the last layout,
+        // which changes only with the page's width, which re-renders.
+        let overflow = self.tabs_scroll.max_offset().x > px(0.);
+        let tabs = TabBar::new("app-pages")
+            .underline()
+            .small()
+            .track_scroll(&self.tabs_scroll)
+            .menu(overflow)
+            .selected_index(pages.iter().position(|&p| p == self.page).unwrap_or(0))
+            .children(pages.iter().map(|page| Tab::new().label(page.label())))
+            .suffix(self.refresh_stamp(fit, cx))
+            // `RootView` owns navigation: it shows the page and remembers it.
+            .on_click(cx.listener(move |_, ix: &usize, _, cx| {
+                if let Some(&page) = pages.get(*ix) {
+                    cx.emit(ShowPage(page));
+                }
+            }));
+        let header = div()
+            .flex_none()
+            .px_4()
+            .pt_1()
+            .pb_3()
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.controls(cx));
+            .child(tabs)
+            .child(self.controls(fit, cx));
+        // The page: one framed panel of header, table and footer.
+        let frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::PANEL))
+            .overflow_hidden()
+            .child(header);
+        let root = div()
+            .relative()
+            .size_full()
+            .p_4()
+            .child(measure(view.clone(), |v| &mut v.width));
+        let notice_body = |text: AnyElement| div().p_4().child(text);
 
         let since_clear = self.since_clear();
         // Traffic over a period is counted only elevated, and only by the trace.
@@ -1324,7 +1625,8 @@ impl Render for ApplicationsView {
             .as_ref()
             .is_some_and(|p| p.network.is_none());
         if self.page == Page::Network && since_clear && (!self.elevated || no_traffic) {
-            return root.child(network_period::unavailable(self, cx));
+            let unavailable = network_period::unavailable(self, cx).into_any_element();
+            return root.child(frame.child(notice_body(unavailable)));
         }
         let sort = self.sort();
         let selected = self.selected.as_deref();
@@ -1344,14 +1646,21 @@ impl Render for ApplicationsView {
             (Page::Npu, true) => npu_period::rows(self, sort, selected),
         };
         let Some(Rows { rows, selected }) = rows else {
-            return root.child(muted(match (self.page, since_clear) {
-                (Page::Memory, _) => "Scanning the working sets of all processes…",
-                (_, true) => "Measuring use since the start…",
-                (Page::Network, false) => "Listing every process's connections…",
-                (Page::Summary | Page::Cpu | Page::Disk, false) => "Measuring processor use…",
-                (Page::Gpu, false) => "Measuring GPU use…",
-                (Page::Npu, false) => "Measuring NPU use…",
-            }));
+            return root.child(
+                frame.child(notice_body(
+                    muted(match (self.page, since_clear) {
+                        (Page::Memory, _) => "Scanning the working sets of all processes…",
+                        (_, true) => "Measuring use since the start…",
+                        (Page::Network, false) => "Listing every process's connections…",
+                        (Page::Summary | Page::Cpu | Page::Disk, false) => {
+                            "Measuring processor use…"
+                        }
+                        (Page::Gpu, false) => "Measuring GPU use…",
+                        (Page::Npu, false) => "Measuring NPU use…",
+                    })
+                    .into_any_element(),
+                )),
+            );
         };
         self.inspect(
             selected
@@ -1379,7 +1688,7 @@ impl Render for ApplicationsView {
                 false,
             ),
             (Page::Cpu, false) => (cpu::status(self, cx), cpu::columns(), true),
-            (Page::Cpu, true) => (period::status(self, cx), period::columns(), true),
+            (Page::Cpu, true) => (period::status(self), period::columns(), true),
             (Page::Memory, _) => (
                 memory::status(self, cx),
                 memory::columns(self.mode, self.device_memory),
@@ -1391,7 +1700,7 @@ impl Render for ApplicationsView {
                 self.traffic(),
             ),
             (Page::Network, true) => (
-                network_period::status(self, cx),
+                network_period::status(self),
                 network_period::columns(),
                 true,
             ),
@@ -1402,13 +1711,13 @@ impl Render for ApplicationsView {
                 true,
             ),
             (Page::Gpu, false) => (
-                gpu::status(self, cx),
+                gpu::status(self),
                 gpu::columns(self.discrete_gpu, self.gpu_memory.is_some()),
                 true,
             ),
-            (Page::Gpu, true) => (gpu_period::status(self, cx), gpu_period::columns(), true),
-            (Page::Npu, false) => (npu::status(self, cx), npu::columns(), false),
-            (Page::Npu, true) => (npu_period::status(self, cx), npu_period::columns(), false),
+            (Page::Gpu, true) => (gpu_period::status(self), gpu_period::columns(), true),
+            (Page::Npu, false) => (npu::status(self), npu::columns(), false),
+            (Page::Npu, true) => (npu_period::status(self), npu_period::columns(), false),
         };
         let detail = selected.and_then(|key| match (self.page, since_clear) {
             (Page::Summary, false) => summary::detail(self, &key, cx),
@@ -1425,41 +1734,59 @@ impl Render for ApplicationsView {
             (Page::Npu, true) => npu_period::detail(self, &key),
             (Page::Disk, true) => disk_period::detail(self, &key),
         });
-        root.children(status).child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .gap_4()
-                .child(self.table(rows, &columns, bar, cx))
-                .children(detail.map(|panel| {
-                    scroll_y("app-detail", &self.detail_scroll, panel)
-                        .w(px(DETAIL_WIDTH))
-                        .flex_none()
-                        .h_full()
-                        .child(self.close_detail(cx))
-                })),
+
+        let table_columns = self.table_columns(&columns, bar);
+        let empty = if self.filter.is_none() && self.query.trim().is_empty() {
+            "Nothing to list."
+        } else {
+            "No application matches the filters."
+        };
+        let count = rows.len();
+        self.rows = rows;
+        self.table.update(cx, |table, cx| {
+            if table.delegate_mut().set(count, table_columns, sort, empty) {
+                table.refresh(cx);
+            }
+        });
+
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(measure(view, |v| &mut v.table_width))
+                    .child(DataTable::new(&self.table).bordered(false).stripe(false)),
+            )
+            .children(detail.map(|panel| {
+                // Part of the frame: no box of its own.
+                let panel = panel.border_0().rounded_none();
+                scroll_y("app-detail", &self.detail_scroll, panel)
+                    .w(px(DETAIL_WIDTH))
+                    .flex_none()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(self.close_detail(cx))
+            }));
+        root.child(
+            frame
+                .child(body)
+                .when(!status.is_empty(), |d| d.child(self.footer(status, cx))),
         )
     }
 }
 
-/// A row of an applications table, `row` its index; all rows have one height.
-fn table_row(row: usize) -> Stateful<Div> {
-    div()
-        .id(("row", row))
-        .w_full()
-        .h(px(ROW_HEIGHT))
-        .flex()
-        .items_center()
-        .text_sm()
-        .border_b_1()
-        .border_color(rgb(theme::BORDER))
-}
-
 /// The row of a process of an expanded application, indented under the
 /// application's name; `row` is its index in the table. The caller adds the
-/// values; the name takes the process-count column too.
-fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> Stateful<Div> {
+/// values; the process count is left empty.
+fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> RowCells {
     // A window title says the most; the image name only when it is not the
     // application's own or there is no role to tell the processes apart.
     let label = p.window_titles.first().cloned().or_else(|| {
@@ -1470,18 +1797,11 @@ fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> State
         Some(exit) => Some(exit_label(exit)),
         None => more_windows(p.window_titles),
     };
-    let exited = p.exit.is_some();
-    table_row(row)
-        .hover(|s| s.bg(rgb(theme::CHROME)))
-        .when(exited, |d| d.opacity(EXITED_OPACITY))
+    RowCells::new()
+        .dim(p.exit.is_some())
         .child(
-            div()
-                .flex_1()
-                .min_w(px(NAME_MIN + COL_PROCESSES))
-                .px_2()
+            name_cell()
                 .id(("process-name", row))
-                .flex()
-                .items_center()
                 .gap_2()
                 .tooltip(tooltip::text(process_tooltip(&p)))
                 // Under the application's kind icon.
@@ -1505,6 +1825,7 @@ fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> State
                         .child(suffix)
                 })),
         )
+        .child(div())
 }
 
 /// Most characters of a command line shown in a tooltip.
@@ -1602,7 +1923,7 @@ fn process_label(p: &ProcessIdentity) -> String {
 
 /// The exited processes of an application summed up in one row (see
 /// `EXITED_ROWS`); `images` are their image names. The caller adds the values.
-fn exited_row(row: usize, images: &[&str]) -> Stateful<Div> {
+fn exited_row(row: usize, images: &[&str]) -> RowCells {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for image in images {
         match counts
@@ -1620,17 +1941,11 @@ fn exited_row(row: usize, images: &[&str]) -> Stateful<Div> {
         .map(|(name, n)| format!("{n} × {name}"))
         .collect::<Vec<_>>()
         .join("\n");
-    table_row(row)
-        .hover(|s| s.bg(rgb(theme::CHROME)))
-        .opacity(EXITED_OPACITY)
+    RowCells::new()
+        .dim(true)
         .child(
-            div()
-                .flex_1()
-                .min_w(px(NAME_MIN + COL_PROCESSES))
-                .px_2()
+            name_cell()
                 .id(("exited-name", row))
-                .flex()
-                .items_center()
                 .gap_2()
                 .tooltip(tooltip::text(format!(
                     "Exited in the last 10 seconds:\n{tooltip}"
@@ -1643,6 +1958,7 @@ fn exited_row(row: usize, images: &[&str]) -> Stateful<Div> {
                         .child(format!("{} exited processes", images.len())),
                 ),
         )
+        .child(div())
 }
 
 /// What a process does in its application, e.g. "Renderer".
@@ -1751,15 +2067,6 @@ fn kind_description(kind: AppKind) -> &'static str {
     }
 }
 
-fn labeled_toggle(label: &'static str, options: impl IntoIterator<Item = Stateful<Div>>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(muted(label))
-        .child(segmented(options))
-}
-
 fn big_number(label: &'static str, value: String) -> Div {
     div().child(muted(label)).child(
         div()
@@ -1771,8 +2078,8 @@ fn big_number(label: &'static str, value: String) -> Div {
 
 fn notice(text: impl IntoElement) -> Div {
     div()
-        .px_3()
-        .py_2()
+        .px_2()
+        .py_1()
         .rounded_md()
         .border_1()
         .border_color(rgb(theme::BORDER))
@@ -1782,26 +2089,25 @@ fn notice(text: impl IntoElement) -> Div {
         .child(text)
 }
 
-/// The name column: takes the width the numeric columns leave over, at least
-/// `NAME_MIN` (the table then scrolls horizontally).
+/// The content of a name cell: fills the table's cell, its parts in a row.
 fn name_cell() -> Div {
-    div().flex_1().min_w(px(NAME_MIN)).px_2()
+    div().size_full().px_2().flex().items_center()
 }
 
-/// An empty right-aligned numeric column.
-fn numeric_cell(width: f32) -> Div {
-    // Fixed width, so the name column absorbs a narrow window and headers stay
-    // aligned with values.
-    div().w(px(width)).flex_none().px_2().flex().justify_end()
-}
-
-fn cell(width: f32, text: impl Into<SharedString>) -> Div {
-    numeric_cell(width).child(text.into())
+/// A right-aligned amount filling the table's cell (the column sets the width).
+fn cell(text: impl Into<SharedString>) -> Div {
+    div()
+        .size_full()
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_end()
+        .child(text.into())
 }
 
 /// The bar column of a row.
 fn bar_cell(bar: Div) -> Div {
-    div().w(px(COL_BAR)).flex_none().px_2().child(bar)
+    div().size_full().px_2().flex().items_center().child(bar)
 }
 
 /// One coloured part of a bar.
@@ -1926,7 +2232,7 @@ mod tests {
             a,
             mode: SharedMode::Fair,
         };
-        table_rows(&source, filter, sort, expanded, None).rows
+        table_rows(&source, filter, "", sort, expanded, None).rows
     }
 
     fn sorted(apps: Vec<AppAttribution>, sort: Sort) -> Vec<String> {
@@ -2000,6 +2306,72 @@ mod tests {
     }
 
     #[test]
+    fn options_become_menus_in_a_narrow_page() {
+        assert_eq!(Fit::of(1400.), Fit::Wide);
+        assert_eq!(Fit::of(COMPACT_WIDTH), Fit::Wide);
+        assert_eq!(Fit::of(COMPACT_WIDTH - 1.), Fit::Compact);
+        assert_eq!(Fit::of(NARROW_WIDTH), Fit::Compact);
+        assert_eq!(Fit::of(NARROW_WIDTH - 1.), Fit::Narrow);
+        // Before the first layout.
+        assert_eq!(Fit::of(0.), Fit::Narrow);
+    }
+
+    #[test]
+    fn the_name_column_takes_what_the_others_leave() {
+        assert_eq!(name_width(1003., 600.), 400.);
+        // Never narrower than its minimum: the table scrolls sideways instead.
+        assert_eq!(name_width(500., 600.), NAME_MIN);
+        assert_eq!(name_width(0., 600.), NAME_MIN);
+    }
+
+    #[test]
+    fn gpu_and_npu_pages_exist_only_with_the_hardware() {
+        let present = |gpu, npu| Present {
+            gpu,
+            npu,
+            bluetooth: false,
+            power: false,
+        };
+        assert_eq!(
+            Page::shown(present(false, false)),
+            [
+                Page::Summary,
+                Page::Cpu,
+                Page::Memory,
+                Page::Network,
+                Page::Disk
+            ]
+        );
+        assert_eq!(Page::shown(present(true, true)), Page::ALL);
+        assert!(!Page::shown(present(true, false)).contains(&Page::Npu));
+        assert!(!Page::shown(present(false, true)).contains(&Page::Gpu));
+    }
+
+    #[test]
+    fn the_name_filter_keeps_applications_named_or_running_a_matching_process() {
+        let mut a = attribution();
+        a.processes[2].name = "Search.exe".into();
+        let source = memory::Source {
+            a: &a,
+            mode: SharedMode::Fair,
+        };
+        let listed = |query| {
+            let by_name = Sort {
+                column: Column::Name,
+                descending: false,
+            };
+            table_rows(&source, None, query, by_name, &HashSet::new(), None).rows
+        };
+        assert_eq!(listed(""), [TableRow::App(1), TableRow::App(0)]);
+        // By name, ignoring case and surrounding spaces.
+        assert_eq!(listed(" B "), [TableRow::App(0)]);
+        // By a process's image name.
+        assert_eq!(listed("search"), [TableRow::App(1)]);
+        assert_eq!(listed("x.exe"), [TableRow::App(0)]);
+        assert!(listed("nothing").is_empty());
+    }
+
+    #[test]
     fn table_rows_list_sorted_apps_with_expanded_processes() {
         let a = attribution();
         let sort = Sort::by(Column::Commit);
@@ -2065,7 +2437,7 @@ mod tests {
         let expanded: HashSet<String> = ["app".to_string()].into();
         let sort = Sort::by(Column::Cpu);
         let rows =
-            |cpu: &AppsCpu| table_rows(&cpu::Source { cpu }, None, sort, &expanded, None).rows;
+            |cpu: &AppsCpu| table_rows(&cpu::Source { cpu }, None, "", sort, &expanded, None).rows;
 
         // Busier exited processes still come after the running one.
         let few = cpu_with_exited(0.1, &[0.2, 0.3]);
@@ -2270,7 +2642,7 @@ mod tests {
         };
         let none = HashSet::new();
         let sort = Sort::by(Column::Commit);
-        let selected = |filter, key| table_rows(&source, filter, sort, &none, key).selected;
+        let selected = |filter, key| table_rows(&source, filter, "", sort, &none, key).selected;
         assert_eq!(selected(None, Some("b")).as_deref(), Some("b"));
         assert_eq!(selected(None, None), None);
         assert_eq!(selected(Some(AppKind::Service), Some("b")), None);

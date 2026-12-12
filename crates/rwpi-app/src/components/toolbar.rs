@@ -5,8 +5,7 @@
 //! drawn as Settings › Display › Toolbar says ([`Layout`]).
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, relative, rgb, svg, Anchor, App, Bounds, Div,
-    ElementId, Pixels, Stateful, Window,
+    div, prelude::*, px, relative, rgb, svg, App, Bounds, Div, ElementId, Pixels, Stateful, Window,
 };
 
 use crate::{
@@ -158,14 +157,9 @@ pub struct AreaTab {
     pub figure: Option<TabFigure>,
     /// Its area is shown.
     pub selected: bool,
-    /// Its views pop-up is showing.
-    pub open: bool,
-    /// It has such a pop-up, which then stands in for a tooltip.
-    pub has_views: bool,
 }
 
-/// An area tab, drawn as `layout` says. The caller adds `on_click`/`on_hover`
-/// and the views as a child.
+/// An area tab, drawn as `layout` says. The caller adds `on_click`.
 pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> Stateful<Div> {
     let AreaTab {
         icon,
@@ -173,18 +167,13 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
         short_label,
         figure,
         selected,
-        open,
-        has_views,
     } = tab;
     let name = layout.name(label, short_label);
     let figure_in_tip = layout.usage == ToolbarUsage::Background;
-    let tip =
-        (!has_views && (name != Some(label) || (figure_in_tip && figure.is_some()))).then(|| {
-            match &figure {
-                Some(figure) if figure_in_tip => format!("{label}: {}", figure.text),
-                _ => label.to_string(),
-            }
-        });
+    let tip = (name != Some(label) || (figure_in_tip && figure.is_some())).then(|| match &figure {
+        Some(figure) if figure_in_tip => format!("{label}: {}", figure.text),
+        _ => label.to_string(),
+    });
     let meter = figure.as_ref().map(|f| f.meter.clamp(0., 1.));
     let (same_line, next_line) = match layout.usage {
         ToolbarUsage::SameLine => (figure, None),
@@ -266,7 +255,6 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
                     .hover(|s| s.bg(rgb(theme::PANEL)))
             }
         })
-        .when(open, |d| d.bg(rgb(theme::PANEL)))
         // The meter fills the tab from the bottom, behind its icon and name.
         .when(layout.usage == ToolbarUsage::Background, |d| {
             d.children(meter.map(|meter| {
@@ -345,113 +333,6 @@ fn next_line_figure(figure: Option<TabFigure>) -> Div {
                 )
                 .child(div().relative().child(figure.text))
         }))
-}
-
-/// Size across the strip of a [`views_group`], borders included: its height under
-/// or over a horizontal toolbar, its width beside a vertical one. It starts on
-/// the toolbar's border line and ends on the strip's border line, so its own
-/// borders there coincide with those lines.
-const VIEWS_HEIGHT: f32 = 34.;
-const VIEWS_WIDTH: f32 = 92.;
-
-/// Size of the [`view_strip`] across it: its height next to a horizontal toolbar,
-/// its width next to a vertical one.
-pub fn strip_thickness(position: ToolbarPosition) -> Pixels {
-    px(if position.vertical() {
-        VIEWS_WIDTH
-    } else {
-        VIEWS_HEIGHT
-    } - 1.)
-}
-
-/// Space between the toolbar and the page for the shown area's views. The views
-/// themselves are a [`views_group`] placed next to the area's tab, over this strip.
-pub fn view_strip(position: ToolbarPosition) -> Div {
-    // The group overlaps the toolbar's 1 px border, so the strip is 1 px less.
-    let strip = div().flex_none().border_color(rgb(theme::BORDER));
-    match position {
-        ToolbarPosition::Top => strip.w_full().h(strip_thickness(position)).border_b_1(),
-        ToolbarPosition::Bottom => strip.w_full().h(strip_thickness(position)).border_t_1(),
-        ToolbarPosition::Left => strip.h_full().w(strip_thickness(position)).border_r_1(),
-        ToolbarPosition::Right => strip.h_full().w(strip_thickness(position)).border_l_1(),
-    }
-}
-
-/// An area's views as buttons, framed: a row beside a horizontal toolbar, a
-/// column beside a vertical one. In the strip only the borders across it show
-/// (the others fall on the toolbar's and strip's lines); as the pop-up for a
-/// hovered tab (`popup`) it also gets a background, rounded corners away from the
-/// toolbar and a shadow, in the very same place, so the pop-up previews the strip.
-pub fn views_group(
-    id: impl Into<ElementId>,
-    position: ToolbarPosition,
-    popup: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .gap_1()
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .map(|d| {
-            if position.vertical() {
-                d.w(px(VIEWS_WIDTH)).flex_col().p_1()
-            } else {
-                d.h(px(VIEWS_HEIGHT)).items_center().px_1()
-            }
-        })
-        .when(popup, |d| {
-            d.bg(rgb(theme::BACKGROUND))
-                .shadow_lg()
-                .map(|d| match position {
-                    ToolbarPosition::Top => d.rounded_b_lg(),
-                    ToolbarPosition::Bottom => d.rounded_t_lg(),
-                    ToolbarPosition::Left => d.rounded_r_lg(),
-                    ToolbarPosition::Right => d.rounded_l_lg(),
-                })
-        })
-}
-
-/// `views` (a [`views_group`]) placed on the far side of a tab from the toolbar,
-/// over the strip: centred on a horizontal toolbar's tab, level with a vertical
-/// one's, snapped inside the window near its edges. Deferred so the pop-up draws
-/// over the page; `priority` puts the pop-up above the strip. Add it as the tab's
-/// child.
-pub fn place_views(position: ToolbarPosition, views: Stateful<Div>, priority: usize) -> Div {
-    // Absolute positions are inside the tab's underline border; the offsets move
-    // the group out to the tab's edge, onto the toolbar's border line.
-    let (holder, anchor, offset) = match position {
-        ToolbarPosition::Top => (
-            div().absolute().top_full().left(relative(0.5)),
-            Anchor::TopCenter,
-            point(px(0.), TAB_UNDERLINE),
-        ),
-        ToolbarPosition::Bottom => (
-            div().absolute().bottom_full().left(relative(0.5)),
-            Anchor::BottomCenter,
-            point(px(0.), -TAB_UNDERLINE),
-        ),
-        ToolbarPosition::Left => (
-            div().absolute().left_full().top_0(),
-            Anchor::TopLeft,
-            point(TAB_UNDERLINE, px(0.)),
-        ),
-        ToolbarPosition::Right => (
-            div().absolute().right_full().top_0(),
-            Anchor::TopRight,
-            point(-TAB_UNDERLINE, px(0.)),
-        ),
-    };
-    holder.child(
-        deferred(
-            anchored()
-                .anchor(anchor)
-                .offset(offset)
-                .snap_to_window_with_margin(px(8.))
-                .child(views),
-        )
-        .with_priority(priority),
-    )
 }
 
 /// An icon-only toolbar button, named by its tooltip. The caller adds `on_click`.

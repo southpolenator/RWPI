@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, AnyElement, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::npu::{format_busy, NpuPeriod};
@@ -17,8 +17,8 @@ use super::npu::COL_NPU;
 use super::summary_period::instance;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
+    Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -95,6 +95,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
     Some(table_rows(
         &source,
         view.filter,
+        &view.query,
         sort,
         &view.expanded,
         selected,
@@ -110,8 +111,8 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
-    let mut lines = vec![view.refresh_row(cx)];
+pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+    let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if let Some((period, npu)) = data(view) {
         let total = npu.total();
@@ -131,9 +132,9 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     lines
 }
 
-fn cells(row: Stateful<Div>, busy: Duration, average: f64) -> Stateful<Div> {
-    row.child(cell(COL_TIME, format_busy(busy)).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(COL_NPU, format_share(average)))
+fn cells(row: RowCells, busy: Duration, average: f64) -> RowCells {
+    row.child(cell(format_busy(busy)).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_share(average)))
 }
 
 pub(super) fn row(
@@ -141,20 +142,20 @@ pub(super) fn row(
     i: usize,
     row: TableRow,
     cx: &mut Context<ApplicationsView>,
-) -> Option<AnyElement> {
+) -> Option<RowCells> {
     let (period, npu) = data(view)?;
     let average = |busy| npu.share(busy, period.measured);
     Some(match row {
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let busy = busy_of(period, npu, &a.processes);
-            cells(view.app_row(i, a.into(), cx), busy, average(busy)).into_any_element()
+            cells(view.app_row(i, a.into(), cx), busy, average(busy))
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
             let busy = busy_of(period, npu, &[process]);
-            cells(row, busy, average(busy)).into_any_element()
+            cells(row, busy, average(busy))
         }
         TableRow::Exited { app } => {
             let a = period.apps.get(app)?;
@@ -169,7 +170,7 @@ pub(super) fn row(
                 .map(|&p| period.processes[p].name.as_str())
                 .collect();
             let busy = busy_of(period, npu, &exited);
-            cells(exited_row(i, &images), busy, average(busy)).into_any_element()
+            cells(exited_row(i, &images), busy, average(busy))
         }
     })
 }
