@@ -40,7 +40,7 @@ use crate::{
         memory::MemoryView,
         network::NetworkView,
         npu::NpuView,
-        overview::OverviewView,
+        overview::{Open, OverviewView, Target},
         power::PowerView,
         service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
@@ -306,6 +306,19 @@ impl Area {
         }
     }
 
+    fn of_target(target: Target) -> Self {
+        match target {
+            Target::Cpu => Area::Cpu,
+            Target::Memory => Area::Memory,
+            Target::Disk => Area::Disk,
+            Target::Network => Area::Network,
+            Target::Gpu => Area::Gpu,
+            Target::Npu => Area::Npu,
+            Target::Bluetooth => Area::Bluetooth,
+            Target::Power => Area::Power,
+        }
+    }
+
     fn default_screen(self) -> Screen {
         match self {
             Area::Overview => Screen::Overview,
@@ -538,6 +551,11 @@ impl RootView {
         })
         .detach();
         let present = Present::of(cx);
+        let overview = cx.new(OverviewView::new);
+        cx.subscribe(&overview, |this, _, Open(target): &Open, cx| {
+            this.open_area(Area::of_target(*target), cx)
+        })
+        .detach();
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
         cx.subscribe_in(
             &applications,
@@ -566,7 +584,7 @@ impl RootView {
         let mut this = Self {
             screen: Screen::Overview,
             last_screens: Vec::new(),
-            overview: cx.new(|_| OverviewView::new()),
+            overview,
             cpu: cx.new(CpuView::new),
             memory: cx.new(MemoryView::new),
             network: cx.new(NetworkView::new),
@@ -600,6 +618,9 @@ impl RootView {
         // periodic wake-up costs battery.
         self.applications
             .update(cx, |view, cx| view.show(screen.applications_page(), cx));
+        self.overview.update(cx, |view, cx| {
+            view.set_active(screen == Screen::Overview, cx)
+        });
         self.memory
             .update(cx, |view, cx| view.set_active(screen == Screen::Memory, cx));
         self.cpu
@@ -733,6 +754,8 @@ impl RootView {
                                 .update(cx, |view, cx| view.set_active(false, cx));
                             this.disk.update(cx, |view, cx| view.set_active(false, cx));
                             this.power.update(cx, |view, cx| view.set_active(false, cx));
+                            this.overview
+                                .update(cx, |view, cx| view.set_active(false, cx));
                             this.handoff.borrow_mut().replace(handoff);
                         });
                         cx.update(|cx| {

@@ -46,6 +46,7 @@ windows = { workspace = true, features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_Time",
+    "Win32_System_UpdateAgent",
     "Win32_UI_Shell",
     "Win32_System_Services",
     "Win32_Storage_FileSystem",

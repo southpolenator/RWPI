@@ -15,3 +15,4 @@ pub mod npu;
 pub mod power;
 pub mod process_map;
 pub mod roles;
+pub mod system;

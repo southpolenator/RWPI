@@ -28,11 +28,13 @@ crates/
       hash.rs             FastMap: fast hasher for the page maps
       history.rs          History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
       roles.rs            role of a process within its app (renderer, GPU, …) from its command line
+      system.rs           SystemInfo (edition, build, maker and model, firmware), RestartReason, Windows Update status, date conversions
       memory.rs           MemorySnapshot, breakdown into categories, app grouping, format_bytes
       network.rs          adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
       process_map.rs      ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
     src/collectors/       Windows data sources
-      system.rs           static system info (Windows version via RtlGetVersion)
+      system.rs           static system info: Windows version (RtlGetVersion), edition, build, model, firmware (registry), restart pending, boot time
+      updates.rs          Windows Update (COM): last installed update, updates not installed yet
       power.rs            power source (battery or plugged in) and local time
       elevation.rs        elevation check, elevated restart and elevated runs (UAC)
       memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
@@ -341,6 +343,37 @@ CPU tab's total load are the same readings.
   scrolls sideways under it); its header sorts as before (`Sort::clicked`).
   Each page still builds a whole row (`RowCells`): the table asks for a row as
   it lays it out, so only rows in view are built, and takes its cells one by one.
+
+### Overview
+
+The Overview (`views/overview.rs`) is laid out as Task Manager's Performance page:
+a list on the left (System, CPU, Memory, each disk, listed network adapter, GPU
+and NPU, Bluetooth, Battery/Power; only what the machine has), each with a small
+chart of about the last minute (1 s per pixel) and its current figures, and on
+the right the selected entry's page: a large chart (the charts' 0.5 s per
+pixel), key figures, details, and a link to its own view (`Open`, handled by
+`RootView`). The charts are drawn from the providers' histories, which are
+sampled anyway. While shown, it demands the disks' and adapters' full samples
+(their names; ~0.6 ms each) and, for the selected entry only, the CPU's full
+samples (process counts) or memory snapshots (commit, pools).
+
+The System entry (selected when the app starts) shows Windows (edition, version,
+OS build, install date, computer name, start and up time), Windows Update and
+the device (maker, model, processor, RAM, GPUs and NPUs, BIOS, firmware, Secure
+Boot, virtualization). Sources: `collectors::system` reads the registry once
+(`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`: `ProductName`, which says
+"Windows 10" on Windows 11 too and is corrected by build, `DisplayVersion`,
+`CurrentBuild`, `UBR`, `InstallTime`; `HKLM\HARDWARE\DESCRIPTION\System\BIOS`;
+the Secure Boot state), `GetFirmwareType`, `GetComputerNameExW`, and for
+virtualization `PF_VIRT_FIRMWARE_ENABLED` or a hypervisor present (CPUID),
+which hides the feature. A restart is pending when Windows Update's
+`RebootRequired` or component servicing's `RebootPending` key exists (read
+each time the view is shown; `PendingFileRenameOperations` is left out: any
+installer sets it). `collectors::updates` uses the Windows Update Agent (COM,
+on a thread of its own): the latest successful installation from its history
+(~30 ms, once, when the view is first shown) and, only when the user clicks
+Check, the software updates not installed or hidden, searched offline against
+Windows Update's last scan (no server contacted; measured ~10 s).
 
 ### Battery and CPU use
 
@@ -1855,7 +1888,7 @@ page in Settings can install the matching build.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (Windows version), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
+Overview (every device at a glance, System page), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
 CPU, Memory, Network, Disk, GPU, NPU) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
