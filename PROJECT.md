@@ -13,6 +13,7 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 crates/
   rwpi-data/            the data library the UI and the service share
+    build.rs              the build's identity (`RWPI_BUILD`, `protocol::BUILD`): a hash of the code the service runs
     src/model/            platform-independent data model (no Windows calls)
       app_cpu.rs          per-application CPU use from two process-list readings
       app_energy.rs       Windows' energy estimate per process: E3's application names matched to processes (AppsEnergy, split_energy)

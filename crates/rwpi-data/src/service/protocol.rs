@@ -1,8 +1,10 @@
 //! Messages between the UI and the RWPI service, encoded with rkyv. Requests
 //! and short replies go over the pipe; answers, which can be large (a memory
 //! scan), are written to the client's shared section and announced by a reply.
-//! Both ends must be built from the same source: the handshake compares
-//! [`VERSION`]. The handshake itself is not rkyv but a fixed 8-byte message
+//! Both ends must speak the same protocol: the handshake compares [`VERSION`],
+//! and the welcome tells the UI the service's [`BUILD`], so a service built from
+//! other code is noticed too (and offered an update) though the UI can use it.
+//! The handshake itself is not rkyv but a fixed 8-byte message
 //! ([`hello`], [`other_version`]) that never changes, so builds that speak
 //! different versions can always tell each other theirs (the UI then offers to
 //! update the service).
@@ -25,7 +27,12 @@ use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
+
+/// Identity of the code the service runs: a hash of this crate's and the
+/// service's sources and the dependencies' versions (`build.rs`). The same in a
+/// UI and a service built from the same sources.
+pub const BUILD: &str = env!("RWPI_BUILD");
 
 /// First message of a connection, from the UI: "RWPI" and its version.
 const HELLO: [u8; 4] = *b"RWPI";
@@ -98,6 +105,8 @@ pub enum Reply {
     /// value in the client process) and its size.
     Welcome {
         elevated: bool,
+        /// The service's [`BUILD`].
+        build: String,
         section: u64,
         capacity: u64,
     },

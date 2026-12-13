@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 
 use super::history::HistoryKeeper;
-use super::protocol::{decode, encode, other_version, read_hello, Answer, Call, Reply, VERSION};
+use super::protocol::{
+    decode, encode, other_version, read_hello, Answer, Call, Reply, BUILD, VERSION,
+};
 use crate::collectors::pipe::{ClientIdentity, Connection, Listener};
 use crate::collectors::privileged::{Host, HostClient, Privileged};
 use crate::collectors::shm;
@@ -132,6 +134,7 @@ fn serve_client(
     let mut section = shm::Writer::create(INITIAL_SECTION)?;
     connection.writer.write(&encode(&Reply::Welcome {
         elevated: host.elevated(),
+        build: BUILD.to_string(),
         section: section.share_with(client.pid)?,
         capacity: section.capacity() as u64,
     })?)?;

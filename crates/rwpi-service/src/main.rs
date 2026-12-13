@@ -6,9 +6,9 @@
 //! ```text
 //! rwpi-service --service              run under the service control manager (as installed)
 //! rwpi-service [--console]            serve from a console (as administrator; development)
-//! rwpi-service install [--user SID] [--protocol VERSION]
+//! rwpi-service install [--user SID] [--build BUILD]
 //!                                     install or update the service, serving SID (administrator);
-//!                                     refused if VERSION is not this build's protocol
+//!                                     refused if BUILD is not this build (`protocol::BUILD`)
 //! rwpi-service uninstall              remove the service (administrator)
 //! ```
 //!
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.is::<ProtocolMismatch>() => ExitCode::from(service_control::EXIT_OTHER_BUILD),
+        Err(e) if e.is::<OtherBuild>() => ExitCode::from(service_control::EXIT_OTHER_BUILD),
         Err(e) => {
             tracing::error!("{e:#}");
             eprintln!("rwpi-service: {e:#}");
@@ -76,15 +76,15 @@ fn run(args: &[String]) -> anyhow::Result<()> {
 
 /// `install` was asked for by a UI of another build.
 #[derive(Debug)]
-struct ProtocolMismatch;
+struct OtherBuild;
 
-impl std::fmt::Display for ProtocolMismatch {
+impl std::fmt::Display for OtherBuild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the UI speaks another protocol version")
+        f.write_str("the UI is another build")
     }
 }
 
-impl std::error::Error for ProtocolMismatch {}
+impl std::error::Error for OtherBuild {}
 
 fn log_to_stderr() {
     tracing_subscriber::fmt()
@@ -105,25 +105,25 @@ fn install(args: &[String]) -> anyhow::Result<()> {
     // The UI passes its user: run with another administrator's credentials, the
     // elevated process is that administrator, not the user who asked.
     let mut user = None;
-    let mut protocol = None;
+    let mut build = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match (flag.as_str(), rest.next()) {
             ("--user", Some(sid)) => user = Some(sid.clone()),
-            ("--protocol", Some(version)) => protocol = Some(version.clone()),
-            _ => anyhow::bail!("usage: rwpi-service install [--user SID] [--protocol VERSION]"),
+            ("--build", Some(id)) => build = Some(id.clone()),
+            _ => anyhow::bail!("usage: rwpi-service install [--user SID] [--build BUILD]"),
         }
     }
-    // The UI passes its protocol version: Update copies the rwpi-service.exe next
-    // to it, which may be another build (rebuilt rwpi.exe alone), and installing
-    // that would leave a service the UI cannot use.
-    if let Some(version) = protocol {
-        if version != protocol::VERSION.to_string() {
+    // The UI passes its build: Update copies the rwpi-service.exe next to it,
+    // which may be another build (rebuilt rwpi.exe alone), and installing that
+    // would leave a service the UI cannot use, or one without its changes.
+    if let Some(build) = build {
+        if build != protocol::BUILD {
             eprintln!(
-                "rwpi-service: this build speaks protocol {}, the UI {version}; build both",
-                protocol::VERSION
+                "rwpi-service: this is build {}, the UI {build}; build both",
+                protocol::BUILD
             );
-            return Err(ProtocolMismatch.into());
+            return Err(OtherBuild.into());
         }
     }
     let user = match user {

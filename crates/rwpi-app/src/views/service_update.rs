@@ -1,6 +1,6 @@
 //! Asks, at startup, whether to update the installed RWPI service when it is
-//! another build of RWPI (its protocol version differs), which this app cannot
-//! use: one click, then the UAC prompt. A modal panel like the Settings dialog;
+//! another build of RWPI: of another protocol version, which this app cannot
+//! use, or built from other code (`OtherBuild`): one click, then the UAC prompt. A modal panel like the Settings dialog;
 //! "Not now", Escape or a click outside dismisses it.
 
 use gpui::{
@@ -11,7 +11,7 @@ use gpui::{
 use super::settings::{button, Dismissed, ServiceAction};
 use crate::{
     components::widgets::{heading, muted},
-    provider::DataProvider,
+    provider::{DataProvider, OtherBuild},
     theme,
 };
 
@@ -80,6 +80,13 @@ impl ServiceUpdatePrompt {
 
 impl Render for ServiceUpdatePrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let explanation = match DataProvider::global(cx).service.read(cx).other_build {
+            Some(OtherBuild::Code) => {
+                "It is from another build of RWPI. RWPI uses it, but without this build's \
+                 changes to what the service collects."
+            }
+            _ => "It does not match this version of RWPI, so RWPI is not using it.",
+        };
         let width = WIDTH
             .min(f32::from(window.viewport_size().width) - 32.)
             .max(0.);
@@ -123,11 +130,7 @@ impl Render for ServiceUpdatePrompt {
             .border_color(rgb(theme::border()))
             .shadow_lg()
             .child(heading("The RWPI service needs an update"))
-            .child(
-                div()
-                    .text_sm()
-                    .child("It does not match this version of RWPI, so RWPI is not using it."),
-            )
+            .child(div().text_sm().child(explanation))
             .children(self.outcome.clone().map(muted))
             .child(div().flex().justify_end().child(buttons));
         // The backdrop takes all mouse input, so the window behind stays inert.

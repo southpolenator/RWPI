@@ -36,8 +36,13 @@ pub const CONSOLE_SERVICE_VARIABLE: &str = "RWPI_SERVICE_CONSOLE";
 pub enum Origin {
     /// In this process.
     Local { elevated: bool },
-    /// In the RWPI service, process `pid`.
-    Service { pid: u32, elevated: bool },
+    /// In the RWPI service, process `pid`; with `other_build`, one built from other
+    /// code than this UI (usable, but to be updated).
+    Service {
+        pid: u32,
+        elevated: bool,
+        other_build: bool,
+    },
 }
 
 impl Origin {
@@ -139,16 +144,30 @@ pub fn with_running_service<T>(
     }
 }
 
-/// The charts' history the installed service keeps; `None` without the service,
-/// or while it keeps none.
-pub fn installed_chart_history() -> anyhow::Result<Option<super::history::ChartHistory>> {
+/// What a UI learns from the installed service at startup.
+pub struct InstalledService {
+    /// The service runs other code than this UI ([`ServiceClient::other_build`]).
+    pub other_build: bool,
+    /// The charts' history it keeps; `None` while it keeps none.
+    pub history: Option<super::history::ChartHistory>,
+}
+
+/// Connects to the installed service once; `None` without it. A service of
+/// another protocol version is an [`OtherVersion`](super::client::OtherVersion)
+/// error.
+pub fn installed_service() -> anyhow::Result<Option<InstalledService>> {
     let Some(mut service) = connect_installed()? else {
         return Ok(None);
     };
-    if service.background()? == super::history::Background::OFF {
-        return Ok(None);
-    }
-    Ok(Some(service.chart_history()?))
+    let history = if service.background()? == super::history::Background::OFF {
+        None
+    } else {
+        Some(service.chart_history()?)
+    };
+    Ok(Some(InstalledService {
+        other_build: service.other_build(),
+        history,
+    }))
 }
 
 impl Source {
@@ -189,9 +208,15 @@ impl Source {
                         "not elevated"
                     }
                 );
+                if service.other_build() {
+                    tracing::warn!(
+                        "the RWPI service is built from other code than this UI; update it"
+                    );
+                }
                 self.set_origin(Origin::Service {
                     pid: service.pid(),
                     elevated: service.elevated(),
+                    other_build: service.other_build(),
                 });
                 self.service = Some(service);
                 self.generation += 1;
@@ -299,7 +324,7 @@ mod tests {
     use crate::collectors::pipe::Listener;
     use crate::collectors::privileged::Host;
     use crate::collectors::shm;
-    use crate::service::protocol::{encode, read_hello, Reply, VERSION};
+    use crate::service::protocol::{encode, read_hello, Reply, BUILD, VERSION};
 
     #[test]
     fn calls_carry_on_here_when_the_service_goes_away() {
@@ -313,6 +338,7 @@ mod tests {
             let section = shm::Writer::create(1 << 16).expect("section");
             let welcome = Reply::Welcome {
                 elevated: true,
+                build: BUILD.to_string(),
                 section: section.share_with(connection.pid).expect("share"),
                 capacity: section.capacity() as u64,
             };
@@ -329,6 +355,7 @@ mod tests {
             origin: Mutex::new(Origin::Service {
                 pid: client.pid(),
                 elevated: true,
+                other_build: client.other_build(),
             }),
             reconnect: AtomicBool::new(false),
         });

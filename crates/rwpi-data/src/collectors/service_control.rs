@@ -21,7 +21,7 @@ const DESCRIPTION: &str = "Collects the per-application data that needs administ
 /// The service program's name.
 pub const PROGRAM: &str = "rwpi-service.exe";
 /// `rwpi-service install`'s exit code when it is another build than the UI that
-/// ran it (its protocol version differs), so nothing was installed.
+/// ran it (built from other code, `protocol::BUILD`), so nothing was installed.
 pub const EXIT_OTHER_BUILD: u8 = 3;
 
 /// The state of the service.

@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use gpui::{App, AppContext, Entity, Global};
 use rwpi_data::service::client::OtherVersion;
-use rwpi_data::service::source::installed_chart_history;
+use rwpi_data::service::source::installed_service;
 
 pub use apps::AppsData;
 pub use bluetooth::BluetoothData;
@@ -57,8 +57,18 @@ pub struct DataProvider {
 /// What connecting at startup found out about the installed RWPI service.
 #[derive(Default)]
 pub struct ServiceCheck {
-    /// The service is another build of RWPI, which this one cannot use.
-    pub other_version: Option<OtherVersion>,
+    /// The service is another build of RWPI.
+    pub other_build: Option<OtherBuild>,
+}
+
+/// How the installed service differs from this build of RWPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherBuild {
+    /// It speaks another protocol: this app cannot use it.
+    Protocol(OtherVersion),
+    /// It speaks this protocol but runs other code: used, without this build's
+    /// changes to what it collects.
+    Code,
 }
 
 impl Global for DataProvider {}
@@ -94,21 +104,33 @@ impl DataProvider {
         // this process started; fetched once, off the UI thread. Connecting also
         // tells whether the service is another build (`ServiceCheck`).
         cx.spawn(async move |cx| {
-            let fetched = cx
-                .background_spawn(async { installed_chart_history() })
-                .await;
+            let fetched = cx.background_spawn(async { installed_service() }).await;
+            let tell = |other: OtherBuild, cx: &mut gpui::AsyncApp| {
+                cx.update(|cx| {
+                    service.update(cx, |check, cx| {
+                        check.other_build = Some(other);
+                        cx.notify();
+                    })
+                });
+            };
             let history = match fetched {
-                Ok(Some(history)) => history,
+                Ok(Some(installed)) => {
+                    if installed.other_build {
+                        tracing::info!(
+                            "the installed RWPI service is built from other code than this UI"
+                        );
+                        tell(OtherBuild::Code, cx);
+                    }
+                    match installed.history {
+                        Some(history) => history,
+                        None => return,
+                    }
+                }
                 Ok(None) => return,
                 Err(e) => {
                     if let Some(&other) = e.downcast_ref::<OtherVersion>() {
                         tracing::info!("the installed RWPI service is another build: {other}");
-                        cx.update(|cx| {
-                            service.update(cx, |check, cx| {
-                                check.other_version = Some(other);
-                                cx.notify();
-                            })
-                        });
+                        tell(OtherBuild::Protocol(other), cx);
                     } else {
                         tracing::warn!("cannot fetch the service's chart history: {e:#}");
                     }

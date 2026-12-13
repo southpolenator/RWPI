@@ -290,6 +290,13 @@ impl SettingsDialog {
         // Running but not used: most likely another build of RWPI installed it.
         let mismatch = matches!(self.service, Some(Status::Running { .. }))
             && matches!(origin, Origin::Local { .. });
+        let other_build = matches!(
+            origin,
+            Origin::Service {
+                other_build: true,
+                ..
+            }
+        );
         let controls = match self.busy {
             Some(label) => div().text_sm().child(format!("{label}…")),
             None => {
@@ -319,6 +326,12 @@ impl SettingsDialog {
                 d.child(muted(
                     "The service runs but this app does not use it: it may be from another \
                      build of RWPI. Update it.",
+                ))
+            })
+            .when(other_build, |d| {
+                d.child(muted(
+                    "The service is from another build of RWPI: this app uses it, but without \
+                     this build's changes. Update it.",
                 ))
             })
             .child(row("Service", controls))
@@ -899,8 +912,8 @@ impl ServiceAction {
                     "install".into(),
                     "--user".into(),
                     pipe::current_user()?,
-                    "--protocol".into(),
-                    protocol::VERSION.to_string(),
+                    "--build".into(),
+                    protocol::BUILD.into(),
                 ],
                 "The service is installed and running.",
             ),

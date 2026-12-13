@@ -606,7 +606,7 @@ impl RootView {
         // came with one to update it to.
         let service = DataProvider::global(cx).service.clone();
         cx.observe_in(&service, window, |this, service, window, cx| {
-            if service.read(cx).other_version.is_none() {
+            if service.read(cx).other_build.is_none() {
                 return;
             }
             let comes_with_service = std::env::current_exe()
@@ -1027,6 +1027,7 @@ impl Render for RootView {
             Origin::Service {
                 pid,
                 elevated: true,
+                ..
             } => Some(pid),
             _ => None,
         };

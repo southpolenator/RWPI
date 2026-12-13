@@ -69,6 +69,7 @@ mod tests {
         let mut client = ServiceClient::connect(&name, Some(std::process::id()))
             .expect("connect")
             .expect("the service is listening");
+        assert!(!client.other_build(), "built from the same code");
         let me = this_process();
         assert_eq!(client.open_processes(&[me]).expect("open"), vec![true]);
         assert_eq!(
@@ -237,5 +238,45 @@ mod tests {
             .expect("hello");
         let reply = reader.read().expect("read").expect("a reply");
         assert_eq!(super::protocol::read_other_version(reply), Some(VERSION));
+    }
+
+    #[test]
+    fn a_service_built_from_other_code_is_used_and_told_apart() {
+        use super::protocol::{encode, read_hello, Reply, BUILD, VERSION};
+        use crate::collectors::shm;
+        let name = pipe_name("build");
+        let mut listener = Listener::create(&name).expect("create the pipe");
+        // Speaks this protocol, but reports another build.
+        let server = std::thread::spawn(move || {
+            let mut connection = listener.accept().expect("accept").expect("a client");
+            let hello = connection.reader.read().expect("read").expect("hello");
+            assert_eq!(read_hello(hello), Some(VERSION));
+            let section = shm::Writer::create(1 << 16).expect("section");
+            let welcome = Reply::Welcome {
+                elevated: false,
+                build: format!("not {BUILD}"),
+                section: section.share_with(connection.pid).expect("share"),
+                capacity: section.capacity() as u64,
+            };
+            connection
+                .writer
+                .write(&encode(&welcome).expect("encode"))
+                .expect("welcome");
+            // Until the client hangs up.
+            while connection.reader.read().ok().flatten().is_some() {}
+        });
+        let client = ServiceClient::connect(&name, None)
+            .expect("connected, the protocol being the same")
+            .expect("served");
+        assert!(client.other_build());
+        drop(client);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn the_build_identifies_the_code() {
+        let build = super::protocol::BUILD;
+        assert_eq!(build.len(), 16, "{build}");
+        assert!(build.chars().all(|c| c.is_ascii_hexdigit()), "{build}");
     }
 }

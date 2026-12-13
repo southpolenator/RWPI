@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use anyhow::{bail, Context};
 
 use super::history::{Background, ChartHistory};
-use super::protocol::{decode, encode, hello, read_other_version, Answer, Call, Reply, VERSION};
+use super::protocol::{
+    decode, encode, hello, read_other_version, Answer, Call, Reply, BUILD, VERSION,
+};
 use crate::collectors::pipe;
 use crate::collectors::privileged::{
     Privileged, ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail, ThreadQuery, Trace,
@@ -64,6 +66,8 @@ pub struct ServiceClient {
     section: shm::Reader,
     elevated: bool,
     pid: u32,
+    /// The service's build ([`BUILD`]).
+    build: String,
 }
 
 impl ServiceClient {
@@ -95,6 +99,7 @@ impl ServiceClient {
         match decode::<Reply>(reply)? {
             Reply::Welcome {
                 elevated,
+                build,
                 section,
                 capacity,
             } => Ok(Some(Self {
@@ -103,6 +108,7 @@ impl ServiceClient {
                 section: shm::Reader::open(section, capacity as usize)?,
                 elevated,
                 pid,
+                build,
             })),
             Reply::Refused { reason } => bail!("the service refused the connection: {reason}"),
             other => bail!("unexpected reply to the handshake: {other:?}"),
@@ -112,6 +118,12 @@ impl ServiceClient {
     /// The service's process ID.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The service runs other code than this build ([`BUILD`]): it speaks the same
+    /// protocol, so it can be used, but updating it brings this build's changes.
+    pub fn other_build(&self) -> bool {
+        self.build != BUILD
     }
 
     /// The charts' history the service keeps (empty while it keeps none).
