@@ -154,6 +154,7 @@ fn run_console() -> anyhow::Result<()> {
     tracing::info!("serving on {PIPE_NAME}");
     let host = Host::new();
     let history = history_keeper(&host);
+    prepare(&host, &history);
     serve(listener, access, host, history)
 }
 
@@ -171,6 +172,7 @@ fn run_service() -> anyhow::Result<()> {
     );
     let host = Host::new();
     let history = history_keeper(&host);
+    prepare(&host, &history);
     let serving = host.clone();
     let started = service_control::run_as_service(
         move || {
@@ -194,6 +196,29 @@ fn run_service() -> anyhow::Result<()> {
 /// (Settings › Service), and Windows' energy estimates coming meanwhile.
 fn history_keeper(host: &Host) -> Arc<HistoryKeeper> {
     Arc::new(HistoryKeeper::recorded(Box::new(host.client())))
+}
+
+/// Prepares, once, what makes a UI's first readings faster, while background
+/// work is on for the current power source (the user's choice, Settings ›
+/// Service): the tag search in driver files behind RAM › Pools and Drivers,
+/// ~1 s of CPU once (~0 ms per second over a day).
+fn prepare(host: &Host, history: &HistoryKeeper) {
+    if history.interval().is_none() {
+        return;
+    }
+    let host = host.clone();
+    let spawned = std::thread::Builder::new()
+        .name("prepare".into())
+        .spawn(move || {
+            let start = std::time::Instant::now();
+            match host.prepare_kernel() {
+                Ok(()) => tracing::info!("driver files searched in {:?}", start.elapsed()),
+                Err(e) => tracing::warn!("cannot search the driver files: {e:#}"),
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start preparing: {e}");
+    }
 }
 
 /// Works at full speed: without a window, Windows would give the service Eco

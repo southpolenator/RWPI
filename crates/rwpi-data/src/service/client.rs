@@ -16,6 +16,7 @@ use crate::collectors::shm;
 use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
+use crate::model::kernel::KernelMemory;
 use crate::model::network::Traffic;
 use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
@@ -226,6 +227,13 @@ impl Privileged for ServiceClient {
     fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
         match self.call(Call::GpuAllocations)? {
             Answer::Allocations(allocations) => Ok(allocations),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
+        match self.call(Call::KernelMemory)? {
+            Answer::KernelMemory(memory) => Ok(*memory),
             other => Err(mismatch(other)),
         }
     }

@@ -22,6 +22,8 @@ crates/
       cpu.rs              CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
       cpu_period.rs       per-application CPU use over a period (since the app started, or a clear)
       disk.rs             physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
+      drivers.rs          loaded kernel drivers (Driver, DriverList), their reported paths as drive paths
+      kernel.rs           the kernel's memory: pool tags (PoolTag), their owners (Owner), physical pages (KernelPages), rows per tag and per driver
       gpu.rs              GPUs and engines, their use (GpuUsage, GpuHistory), per-process GPU use per engine (AppsGpu, GpuPeriod)
       npu.rs              NPUs, their use (NpuUsage, NpuHistory), per-process NPU use (AppsNpu, NpuPeriod)
       power.rs            energy meter rails (RailKind, Breakdown), batteries, thermal zones (PowerUsage, PowerHistory), the battery split (split_battery_draw, fill_splits), Windows' energy estimates (EnergyCycle, EnergyEstimate); format_watts
@@ -54,6 +56,8 @@ crates/
       etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process, Windows' energy estimates (E3)
       network.rs          NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
       disk.rs             DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
+      drivers.rs          loaded kernel drivers (SystemModuleInformation) with their files' version resources (see "Kernel memory")
+      kernel.rs           KernelCollector – pool tags, which driver files contain them (kept per Host, behind Privileged::kernel_memory), the physical page database (elevated) (see "Kernel memory")
       npu.rs              adapters() (DXCore), NpuCollector – D3DKMT statistics (see "NPU data sources")
       graphics.rs         GPU and NPU adapters: D3DKMT statistics, memory in RAM per adapter, NPU memory per process (DeviceMemory)
       gpu.rs              adapters() (DXCore, engine names), GpuCollector – D3DKMT statistics and sensors (see "GPU data sources")
@@ -76,8 +80,10 @@ crates/
     examples/wire_cost.rs         measurement: live readings encoded with postcard, bincode, MessagePack, JSON, rkyv
     examples/remote_cost.rs       measurement: every source read directly against transferred (postcard + pipe, the service's rkyv + shared memory)
     examples/scan_qos.rs          experiment: the memory scan with the process's QoS left to Windows, high or Eco
+    examples/scan_warmth.rs       experiment: how much a scan gains from the previous one, by the time since it
     examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
     examples/gpu_trace_probe.rs   experiment (elevated): what the graphics kernel's event provider reports about GPU memory
+    examples/kernel_memory_probe.rs  experiment: pool tags and their owners, big pool, and (elevated) the physical page database
     tests/freed_if_closed.rs      end to end: "freed if closed" of helper process trees with known memory
     tests/gpu_usage.rs            end to end: GPU memory and time of helper processes with known use, and (elevated) the split of shared allocations
   rwpi-service/         the RWPI service, binary `rwpi-service` (service, console, install, uninstall)
@@ -92,11 +98,11 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory, network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
-    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows)
+    src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
 ```
 
 ## Architecture
@@ -180,12 +186,15 @@ CPU tab's total load are the same readings.
   "Windows Performance Insights".
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
-  NPU, Bluetooth, Power, Applications); RAM shows the System view. The app opens on
+  NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
   has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
   are single pages. Applications' pages are tabs at the top of the page
-  (gpui-component's `TabBar`; those that do not fit go into its menu). Summary, CPU,
+  (gpui-component's `TabBar`; those that do not fit go into its menu). RAM's
+  pages are the same tabs, drawn by `RootView` above the page
+  (`RootView::active_page`, `Screen::page_label`); the System view's Kernel &
+  drivers box links to Pools and Drivers (`OpenPools`, `OpenDrivers`). Summary, CPU,
   Network, Disk, GPU and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
   Summary's RAM column is the latest scan in both). Summary's "Values" switch
@@ -323,7 +332,13 @@ CPU tab's total load are the same readings.
 - GPUI has no scrollbar widget; wrap scrolling content in
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
   view) to get a draggable overlay scrollbar. Tables use gpui-component's
-  `DataTable` (Applications: `views/applications/table.rs`).
+  `DataTable`, all set up by `components::table` so they look and sort alike:
+  no borders or stripes, the first column frozen, small muted header labels
+  (the sorted one in the text colour with ▾ or ▴), one column taking the width
+  the others leave; a click on a header sorts by it (amounts largest first,
+  text A to Z), again reverses. Applications has its own delegate
+  (`views/applications/table.rs`: expandable rows, bars); the RAM pages'
+  lists are a `ListTable` with a `ListColumn` per page.
 - **Applications layout**:
   one framed panel. A header with the page tabs (a menu for those that do not
   fit, shown only then) and, at their end, a chip with the schedule (and "On
@@ -482,6 +497,15 @@ view and collector follows these rules (the current mechanism is described under
   15 s, and meanwhile keeps the trace session for Windows' energy estimates
   running (~0.1 ms/s), so the Power view has one at once (see "The RWPI
   service" and "Power data sources").
+- The service's budget while no RWPI runs: at most **5 ms of CPU per second**,
+  all of its background work together, and nothing of it while Background
+  refresh is off for the current power source. Within it, the service may do
+  in the background what makes the app faster; what it does for a running UI
+  is what the UI would do itself, so it counts as the app's. Measured idle
+  (release, plugged in, normal speed, no client): 0.42 ms/s. Background work
+  besides the history: searching the driver files for pool tags once at the
+  service's start (~1 s of CPU, `Host::prepare_kernel`), so RAM › Pools and
+  Drivers get their first reading without it.
 - Deliberate exception: `MemoryData` demands the usage counters as long as the app
   runs, so the RAM Usage chart has the app's whole history. Without the System view, it reads only
   the cheap counters the chart needs (`MemoryCollector::usage`: PDH and
@@ -606,6 +630,116 @@ file query and parsing next to nothing. Opening the PDH query takes ~420 ms, so 
 first sample arrives ~0.4 s after the view opens. With the view shown at the normal
 speed the app uses ~20 ms of CPU per second against ~15 ms on Overview: ~4 ms
 sampling, ~1 ms rendering.
+
+### Kernel memory
+
+RAM › Pools (`views/pools.rs`) and RAM › Drivers (`views/drivers.rs`) break
+down the System view's "Kernel & drivers". Both show one reading
+(`model::kernel::KernelMemory`), taken by the Applications worker as
+`AppPart::Kernel` (`views/kernel_feed.rs` holds the demand): when either page
+is first shown and on their refresh buttons, never on a schedule. The whole
+reading is `Privileged::kernel_memory`: made where the privileged calls run
+(the RWPI service, else the UI's process) by one `KernelCollector` per
+`Host`, so what it read from driver files serves every UI, and a UI started
+later gets its first reading in ~35 ms instead of ~1.3 s.
+Above each table, a summary sums the listed rows against the System view's
+Kernel & drivers figures (`widgets::figures`; the pages take a RAM snapshot
+with each reading, `KernelFeed::ram`). Pools: tags; non-paged pool of
+Windows' non-paged pool (measured 940 of 961 MB); paged pool allocated of
+paged pool committed; paged pool in RAM (large allocations, elevated) of the
+resident paged pool (345 MB of 1.5 GB); allocations. Drivers: drivers; in
+RAM; images in RAM of Drivers + Kernel code (60.3 of 66.7 MB); non-paged
+pool charged (782 of 961 MB); paged pool; paged pool in RAM (263 MB of
+1.5 GB).
+
+| Data | Source |
+|------|--------|
+| Pool use by tag: bytes and allocations, paged and non-paged | `NtQuerySystemInformation(SystemPoolTagInformation)` (class 22, as `poolmon`); unelevated, ~0.5 ms for ~3,300 tags |
+| Pool totals | `GetPerformanceInfo` (`KernelNonpaged`; `KernelPaged` is paged pool committed, in RAM or paged out) |
+| Modules: file name, reported path, image size, load order | `NtQuerySystemInformation(SystemModuleInformation)` (class 11, `drivers::modules`, shared with the thread-driver lookup in `privileged.rs`) |
+| Load address | the same call; Windows reports it only with `SeDebugPrivilege` (elevated), zero otherwise, so the Address column is shown only elevated |
+| Drive path | the reported path: `\SystemRoot\…` (most), `\??\C:\…`, `\Windows\…`, `System32\…` (`model::drivers::dos_path`), `\Device\…` (`identity::nt_to_dos_paths`) |
+| Description, company, version | the file's version resource (`identity::version_strings`: `FileDescription`, `CompanyName`, `FileVersion` without its build tag) |
+| A tag's owner | the loaded driver files that contain the tag's four bytes (`KernelCollector`, `TagFiles`): preferably as the constant of an instruction in an executable section (`mov r32, imm32`, `mov [rsp+d], imm32`), else anywhere |
+| Physical pages by use and list, each driver image's pages in RAM, each large paged allocation's pages in RAM (elevated) | `NtQuerySystemInformation(SystemSuperfetchInformation)` (class 79, version 45, `SuperfetchMemoryRangesQuery` and `SuperfetchPfnQuery`, as RAMMap; undocumented, needs `SeProfileSingleProcessPrivilege`); `MMPFN_IDENTITY`'s use and list, and for pool, system PTE and driver-locked pages their own kernel address, matched to the modules' address ranges and to `SystemBigPoolInformation` (class 66, addresses only elevated) |
+
+**What the figures mean.** Non-paged pool is always in RAM, so a tag's
+non-paged bytes are RAM. Paged pool is allocated, not necessarily resident:
+elevated, the pages of large allocations (a page or more) in RAM are counted
+per tag; small allocations share pages with other tags, so their residency is
+not known per tag (the page says so; measured: paged pool in RAM 1.5 GB, of
+which large allocations ~0.3 GB). A driver's "In RAM" is what it certainly
+holds: its non-paged pool and, elevated, its image's pages and its large paged
+allocations' pages in RAM. Image size is the image as loaded (virtual), not
+RAM. Tags add up to a little less than Windows' pools (measured: non-paged 918
+against 954 MB; paged 1.4 GB allocated against 1.9 GB committed): the pools
+also hold the allocator's own structures and free space between allocations.
+
+**Owners.** Windows does not say who allocated a tag; a driver passes its tags
+to the allocator as constants, so its file contains them (Microsoft's own
+advice for finding an owner). Any four bytes also occur by chance in large
+files (the Wi-Fi driver carries firmware), and a table of tags is data, so:
+
+- Found as an instruction's constant in one file only: that driver's
+  (`Owner::Driver`), charged to it on the Drivers page. Measured: 2,555 tags,
+  1.6 GB of 2.5 GB of pool. Checked by hand for the Intel Wi-Fi driver's
+  random-looking tags (`THKB`, `qkSy`): each is `mov r9d, 'tag'` in its code.
+- Found only as bytes in one file: a likely owner (`Owner::Likely`, "name?"),
+  not charged. Measured, and why it is not charged: unelevated, CrowdStrike's
+  large tags (`ST00`, `TD01`, `SP50`, ~470 MB of paged pool) occurred only
+  as bytes in `CSDeviceControl.sys`, because its other drivers' files cannot
+  be read without administrator rights. Read by the service, `ST00`, `SP50`
+  and `ST01` are instruction constants in `cspcm4.sys` and `TD01`, `Flca`
+  and `MuFi` in `csagent.sys` (218 and 220 MB of paged pool), and
+  `CSDeviceControl.sys` owns none.
+- Kernel object types (`Thre`ad, `Toke`n, …: the type name's first four
+  letters, in many files' strings) are the kernel's; `model::kernel::describe`
+  also names a few of the kernel's largest tags. Windows ships no tag list
+  (the WDK's `pooltag.txt` is not installed).
+- Several files of one company: that company (`Owner::Company`); of different
+  companies: several (`Owner::Several`, up to three named). Neither is charged.
+- Driver files that cannot be read (endpoint security's, the crash-dump copies
+  `dump_*.sys`, which have no file) are listed under both pages.
+
+**Kernel pages** (Pools page, elevated): page tables, kernel stacks,
+driver-locked pages and system PTE mappings (with the driver images) in RAM,
+which are in no pool and which the System view counts under Shared & other
+(measured: page tables 400 MB, kernel stacks 131 MB, driver locked 696 MB).
+
+**Cost**, release build, unelevated (`kernel::imp::tests::measure_kernel_costs`,
+ignored: run it with `--ignored --nocapture`, also elevated and as
+LocalSystem):
+
+| Step | First reading | Later readings |
+|---|---|---|
+| Modules (`SystemModuleInformation`) | 0.12 ms | 0.12 ms |
+| Pool tags (`SystemPoolTagInformation`) | 0.27 ms | 0.27 ms |
+| Large allocations (`SystemBigPoolInformation`) | 10 ms | 10 ms |
+| Version resources of ~280 driver files | 393 ms | 16 ms |
+| Searching them for ~3,300 tags | 1.22 s (CPU) | 21 ms |
+| Whole reading | 1.29 s | 35 ms |
+| Kept between readings | 6.4 MB | |
+| Answer (encoded) | 88 KB | |
+
+Endpoint security scanning the file opens makes the first reading slower on
+the development machine (1.1–1.9 s seen). A file is read again only when it
+changed (`FileStamp`: size and last write time) or tags it was not searched
+for appeared. Elevated, reading the page database adds ~1.3 s (8.2 M pages)
+every reading (1.1–1.25 s, about all of it CPU); it is not kept. It costs
+little memory: +8.8 MB of peak commit, 0.1 MB held after (the query is made
+in parts), so the service may read it on every request. Unelevated,
+CrowdStrike's three driver files cannot be read (access denied, error 5);
+elevated and as LocalSystem they can, so with the search in the service
+their tags are searched in them too. Only the three crash-dump copies (no
+file, error 2) are never read. Elevated, the first reading's file steps took
+175 ms and 938 ms. As LocalSystem, in a scheduled task (below-normal
+priority, throttled: the service opts out of throttling), they took 677 ms
+and 2.4 s.
+Tested: `kernel::imp::tests` (tag search, executable sections, live reading:
+tags against Windows' non-paged pool, kept owners equal fresh ones; elevated:
+pool pages against Windows' totals, images found), `model::kernel::tests`
+(owners, charging, elevated figures), `drivers::imp::tests`,
+`model::drivers::tests`, the views' table tests.
 
 ### CPU data sources
 
@@ -1295,6 +1429,14 @@ every reused process afresh as well on the live system and requires identical
 results (typically ~400 reused process scans compared per run); the end-to-end
 test repeats all its checks on a reusing scan.
 
+**Reuse against the time since the last scan** (`examples/scan_warmth.rs`,
+release, unelevated, throttling off as in the service, ~385 processes): cold
+773 ms (1.77 s CPU); after 5 s 350 ms (1.0 s); after 60 s 402 ms (1.25 s);
+after 5 min 500 ms (1.5 s); after 10 min 552 ms (1.67 s). The service keeps
+its scanner between UIs, but scanning in the background to keep it warm is
+not done: a scan every 10 minutes would cost ~2.8 ms of CPU per second of the
+service's 5 ms/s budget to save ~0.2 s at an app start.
+
 Two optional parts of a scan can be turned off in Settings (`ScanDetail`); neither
 changes private, total or "freed if closed" figures. Measured with scans 5 s
 apart: 536 ms per refresh with both, 263 ms without content matching, 244 ms
@@ -1633,11 +1775,14 @@ transfer always comes on top of the reading, see the measurements below).
   UIs never take each other's data.
 - The collectors take a `&mut dyn Privileged` and keep their logic: rates,
   periods ("Since clear"), grouping (`ProcessMap`), which processes to open,
-  read and close. The memory scan is the one computation in the service: the
+  read and close. Two computations run in the service. The memory scan: the
   raw pages are ~27 MB unelevated here (estimated 60–80 MB elevated) against
   0.36 MB attributed, so the UI sends its process list (`ProcessMap::known`) and
   the service groups exactly as the UI does (`WorkingSetCollector::scan_for`);
   it also needs no window titles, which a service in session 0 cannot see.
+  And the kernel's memory (`kernel_memory`), whose answer is small (88 KB)
+  and whose driver-file search is worth keeping for every UI (6.4 MB kept,
+  ~1.3 s saved per UI start; see "Kernel memory").
 - **`Source`** (`service/source.rs`) is the UI's `Privileged`: the installed
   service if it runs (or starts: its installer may start it), else a `HostClient`
   in the UI's process. If the service goes away, the calls carry on there; after
@@ -1888,25 +2033,25 @@ page in Settings can install the matching build.
 ## Status
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (every device at a glance, System page), CPU, RAM (System), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
+Overview (every device at a glance, System page), CPU, RAM (System, Pools, Drivers), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
 CPU, Memory, Network, Disk, GPU, NPU) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do
 
-- **RAM › Pools view**: paged and non-paged pool by pool tag, from
-  `NtQuerySystemInformation(SystemPoolTagInformation)` (class 22, as `poolmon`).
-  Open questions: whether it works unelevated; tags are 4-letter codes Windows ships
-  no descriptions for (`pooltag.txt` is in the WDK), so it needs a built-in table of
-  common tags; figures are bytes allocated, not resident, so paged-pool tags add up
-  to more than "Paged pool (resident)" and the view must say so. Reachable from the
-  System view's Kernel & drivers box.
-- **RAM › Drivers view**: loaded kernel drivers from
-  `NtQuerySystemInformation(SystemModuleInformation)` (class 11): name, path, image
-  size, with file version details as in `identity.rs`. Resident memory per driver
-  is not exposed to user mode, so sizes are image sizes and do not add up to the
-  System view's "Drivers"; the view must say so. Reachable from the Kernel & drivers
-  box.
+- **Kernel memory: what is left** (see "Kernel memory"):
+  - Check the elevated figures in an elevated UI, and check them against
+    RAMMap. Through the installed service (protocol version 7, before the
+    reading moved into the service) the pages
+    show their elevated columns and the kernel pages line (page database read
+    in 1,280 ms; non-paged pool pages 1.0 GB against Windows' 955 MB, paged
+    pool in RAM 1.4 GB of 1.9 GB committed); not compared with RAMMap yet.
+  - The page database read (~1.2 s) blocks the Applications worker while it
+    runs.
+  - Show the kernel pages (page tables, kernel stacks, driver locked) in the
+    System view, out of Shared & other.
+  - The driver images in RAM (elevated, ~60 MB) against the System view's
+    "Drivers" plus "Kernel code" (~67 MB): the ~10 % gap is not explained.
 - **Trace explorer**: an on-demand, elevated view that records a short ETW kernel
   trace (e.g. 10 s, started by the user, never continuously; `etw.rs`) and explains
   CPU time the Applications view cannot attribute: interrupt and DPC time per

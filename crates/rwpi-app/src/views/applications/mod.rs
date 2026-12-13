@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Context, Div, ElementId, Entity,
+    div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Context, Div, ElementId, Entity,
     EventEmitter, HighlightStyle, InteractiveText, Pixels, ScrollHandle, SharedString, Stateful,
     StyledText, Task, UnderlineStyle, WeakEntity, Window,
 };
@@ -37,7 +37,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     tab::{Tab, TabBar},
-    table::{DataTable, TableState},
+    table::TableState,
     Icon, Sizable as _,
 };
 use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
@@ -829,12 +829,11 @@ impl ApplicationsView {
         let table = cx.new(|cx| {
             // Rows select through the view (a click on the selected one
             // unselects it); headers sort through it.
-            TableState::new(AppsTable::new(view, Sort::by(Column::Freed)), window, cx)
-                .row_selectable(false)
-                .col_selectable(false)
-                .col_resizable(false)
-                .col_movable(false)
-                .sortable(false)
+            crate::components::table::state(TableState::new(
+                AppsTable::new(view, Sort::by(Column::Freed)),
+                window,
+                cx,
+            ))
         });
         let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
@@ -1514,7 +1513,7 @@ impl ApplicationsView {
 /// `table` width (its border and a pixel of rounding off), at least
 /// `NAME_MIN`.
 fn name_width(table: f32, others: f32) -> f32 {
-    (table - others - 3.).max(NAME_MIN)
+    crate::components::table::fill_width(table, others, NAME_MIN)
 }
 
 /// Records in the view the width its parent was laid out at, and re-renders
@@ -1523,20 +1522,7 @@ fn measure(
     view: WeakEntity<ApplicationsView>,
     slot: fn(&mut ApplicationsView) -> &mut Pixels,
 ) -> impl IntoElement {
-    canvas(
-        move |bounds, _, cx| {
-            let _ = view.update(cx, |view, cx| {
-                let width = slot(view);
-                if *width != bounds.size.width {
-                    *width = bounds.size.width;
-                    cx.notify();
-                }
-            });
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
+    crate::components::table::measure(view, slot)
 }
 
 /// One of a few options: a labelled button group where there is room, else a
@@ -1762,7 +1748,7 @@ impl Render for ApplicationsView {
                     .min_w(px(0.))
                     .h_full()
                     .child(measure(view, |v| &mut v.table_width))
-                    .child(DataTable::new(&self.table).bordered(false).stripe(false)),
+                    .child(crate::components::table::table(&self.table)),
             )
             .children(detail.map(|panel| {
                 // Part of the frame: no box of its own.
@@ -2096,13 +2082,7 @@ fn name_cell() -> Div {
 
 /// A right-aligned amount filling the table's cell (the column sets the width).
 fn cell(text: impl Into<SharedString>) -> Div {
-    div()
-        .size_full()
-        .px_2()
-        .flex()
-        .items_center()
-        .justify_end()
-        .child(text.into())
+    crate::components::table::cell(text, true)
 }
 
 /// The bar column of a row.

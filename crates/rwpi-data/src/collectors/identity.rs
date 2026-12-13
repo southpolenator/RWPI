@@ -10,7 +10,7 @@
 //! get for their own processes.
 
 #[cfg(windows)]
-pub(crate) use imp::{command_line, nt_to_dos_paths, IdentityResolver};
+pub(crate) use imp::{command_line, nt_to_dos_paths, version_strings, IdentityResolver};
 
 #[cfg(windows)]
 mod imp {
@@ -467,17 +467,33 @@ mod imp {
 
     /// The `FileDescription` from the file's version resource, e.g. `Firefox`.
     fn file_description(path: &str) -> Option<String> {
+        let [description] = version_strings(path, ["FileDescription"]);
+        description
+    }
+
+    /// The strings `names` (`FileDescription`, `CompanyName`, …) from the
+    /// file's version resource, each `None` where it is missing or empty; all
+    /// `None` when the file has no version resource or cannot be read.
+    pub(crate) fn version_strings<const N: usize>(
+        path: &str,
+        names: [&str; N],
+    ) -> [Option<String>; N] {
+        let none = || std::array::from_fn(|_| None);
         let path = wide(path);
         // SAFETY: `path` is NUL-terminated.
         let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None) };
         if size == 0 {
-            return None;
+            return none();
         }
         // u64 for alignment of the structures inside the resource.
         let mut data = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
         // SAFETY: `data` is writable for at least `size` bytes.
-        unsafe { GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, size, data.as_mut_ptr().cast()) }
-            .ok()?;
+        let read = unsafe {
+            GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, size, data.as_mut_ptr().cast())
+        };
+        if read.is_err() {
+            return none();
+        }
         let block = VersionBlock {
             data: &data,
             len: size as usize,
@@ -496,18 +512,20 @@ mod imp {
         // Common tables for files whose translation list is missing or wrong:
         // US English and language-neutral, Unicode and Windows-1252.
         translations.extend([(0x0409, 0x04b0), (0x0409, 0x04e4), (0x0000, 0x04b0)]);
-        translations.into_iter().find_map(|(lang, codepage)| {
-            let key = format!(r"\StringFileInfo\{lang:04x}{codepage:04x}\FileDescription");
-            let bytes = block.query(&key, 2)?;
-            let units: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .take_while(|&c| c != 0)
-                .collect();
-            let text = String::from_utf16_lossy(&units).trim().to_string();
-            (!text.is_empty()).then_some(text)
+        names.map(|name| {
+            translations.iter().find_map(|&(lang, codepage)| {
+                let key = format!(r"\StringFileInfo\{lang:04x}{codepage:04x}\{name}");
+                let bytes = block.query(&key, 2)?;
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .take_while(|&c| c != 0)
+                    .collect();
+                let text = String::from_utf16_lossy(&units).trim().to_string();
+                (!text.is_empty()).then_some(text)
+            })
         })
     }
 

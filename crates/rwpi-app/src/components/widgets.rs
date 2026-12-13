@@ -2,7 +2,10 @@
 
 use gpui::{div, prelude::*, px, rgb, Div, FontWeight, SharedString};
 
-use crate::theme;
+use crate::{components::tooltip, theme};
+
+/// Width of a [`figures`] entry, as the RAM view's category boxes.
+const FIGURE_WIDTH: f32 = 300.;
 
 pub fn panel() -> Div {
     div()
@@ -45,4 +48,69 @@ pub fn swatch(color: u32) -> Div {
         .flex_none()
         .rounded(px(3.))
         .bg(rgb(color))
+}
+
+/// One figure of a summary: a label, its value and, muted after it, what it
+/// compares with ("of 961 MB").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Figure {
+    pub label: &'static str,
+    pub value: String,
+    pub of: Option<String>,
+    pub tip: Option<String>,
+}
+
+impl Figure {
+    pub fn new(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            of: None,
+            tip: None,
+        }
+    }
+
+    pub fn of(mut self, of: Option<String>) -> Self {
+        self.of = of;
+        self
+    }
+
+    pub fn tip(mut self, tip: impl Into<String>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+}
+
+/// Figures in rows, laid out as the RAM view's category boxes: label on the
+/// left, value on the right.
+pub fn figures(id: &'static str, items: Vec<Figure>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x_10()
+        .gap_y_1()
+        .children(items.into_iter().enumerate().map(|(i, f)| {
+            div()
+                .id((id, i))
+                .w(px(FIGURE_WIDTH))
+                .flex()
+                .justify_between()
+                .gap_3()
+                .text_sm()
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme::text_muted()))
+                        .child(f.label),
+                )
+                .child(
+                    div().flex_none().flex().gap_1().child(f.value).children(
+                        f.of.map(|of| div().text_color(rgb(theme::text_muted())).child(of)),
+                    ),
+                )
+                .when_some(f.tip, |d, tip| d.tooltip(tooltip::text(tip)))
+        }))
 }

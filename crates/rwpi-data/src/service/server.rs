@@ -183,6 +183,7 @@ fn answer(
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
+        Call::KernelMemory => Answer::KernelMemory(Box::new(privileged.kernel_memory()?)),
         Call::ThreadDetails(threads) => Answer::Threads(privileged.thread_details(&threads)?),
         Call::CommandLines(ids) => Answer::CommandLines(privileged.command_lines(&ids)?),
         Call::Scan(request) => {

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, relative, rems, rgb, svg, App, Canvas, ClickEvent, Context,
-    Div, Entity, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful, TextAlign, TextRun,
-    WeakEntity, Window,
+    Div, Entity, EventEmitter, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful,
+    TextAlign, TextRun, WeakEntity, Window,
 };
 use rwpi_data::collectors::power;
 use rwpi_data::model::memory::{
@@ -41,6 +41,16 @@ const Y_LABEL_WIDTH: f32 = 56.;
 const SEGMENT_LABEL_PADDING: f32 = 6.;
 /// How far a segment's colour is lightened for the secondary parts of its label.
 const LABEL_TINT: f32 = 0.6;
+
+/// Asks `RootView` to show RAM › Drivers.
+pub struct OpenDrivers;
+
+impl EventEmitter<OpenDrivers> for MemoryView {}
+
+/// Asks `RootView` to show RAM › Pools.
+pub struct OpenPools;
+
+impl EventEmitter<OpenPools> for MemoryView {}
 
 pub struct MemoryView {
     data: Entity<MemoryData>,
@@ -307,7 +317,7 @@ fn render_snapshot(
             legend_expanded,
             picker,
         ))
-        .children(selected.map(|cat| category_box(snap, cat, total)))
+        .children(selected.map(|cat| category_box(snap, cat, total, picker)))
         .child(history_panel)
         .child(commit_panel(snap))
 }
@@ -320,6 +330,36 @@ struct Picker {
 }
 
 impl Picker {
+    /// The link to RAM › Pools, which lists the kernel's pools by tag.
+    fn open_pools(&self) -> Stateful<Div> {
+        let view = self.view.clone();
+        div()
+            .id("memory-open-pools")
+            .text_sm()
+            .text_color(rgb(theme::accent()))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(OpenPools));
+            })
+            .child("Pools ›")
+    }
+
+    /// The link to RAM › Drivers, which lists the loaded drivers.
+    fn open_drivers(&self) -> Stateful<Div> {
+        let view = self.view.clone();
+        div()
+            .id("memory-open-drivers")
+            .text_sm()
+            .text_color(rgb(theme::accent()))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(OpenDrivers));
+            })
+            .child("Drivers ›")
+    }
+
     fn is_selected(&self, kind: Kind) -> bool {
         self.selected == Some(kind)
     }
@@ -870,7 +910,7 @@ fn legend_entry(cat: &Category, picker: &Picker) -> Stateful<Div> {
 }
 
 /// Details of the category picked in the bar or legend, shown under the bar.
-fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64) -> Div {
+fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Picker) -> Div {
     let c = &snap.counters;
     let items = detail_items(snap, cat.kind);
     panel()
@@ -922,6 +962,15 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64) -> Div {
                             )
                             .child(div().flex_none().child(format_bytes(bytes)))
                     })),
+            )
+        })
+        .when(cat.kind == Kind::Kernel, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(picker.open_pools())
+                    .child(picker.open_drivers()),
             )
         })
 }

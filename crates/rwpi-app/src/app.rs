@@ -7,7 +7,10 @@ use gpui::{
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use gpui_component::Root;
+use gpui_component::{
+    tab::{Tab, TabBar},
+    Root, Sizable as _,
+};
 
 use rwpi_data::collectors::elevation::{
     self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
@@ -36,11 +39,13 @@ use crate::{
         bluetooth::BluetoothView,
         cpu::CpuView,
         disk::DiskView,
+        drivers::DriversView,
         gpu::GpuView,
-        memory::MemoryView,
+        memory::{MemoryView, OpenDrivers, OpenPools},
         network::NetworkView,
         npu::NpuView,
         overview::{Open, OverviewView, Target},
+        pools::PoolsView,
         power::PowerView,
         service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
@@ -287,13 +292,13 @@ impl Area {
         match self {
             Area::Overview
             | Area::Cpu
-            | Area::Memory
             | Area::Network
             | Area::Disk
             | Area::Gpu
             | Area::Npu
             | Area::Bluetooth
             | Area::Power => &[],
+            Area::Memory => &[Screen::Memory, Screen::MemoryPools, Screen::MemoryDrivers],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
                 Screen::ApplicationsCpu,
@@ -340,6 +345,8 @@ enum Screen {
     Overview,
     Cpu,
     Memory,
+    MemoryPools,
+    MemoryDrivers,
     Network,
     Disk,
     Gpu,
@@ -360,7 +367,7 @@ impl Screen {
         match self {
             Screen::Overview => Area::Overview,
             Screen::Cpu => Area::Cpu,
-            Screen::Memory => Area::Memory,
+            Screen::Memory | Screen::MemoryPools | Screen::MemoryDrivers => Area::Memory,
             Screen::Network => Area::Network,
             Screen::Disk => Area::Disk,
             Screen::Gpu => Area::Gpu,
@@ -390,6 +397,8 @@ impl Screen {
             Screen::Overview
             | Screen::Cpu
             | Screen::Memory
+            | Screen::MemoryPools
+            | Screen::MemoryDrivers
             | Screen::Network
             | Screen::Disk
             | Screen::Gpu
@@ -411,10 +420,12 @@ impl Screen {
         }
     }
 
-    const ALL: [Screen; 16] = [
+    const ALL: [Screen; 18] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
+        Screen::MemoryPools,
+        Screen::MemoryDrivers,
         Screen::Network,
         Screen::Disk,
         Screen::Gpu,
@@ -436,6 +447,8 @@ impl Screen {
             Screen::Overview => "overview",
             Screen::Cpu => "cpu",
             Screen::Memory => "memory",
+            Screen::MemoryPools => "memory-pools",
+            Screen::MemoryDrivers => "memory-drivers",
             Screen::Network => "network",
             Screen::Disk => "disk",
             Screen::Gpu => "gpu",
@@ -449,6 +462,17 @@ impl Screen {
             Screen::ApplicationsDisk => "applications-disk",
             Screen::ApplicationsGpu => "applications-gpu",
             Screen::ApplicationsNpu => "applications-npu",
+        }
+    }
+
+    /// The label of its page tab, for a screen of an area with several pages
+    /// that `RootView` draws the tabs of (Applications draws its own).
+    fn page_label(self) -> Option<&'static str> {
+        match self {
+            Screen::Memory => Some("System"),
+            Screen::MemoryPools => Some("Pools"),
+            Screen::MemoryDrivers => Some("Drivers"),
+            _ => None,
         }
     }
 
@@ -478,6 +502,8 @@ struct RootView {
     overview: Entity<OverviewView>,
     cpu: Entity<CpuView>,
     memory: Entity<MemoryView>,
+    pools: Entity<PoolsView>,
+    drivers: Entity<DriversView>,
     network: Entity<NetworkView>,
     disk: Entity<DiskView>,
     gpu: Entity<GpuView>,
@@ -556,6 +582,15 @@ impl RootView {
             this.open_area(Area::of_target(*target), cx)
         })
         .detach();
+        let memory = cx.new(MemoryView::new);
+        cx.subscribe(&memory, |this, _, _: &OpenDrivers, cx| {
+            this.show(Screen::MemoryDrivers, cx)
+        })
+        .detach();
+        cx.subscribe(&memory, |this, _, _: &OpenPools, cx| {
+            this.show(Screen::MemoryPools, cx)
+        })
+        .detach();
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
         cx.subscribe_in(
             &applications,
@@ -586,7 +621,9 @@ impl RootView {
             last_screens: Vec::new(),
             overview,
             cpu: cx.new(CpuView::new),
-            memory: cx.new(MemoryView::new),
+            memory,
+            pools: cx.new(|cx| PoolsView::new(window, cx)),
+            drivers: cx.new(|cx| DriversView::new(window, cx)),
             network: cx.new(NetworkView::new),
             disk: cx.new(DiskView::new),
             gpu: cx.new(GpuView::new),
@@ -623,6 +660,12 @@ impl RootView {
         });
         self.memory
             .update(cx, |view, cx| view.set_active(screen == Screen::Memory, cx));
+        self.pools.update(cx, |view, cx| {
+            view.set_active(screen == Screen::MemoryPools, cx)
+        });
+        self.drivers.update(cx, |view, cx| {
+            view.set_active(screen == Screen::MemoryDrivers, cx)
+        });
         self.cpu
             .update(cx, |view, cx| view.set_active(screen == Screen::Cpu, cx));
         self.network.update(cx, |view, cx| {
@@ -650,6 +693,8 @@ impl RootView {
             Screen::Overview => self.overview.clone().into_any_element(),
             Screen::Cpu => self.cpu.clone().into_any_element(),
             Screen::Memory => self.memory.clone().into_any_element(),
+            Screen::MemoryPools => self.pools.clone().into_any_element(),
+            Screen::MemoryDrivers => self.drivers.clone().into_any_element(),
             Screen::Network => self.network.clone().into_any_element(),
             Screen::Disk => self.disk.clone().into_any_element(),
             Screen::Gpu => self.gpu.clone().into_any_element(),
@@ -664,6 +709,45 @@ impl RootView {
             | Screen::ApplicationsGpu
             | Screen::ApplicationsNpu => self.applications.clone().into_any_element(),
         }
+    }
+
+    /// The active view, under its area's page tabs when the area has several
+    /// pages and leaves the tabs to `RootView` (RAM).
+    fn active_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.active_view();
+        let screens: Vec<Screen> = self
+            .screen
+            .area()
+            .screens()
+            .iter()
+            .copied()
+            .filter(|s| s.page_label().is_some() && s.shown(self.present))
+            .collect();
+        if screens.is_empty() {
+            return view;
+        }
+        let selected = screens.iter().position(|&s| s == self.screen).unwrap_or(0);
+        let tabs = TabBar::new("area-pages")
+            .underline()
+            .small()
+            .selected_index(selected)
+            .children(
+                screens
+                    .iter()
+                    .map(|s| Tab::new().label(s.page_label().unwrap_or_default())),
+            )
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                if let Some(&screen) = screens.get(*ix) {
+                    this.show(screen, cx);
+                }
+            }));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_none().px_5().pt_2().child(tabs))
+            .child(div().flex_1().min_h(px(0.)).child(view))
+            .into_any_element()
     }
 
     /// Asks for elevation (UAC). This instance hands over only once the elevated
@@ -917,6 +1001,8 @@ impl RootView {
                 Screen::Overview => self.overview.read(cx).min_size(cx),
                 Screen::Cpu => self.cpu.read(cx).min_size(cx),
                 Screen::Memory => self.memory.read(cx).min_size(cx),
+                Screen::MemoryPools => self.pools.read(cx).min_size(cx),
+                Screen::MemoryDrivers => self.drivers.read(cx).min_size(cx),
                 Screen::Network => self.network.read(cx).min_size(cx),
                 Screen::Disk => self.disk.read(cx).min_size(cx),
                 Screen::Gpu => self.gpu.read(cx).min_size(cx),
@@ -983,7 +1069,7 @@ impl Render for RootView {
                     d.w_full()
                 }
             })
-            .child(self.active_view());
+            .child(self.active_page(cx));
         // Toolbar and page in order from the toolbar's edge.
         let (bar, page) = (bar.into_any_element(), page.into_any_element());
         let (parts, toolbar_index) = match layout.position {
@@ -1033,6 +1119,34 @@ mod tests {
             .filter(|s| s.shown(present))
             .collect();
         (areas, screens)
+    }
+
+    #[test]
+    fn ram_has_system_pools_and_drivers_pages() {
+        let pages: Vec<_> = Area::Memory
+            .screens()
+            .iter()
+            .map(|s| (s.page_label(), s.area()))
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                (Some("System"), Area::Memory),
+                (Some("Pools"), Area::Memory),
+                (Some("Drivers"), Area::Memory)
+            ]
+        );
+        // The RAM tab opens System first; an elevated restart comes back to Drivers.
+        assert_eq!(Area::Memory.default_screen(), Screen::Memory);
+        assert_eq!(
+            Screen::from_id(Screen::MemoryDrivers.id()),
+            Some(Screen::MemoryDrivers)
+        );
+        // Applications draws its own page tabs.
+        assert!(Area::Applications
+            .screens()
+            .iter()
+            .all(|s| s.page_label().is_none()));
     }
 
     #[test]

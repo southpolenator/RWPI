@@ -19,12 +19,13 @@ use crate::collectors::privileged::{
 use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
+use crate::model::kernel::KernelMemory;
 use crate::model::network::Traffic;
 use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 8;
 
 /// First message of a connection, from the UI: "RWPI" and its version.
 const HELLO: [u8; 4] = *b"RWPI";
@@ -77,6 +78,7 @@ pub enum Call {
     DiskIo,
     EnergyEvents,
     GpuAllocations,
+    KernelMemory,
     ThreadDetails(Vec<ThreadQuery>),
     CommandLines(Vec<ProcessId>),
     Scan(ScanRequest),
@@ -124,6 +126,7 @@ pub enum Answer {
     Disk(HashMap<u32, DiskBytes>),
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
+    KernelMemory(Box<KernelMemory>),
     Threads(Vec<ThreadDetail>),
     CommandLines(Vec<Option<String>>),
     Scan(Box<Attribution>),

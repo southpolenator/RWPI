@@ -99,11 +99,39 @@ mod tests {
             })
             .expect("scan");
         assert!(attribution.processes.iter().any(|p| p.pid == me.pid));
+        // The kernel's memory, read in the service as it would be here.
+        let start = std::time::Instant::now();
+        let kernel = client.kernel_memory().expect("kernel memory");
+        let first_took = start.elapsed();
+        assert!(kernel.tags.len() > 100 && kernel.drivers.drivers.len() > 50);
+        assert_eq!(kernel.found_in.len(), kernel.tags.len());
         // Another client at the same time.
         let mut second = ServiceClient::connect(&name, None)
             .expect("connect")
             .expect("a second client is served");
         assert_eq!(second.open_processes(&[me]).expect("open"), vec![true]);
+        // It gets the owners the first client's reading searched for, from
+        // what the service kept.
+        let start = std::time::Instant::now();
+        let again = second.kernel_memory().expect("kernel memory");
+        let took = start.elapsed();
+        // Searching the files is most of a first reading.
+        assert!(
+            took < first_took / 3,
+            "kept, not searched again: {took:?} after {first_took:?}"
+        );
+        let owners = |k: &crate::model::kernel::KernelMemory| {
+            k.tags
+                .iter()
+                .zip(&k.found_in)
+                .map(|(t, f)| (t.tag, f.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let (first, second) = (owners(&kernel), owners(&again));
+        assert!(first
+            .iter()
+            .filter(|(tag, _)| second.contains_key(*tag))
+            .all(|(tag, found)| second[tag] == *found));
     }
 
     #[test]

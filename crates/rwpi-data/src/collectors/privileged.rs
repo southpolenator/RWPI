@@ -19,6 +19,7 @@ use crate::model::apps::ProcessInfo;
 use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
+use crate::model::kernel::KernelMemory;
 use crate::model::network::Traffic;
 use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
@@ -219,6 +220,13 @@ pub trait Privileged: Send {
 
     /// Scans every process's working set and attributes its pages.
     fn scan(&mut self, request: &ScanRequest) -> anyhow::Result<Attribution>;
+
+    /// The kernel's memory (`model::kernel`): the drivers, pool use by tag
+    /// and which driver files contain each tag, and, with administrator
+    /// rights, the physical page database. What was read from driver files is
+    /// kept for every user of the host, so only the first reading searches
+    /// them all (~1.3 s; later ~35 ms, 6.4 MB kept).
+    fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory>;
 }
 
 /// A collector's use of one trace: whether it counts, and since when (its start
@@ -431,16 +439,10 @@ mod imp {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
 
-    use anyhow::Context as _;
-    use windows::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
-    };
     use windows::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     };
-    use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, FILETIME, HANDLE, HLOCAL, STATUS_INFO_LENGTH_MISMATCH,
-    };
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, HLOCAL};
     use windows::Win32::System::ProcessStatus::{
         GetMappedFileNameW, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -457,10 +459,12 @@ mod imp {
     use crate::collectors::elevation;
     use crate::collectors::etw::{DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
     use crate::collectors::identity;
+    use crate::collectors::kernel::KernelCollector;
     use crate::collectors::working_set::{ScanDetail, WorkingSetCollector};
     use crate::model::attribution::{attribute, Attribution};
     use crate::model::disk::DiskBytes;
     use crate::model::gpu::GpuAllocation;
+    use crate::model::kernel::KernelMemory;
     use crate::model::network::Traffic;
     use crate::model::power::EnergyEvent;
     use crate::model::process_map::ProcessId;
@@ -470,8 +474,6 @@ mod imp {
     /// Kernel-mode addresses start here on x64; a thread starting there is a
     /// kernel thread, its routine in a driver.
     const KERNEL_SPACE: u64 = 0xFFFF_8000_0000_0000;
-    /// `SystemModuleInformation`; not named in the public SDK headers.
-    const SYSTEM_MODULE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(11);
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -493,6 +495,8 @@ mod imp {
         /// scan; it keeps classifications to reuse between scans.
         scanner: Mutex<Option<WorkingSetCollector>>,
         drivers: Mutex<Drivers>,
+        /// What was read from driver files, kept between readings.
+        kernel: Mutex<KernelCollector>,
     }
 
     /// The privileged calls in this process; [`Host::client`] gives each user
@@ -517,6 +521,7 @@ mod imp {
                     traces: Mutex::new(Traces::default()),
                     scanner: Mutex::new(None),
                     drivers: Mutex::new(Drivers::default()),
+                    kernel: Mutex::new(KernelCollector::default()),
                 }),
             }
         }
@@ -530,6 +535,14 @@ mod imp {
         /// outlive a process that ends without stopping them.
         pub fn shutdown(&self) {
             *lock(&self.shared.traces) = Traces::default();
+        }
+
+        /// Searches the loaded drivers' files for the pools' tags now (~1 s of
+        /// CPU), so that the first kernel reading a UI asks for takes ~35 ms
+        /// plus the page database instead. The service does it once when it
+        /// starts.
+        pub fn prepare_kernel(&self) -> anyhow::Result<()> {
+            lock(&self.shared.kernel).read(false).map(|_| ())
         }
 
         pub fn client(&self) -> HostClient {
@@ -679,6 +692,10 @@ mod imp {
             crate::collectors::graphics::allocations()
         }
 
+        fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
+            lock(&self.shared.kernel).read(self.shared.elevated)
+        }
+
         fn thread_details(&mut self, threads: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
             let mut processes: HashMap<u32, Option<OwnedHandle>> = HashMap::new();
             let mut drivers = lock(&self.shared.drivers);
@@ -815,25 +832,6 @@ mod imp {
         })
     }
 
-    /// `RTL_PROCESS_MODULE_INFORMATION`, the records of `SystemModuleInformation`.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ModuleRecord {
-        _section: usize,
-        _mapped_base: usize,
-        image_base: usize,
-        image_size: u32,
-        _flags: u32,
-        _load_order_index: u16,
-        _init_order_index: u16,
-        _load_count: u16,
-        offset_to_file_name: u16,
-        full_path_name: [u8; 256],
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(size_of::<ModuleRecord>() == 296);
-
     /// A loaded driver (or the kernel image).
     struct Driver {
         base: u64,
@@ -879,60 +877,13 @@ mod imp {
     /// Loaded kernel modules. Without SeDebugPrivilege recent Windows versions
     /// report their addresses as zero, which match no thread.
     fn drivers() -> anyhow::Result<Vec<Driver>> {
-        let mut buf: Vec<u64> = vec![0; 64 * 1024 / size_of::<u64>()];
-        loop {
-            let bytes = u32::try_from(buf.len() * size_of::<u64>()).context("buffer too large")?;
-            let mut needed = 0u32;
-            // SAFETY: `buf` is writable for `bytes` bytes and `needed` is a valid
-            // out-pointer.
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_MODULE_INFORMATION,
-                    buf.as_mut_ptr().cast(),
-                    bytes,
-                    &mut needed,
-                )
-            };
-            if status == STATUS_INFO_LENGTH_MISMATCH && (needed as usize) > bytes as usize {
-                buf.resize((needed as usize).div_ceil(size_of::<u64>()) + 512, 0);
-                continue;
-            }
-            status
-                .ok()
-                .context("NtQuerySystemInformation(SystemModuleInformation)")?;
-            break;
-        }
-        let bytes = buf.len() * size_of::<u64>();
-        let base = buf.as_ptr().cast::<u8>();
-        // SAFETY: the buffer starts with the module count (ULONG), written by the
-        // call; it is at least 8 bytes long.
-        let count = unsafe { base.cast::<u32>().read() } as usize;
-        // Records start after the count, aligned for their pointers.
-        let first = size_of::<usize>();
-        let count = count.min(bytes.saturating_sub(first) / size_of::<ModuleRecord>());
-        Ok((0..count)
-            .filter_map(|i| {
-                // SAFETY: record `i` lies within the buffer (`count` is bounded by
-                // its length); read_unaligned has no alignment requirement.
-                let m = unsafe {
-                    base.add(first + i * size_of::<ModuleRecord>())
-                        .cast::<ModuleRecord>()
-                        .read_unaligned()
-                };
-                if m.image_base == 0 {
-                    return None;
-                }
-                let path = &m.full_path_name;
-                let start = usize::from(m.offset_to_file_name).min(path.len());
-                let end = path[start..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map_or(path.len(), |n| start + n);
-                Some(Driver {
-                    base: m.image_base as u64,
-                    size: u64::from(m.image_size),
-                    name: String::from_utf8_lossy(&path[start..end]).into_owned(),
-                })
+        Ok(crate::collectors::drivers::modules()?
+            .into_iter()
+            .filter(|m| m.base != 0)
+            .map(|m| Driver {
+                base: m.base,
+                size: m.size,
+                name: m.name,
             })
             .collect())
     }
@@ -1009,6 +960,7 @@ mod imp {
     use crate::model::attribution::Attribution;
     use crate::model::disk::DiskBytes;
     use crate::model::gpu::GpuAllocation;
+    use crate::model::kernel::KernelMemory;
     use crate::model::network::Traffic;
     use crate::model::power::EnergyEvent;
     use crate::model::process_map::ProcessId;
@@ -1026,6 +978,10 @@ mod imp {
         }
 
         pub fn shutdown(&self) {}
+
+        pub fn prepare_kernel(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         pub fn client(&self) -> HostClient {
             HostClient
@@ -1064,6 +1020,9 @@ mod imp {
         }
         fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
             Ok(Vec::new())
+        }
+        fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
+            anyhow::bail!("kernel memory is only available on Windows")
         }
         fn thread_details(&mut self, t: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
             Ok(vec![ThreadDetail::default(); t.len()])

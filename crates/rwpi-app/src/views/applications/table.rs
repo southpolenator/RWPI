@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Div, ParentElement, SharedString, Stateful,
+    div, prelude::*, rgb, AnyElement, App, Context, Div, ParentElement, SharedString, Stateful,
     WeakEntity, Window,
 };
 use gpui_component::table::{Column as TableColumn, TableDelegate, TableState};
 
 use super::{ApplicationsView, Column, Sort, EXITED_OPACITY};
-use crate::{components::tooltip, theme};
+use crate::{components::table, theme};
 
 /// The cells of one row, in column order, and how the row looks.
 pub(super) struct RowCells {
@@ -124,19 +124,7 @@ impl TableDelegate for AppsTable {
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
         let c = &self.columns[col_ix];
-        let column = TableColumn::new(c.key.clone(), c.label)
-            .width(px(c.width))
-            // The cells pad themselves.
-            .paddings(gpui::Edges::all(px(0.)))
-            .resizable(false)
-            .movable(false)
-            .selectable(false);
-        let column = if c.right { column.text_right() } else { column };
-        if col_ix == 0 {
-            column.fixed_left()
-        } else {
-            column
-        }
+        table::column(c.key.clone(), c.label, c.width, c.right, col_ix == 0)
     }
 
     fn render_th(
@@ -150,28 +138,12 @@ impl TableDelegate for AppsTable {
             .sort
             .filter(|&column| column == self.sort.column)
             .map(|_| self.sort.descending);
-        let arrow = match sorted {
-            Some(true) => " ▾",
-            Some(false) => " ▴",
-            None => "",
-        };
         let view = self.view.clone();
-        header_cell(col_ix, c.right)
-            .text_xs()
-            .text_color(rgb(if sorted.is_some() {
-                theme::text()
-            } else {
-                theme::text_muted()
-            }))
-            .when_some(c.sort, |d, column| {
-                d.cursor_pointer()
-                    .hover(|s| s.text_color(rgb(theme::text())))
-                    .on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |view, cx| view.sort_by(column, cx));
-                    })
+        table::header(col_ix, c.label, c.right, sorted, c.tooltip).when_some(c.sort, |d, column| {
+            table::sortable(d).on_click(move |_, _, cx| {
+                let _ = view.update(cx, |view, cx| view.sort_by(column, cx));
             })
-            .when_some(c.tooltip, |d, tip| d.tooltip(tooltip::text(tip)))
-            .child(format!("{}{arrow}", c.label))
+        })
     }
 
     fn render_tr(
@@ -224,27 +196,6 @@ impl TableDelegate for AppsTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .justify_center()
-            .pt_6()
-            .text_sm()
-            .text_color(rgb(theme::text_muted()))
-            .child(self.empty)
+        table::empty(self.empty)
     }
-}
-
-/// A header cell, its label lined up with the cells under it. The table
-/// leaves room for a sort icon on the right of every header (it draws none
-/// here), as wide as the cells' own right padding.
-fn header_cell(col_ix: usize, right: bool) -> Stateful<Div> {
-    div()
-        .id(("sort", col_ix))
-        .size_full()
-        .pl_2()
-        .when(!right, |d| d.pr_2())
-        .flex()
-        .items_center()
-        .when(right, |d| d.justify_end())
 }
