@@ -523,32 +523,56 @@ impl Attribution {
     }
 }
 
-/// Sharers of one file-backed page across processes.
-#[derive(Clone, Copy)]
+/// Sharers of one file-backed page across processes. Application indices are
+/// kept as `u32`, so the many of these in a scan take 16 bytes each.
+#[derive(Clone, Copy, Default)]
 struct Sharers {
+    /// 0 only in an unused slot of [`FileSharers`].
     count: u32,
     /// Application index, or `MIXED` when more than one application uses the page.
-    app: usize,
+    app: u32,
     /// Views of the page charged so far to application `charged_app`. Processes
     /// are charged application by application, so this counts each application's
     /// views without a map per application.
     charged: u32,
-    charged_app: usize,
+    charged_app: u32,
 }
 
 impl Sharers {
     fn first(app: usize) -> Self {
         Self {
             count: 1,
-            app,
+            app: app_index(app),
             charged: 0,
             charged_app: NO_APP,
         }
     }
 
+    /// Counts one more view of the page, in `app`.
+    fn add(&mut self, app: usize) {
+        if self.count == 0 {
+            *self = Self::first(app);
+            return;
+        }
+        self.count += 1;
+        if self.app != app_index(app) {
+            self.app = MIXED;
+        }
+    }
+
+    /// Whether every view of the page is in `app`.
+    fn only_in(&self, app: usize) -> bool {
+        self.app == app_index(app)
+    }
+
+    fn mixed(&self) -> bool {
+        self.app == MIXED
+    }
+
     /// Charges one more view of the page to `app`; returns how many views of it
     /// `app` has been charged, this one included.
     fn charge(&mut self, app: usize) -> u32 {
+        let app = app_index(app);
         if self.charged_app != app {
             self.charged_app = app;
             self.charged = 0;
@@ -558,8 +582,90 @@ impl Sharers {
     }
 }
 
-const MIXED: usize = usize::MAX;
-const NO_APP: usize = usize::MAX;
+fn app_index(app: usize) -> u32 {
+    u32::try_from(app).expect("fewer than 2^32 applications")
+}
+
+const MIXED: u32 = u32::MAX;
+const NO_APP: u32 = u32::MAX;
+
+/// Sharers of every file-backed page in a scan. A file's pages are numbered
+/// from the start of its mapping, mostly densely, so those of most files are in
+/// one array, indexed by file and page, which is faster to count and look up
+/// than a map; files whose pages are spread out (a large file with a few pages
+/// resident) are in a map, so the array stays no larger than the number of
+/// file pages scanned.
+struct FileSharers {
+    /// Per file, where its pages start in `dense` and how many slots it has, or
+    /// `None`: in `sparse`.
+    start: Vec<Option<(usize, usize)>>,
+    dense: Vec<Sharers>,
+    sparse: FastMap<FilePage, Sharers>,
+}
+
+impl FileSharers {
+    fn of(scan: &WorkingSetScan, app_of: &[usize]) -> Self {
+        // Pages and the highest page number, per file.
+        let mut extent = vec![(0usize, 0usize); scan.files.len()];
+        for p in &scan.processes {
+            let Some(pages) = &p.pages else { continue };
+            for sp in &pages.file_pages {
+                if let Some((count, end)) = extent.get_mut(sp.page.file as usize) {
+                    *count += 1;
+                    *end = (*end).max(sp.page.page as usize + 1);
+                }
+            }
+        }
+        let mut len = 0;
+        let start = extent
+            .iter()
+            .map(|&(count, end)| {
+                (end <= count + 64).then(|| {
+                    len += end;
+                    (len - end, end)
+                })
+            })
+            .collect();
+        let mut sharers = Self {
+            start,
+            dense: vec![Sharers::default(); len],
+            sparse: FastMap::default(),
+        };
+        for (i, p) in scan.processes.iter().enumerate() {
+            let Some(pages) = &p.pages else { continue };
+            for sp in &pages.file_pages {
+                sharers.get_mut(sp.page).add(app_of[i]);
+            }
+        }
+        sharers
+    }
+
+    fn get_mut(&mut self, page: FilePage) -> &mut Sharers {
+        match self.start.get(page.file as usize).copied().flatten() {
+            Some((start, _)) => &mut self.dense[start + page.page as usize],
+            None => self.sparse.entry(page).or_default(),
+        }
+    }
+
+    /// Distinct pages resident, per file.
+    fn pages_per_file(&self) -> Vec<u64> {
+        let mut pages = vec![0u64; self.start.len()];
+        for (file, range) in self.start.iter().enumerate() {
+            if let Some((start, len)) = *range {
+                pages[file] = self.dense[start..start + len]
+                    .iter()
+                    .filter(|s| s.count > 0)
+                    .count() as u64;
+            }
+        }
+        for page in self.sparse.keys() {
+            if let Some(n) = pages.get_mut(page.file as usize) {
+                *n += 1;
+            }
+        }
+        pages
+    }
+}
 
 /// Shared amounts in pages, with fair shares kept fractional until the end.
 #[derive(Default)]
@@ -640,7 +746,7 @@ pub fn pages_shared_across_apps(scan: &WorkingSetScan, apps: &AppMap) -> Vec<Vec
                     .iter()
                     .enumerate()
                     .filter(|(_, ap)| {
-                        sharers[&AnonymousKey::of(ap, scan.share_counts_exact)].app == MIXED
+                        sharers[&AnonymousKey::of(ap, scan.share_counts_exact)].mixed()
                     })
                     .map(|(i, _)| i)
                     .collect()
@@ -650,15 +756,7 @@ pub fn pages_shared_across_apps(scan: &WorkingSetScan, apps: &AppMap) -> Vec<Vec
 }
 
 fn count_sharer<K: std::hash::Hash + Eq>(sharers: &mut FastMap<K, Sharers>, key: K, app: usize) {
-    sharers
-        .entry(key)
-        .and_modify(|s| {
-            s.count += 1;
-            if s.app != app {
-                s.app = MIXED;
-            }
-        })
-        .or_insert(Sharers::first(app));
+    sharers.entry(key).or_default().add(app);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,7 +782,7 @@ struct AnonymousClass {
 /// (in all processes, this one included) with the same key.
 fn classify_anonymous(share_count: Option<u8>, matching: Sharers, app: usize) -> AnonymousClass {
     let views = matching.count;
-    let all_in_app = matching.app == app;
+    let all_in_app = matching.only_in(app);
     match share_count {
         // In no other working set: certainly used by this application alone.
         Some(0 | 1) => AnonymousClass {
@@ -812,30 +910,22 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
         .collect();
 
     // Count sharers of every file-backed page.
-    let mut sharers: FastMap<FilePage, Sharers> = FastMap::default();
-    for (i, p) in scan.processes.iter().enumerate() {
-        let Some(pages) = &p.pages else { continue };
-        for sp in &pages.file_pages {
-            count_sharer(&mut sharers, sp.page, app_of[i]);
-        }
-    }
-
+    let mut sharers = FileSharers::of(scan, &app_of);
     let anonymous_key = |p: &AnonymousPage| AnonymousKey::of(p, scan.share_counts_exact);
     let mut anonymous_sharers = anonymous_sharers(scan, &app_of);
 
     let mut modules: Vec<ModuleUsage> = scan
         .files
         .iter()
-        .map(|path| ModuleUsage {
+        .zip(sharers.pages_per_file())
+        .map(|(path, pages)| ModuleUsage {
             path: path.clone(),
+            resident: pages * page,
             ..Default::default()
         })
         .collect();
-    for fp in sharers.keys() {
-        if let Some(m) = modules.get_mut(fp.file as usize) {
-            m.resident += page;
-        }
-    }
+    // The latest process counted in each module.
+    let mut module_counted: Vec<Option<usize>> = vec![None; modules.len()];
 
     // Charge every process its pages, application by application (see
     // `Sharers::charge`).
@@ -872,18 +962,29 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
                 let mut unknown = SharedPages::default();
                 let mut inferred = SharedPages::default();
                 let mut estimated = SharedPages::default();
-                let mut files_seen: Vec<u32> = Vec::new();
+                // A run of pages of one file (the scan sorts them by file) adds
+                // its shares to the application's map at once.
+                let mut file_share: Option<(u32, f64)> = None;
+                let mut end_file = |(file, share): (u32, f64)| {
+                    *app_module_fair[app].entry(file as usize).or_default() += share;
+                    let counted = module_counted.get_mut(file as usize);
+                    if let (Some(m), Some(counted)) = (modules.get_mut(file as usize), counted) {
+                        if *counted != Some(i) {
+                            *counted = Some(i);
+                            m.processes += 1;
+                        }
+                    }
+                };
 
                 for sp in &pages.file_pages {
-                    let s = sharers
-                        .get_mut(&sp.page)
-                        .expect("every file page was counted");
+                    let s = sharers.get_mut(sp.page);
+                    debug_assert!(s.count > 0, "every file page was counted");
                     if s.count == 1 {
                         exclusive_pages += 1;
                     }
                     let share = 1.0 / f64::from(s.count);
                     by_kind[sp.kind.index()].add(share, 1);
-                    let sharing = if s.app == app {
+                    let sharing = if s.only_in(app) {
                         within_app.add(share, 1);
                         Sharing::WithinApp
                     } else {
@@ -894,17 +995,17 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
                     if s.charge(app) == 1 {
                         full.add(sp.kind, sharing, 1.0);
                     }
-                    *app_module_fair[app]
-                        .entry(sp.page.file as usize)
-                        .or_default() += share;
-                    files_seen.push(sp.page.file);
-                }
-                files_seen.sort_unstable();
-                files_seen.dedup();
-                for f in files_seen {
-                    if let Some(m) = modules.get_mut(f as usize) {
-                        m.processes += 1;
+                    match &mut file_share {
+                        Some((file, sum)) if *file == sp.page.file => *sum += share,
+                        _ => {
+                            if let Some(done) = file_share.replace((sp.page.file, share)) {
+                                end_file(done);
+                            }
+                        }
                     }
+                }
+                if let Some(done) = file_share {
+                    end_file(done);
                 }
 
                 for ap in &pages.anonymous_pages {

@@ -1400,34 +1400,83 @@ mapping it):
 
 Measured unelevated on a desktop (~420 processes, ~165 readable, 2 M shared
 pages), release build: a full scan took ~3.4 s before these measures, a scan now
-takes ~1.8 s the first time and ~0.4–0.5 s afterwards, `attribute()` ~90 ms
-(was ~550 ms). Without them the time went to region queries (`VirtualQueryEx`,
+takes ~0.5 s the first time and ~0.25 s afterwards (figures below),
+`attribute()` ~45 ms (was ~550 ms). Without them the time went to region queries (`VirtualQueryEx`,
 ~125 k calls, 0.8 s), `QueryWorkingSet` (0.5 s), reading shared-memory contents
 (1 s), mapped-file names (0.2 s) and hashing in `attribute()`. None of the
 measures changes a result:
 
-- **Reuse.** Each process's entries are read every scan, but their
-  classification (regions, mapped files, view sizes) is reused when the process is
-  the same instance, its page-fault count is unchanged and its entries (address,
-  protection, shared bit; not the share count) hash the same. A page enters a
-  working set only through a fault, so no view can have been replaced. Share
-  counts come from the fresh entries; shared-memory contents are read every scan,
-  since writes do not fault. About 70–85 % of readable processes are reused.
-  The one case reuse misses is a mapped file renamed while mapped (updaters rename
-  in-use DLLs): a reused process keeps the old name. It lasts only while that
-  process stays completely idle, since any page fault reclassifies it; the
-  "Recheck all" setting (never by default, every 10 min or every minute) bounds it
-  with full scans (`WorkingSetCollector::set_recheck_interval`). The file-path
-  table persists across scans for reuse and is reset when mostly unused.
+- **Skipping unchanged processes.** A process whose instance, page-fault count,
+  working-set size and processor cycles are unchanged in the process list
+  (`Cached::unchanged`) is not read at all: a page enters a working set only
+  through a fault, leaves it only by shrinking it, and changing a page's
+  protection (which classification uses) takes the process's own threads
+  running. Only exact share counts (elevated) can change without it (another
+  process maps or drops a page it shares); they are read with
+  `QueryWorkingSetEx` for its shared pages without a file alone. About half the
+  readable processes are skipped 5 s apart (~80 of ~165 unelevated). Without
+  the cycles condition ~125 would be (~8 % less CPU), but a running process
+  can change protection without a fault, so it stays.
+- **Reuse.** The other processes' entries are read, and their classification
+  (regions, mapped files, view sizes) is reused when the process is the same
+  instance, its page-fault count is unchanged and its entries (address,
+  protection, shared bit; not the share count) hash the same. Share counts
+  come from the fresh entries. About 70–85 % of readable processes are skipped
+  or reused. The one case either misses is a mapped file renamed while mapped
+  (updaters rename in-use DLLs): a reused process keeps the old name. It lasts
+  only while that process stays completely idle, since any page fault
+  reclassifies it; the "Recheck all" setting (never by default, every 10 min or
+  every minute) bounds it with full scans
+  (`WorkingSetCollector::set_recheck_interval`). The file-path table persists
+  across scans for reuse and is reset when mostly unused.
+- **Reusing contents.** Pages without a file can only match within a group of
+  one view size, page offset and (elevated) share count. When every page of a
+  group is in a skipped or reused process with its share count unchanged, no
+  view of it was mapped or dropped, so which views are one section cannot have
+  changed: the whole group keeps its earlier hashes (`hash_contents`). Any other
+  group is read afresh, all of it, so hashes in a group are always from one
+  reading. Few groups qualify (~1–4 k of ~50 k pages read): most include a
+  busy process.
+- **One query per allocation.** Classification needs each page's allocation
+  (base, type, file, size), not its region: `QueryVirtualMemoryInformation`
+  (`MemoryRegionInfo`) answers for a whole allocation in one call, where
+  `VirtualQueryEx` answered per run of one protection (an image has several)
+  and the size of a view took a walk over its regions. Falls back to
+  `VirtualQueryEx` where the call fails (before Windows 10 1803).
+- **Attribution.** Sharers of file pages are counted in an array per file
+  (files' pages are numbered densely from the mapping's start; sparse files
+  stay in a map, so the array is never larger than the pages scanned), and an
+  application's share of each module is summed per run of one file's pages
+  rather than per page: `attribute()` ~95 → ~45 ms. Checked against the
+  previous implementation on live scans (identical output) before it was
+  replaced.
 - **Threads.** Processes are scanned, and contents read, on half the logical
   processors (at most 4).
 - **Hashing.** `rwpi_data::model::hash::FastMap` (FxHash) replaces SipHash for the page
   maps; page numbers from the kernel cannot be used for hash flooding.
 
+Measured with these (release, unelevated, ~385 processes, scans 5 s apart):
+a repeat scan 238–266 ms and 641–781 ms of CPU (before them 350–386 ms and
+0.98–1.16 s), a first scan ~1.34 s of CPU (was ~1.8 s). What is left per
+repeat scan: contents of ~50 k pages (~210 ms of thread time; ~11 k
+`ReadProcessMemory` calls, most of one page, at ~19 µs a call against
+~0.9 µs a page in long runs), `QueryWorkingSet` of the processes that changed
+(~200 ms), their classification, `attribute()` (~45 ms).
+
+Tried and dropped: not reading the Control Flow Guard bitmap's views (a
+third of the pages read, 2 TB views): its pages are shared per set of images
+at an address, not one section for all, and a test found two processes'
+views of one page differ. Merging reads across gaps of resident pages: the
+gaps are almost never resident shared pages (10,998 → 10,997 calls).
+
 Tests: `working_set::tests::reused_classification_equals_a_fresh_one` classifies
-every reused process afresh as well on the live system and requires identical
-results (typically ~400 reused process scans compared per run); the end-to-end
-test repeats all its checks on a reusing scan.
+every skipped and reused process afresh as well on the live system and requires
+identical results (a skipped process that changed after the process list is
+not counted), and reads every reused group's contents afresh and requires the
+same grouping; `allocation_queries_match_region_queries` compares the
+allocation query with region queries for every resident page of every readable
+process (0 of ~31 k allocations differ); the end-to-end test repeats all its
+checks on a reusing scan.
 
 **Reuse against the time since the last scan** (`examples/scan_warmth.rs`,
 release, unelevated, throttling off as in the service, ~385 processes): cold
@@ -1801,7 +1850,22 @@ client's hello ("RWPI" and its version) and, from a service of another version,
 client fails with `OtherVersion`, and at startup the UI asks whether to update
 the service (`views/service_update.rs`: Update runs the installer through UAC,
 then the data moves to the service; only offered when `rwpi-service.exe` is
-next to the UI). After the hello, the client sends one `Call` at a time over the pipe; the service writes each
+next to the UI).
+
+**Build.** A service of the same protocol can still run other code: an
+improved collector does nothing until the installed service is updated, and
+the protocol version alone did not tell (a faster memory scan went unnoticed
+that way). So the service's welcome also carries its `BUILD`: a 64-bit FNV-1a
+hash of `rwpi-data`'s and `rwpi-service`'s sources and manifests and the
+workspace's `Cargo.toml` and `Cargo.lock`, made by `rwpi-data/build.rs` from
+the files' contents and their names relative to the crate (the same in every
+checkout; `touch` does not change it). The UI's own code is left out: a change
+to it alone needs no new service. A service of another build is used (the
+protocol is the same), and the UI says so: the same startup prompt, worded for
+it (`OtherBuild::Code`), and a note in Settings › Service (`Origin::Service`'s
+`other_build`).
+
+After the hello, the client sends one `Call` at a time over the pipe; the service writes each
 `Answer` into the client's shared section and announces it with a short reply
 over the pipe (`Answer { len }`, or `Failed`), so a dead peer is noticed at once
 and the section needs no signalling of its own. Answers are decoded into the
@@ -1856,9 +1920,9 @@ hidden): it stops an installed service, copies `rwpi-service.exe` (from next to
 `rwpi.exe`) to `%ProgramFiles%\RWPI`, creates or updates the service (LocalSystem,
 automatic delayed start, restart after a failure), grants that user start, stop
 and query rights on it, records the user, and starts it. The UI passes its
-protocol version (`--protocol`), and a `rwpi-service.exe` of another build
-refuses (`EXIT_OTHER_BUILD`; an older one rejects the argument), so rebuilding
-`rwpi.exe` alone cannot install a service the UI cannot use. Update is the same;
+build (`--build`), and a `rwpi-service.exe` of another build refuses
+(`EXIT_OTHER_BUILD`; an older one rejects the argument), so rebuilding
+`rwpi.exe` alone cannot install a service other than its own. Update is the same;
 Remove (`uninstall`, also through UAC) stops and deletes the service, its files
 and its key. The UI also passes `--return-focus <its PID>`: the elevated
 installer takes the foreground (Windows gives it to the program the user
@@ -1867,7 +1931,8 @@ ended, so the window was left behind others. The installer hands the foreground
 back (`elevation::hand_foreground_to`) and `run_elevated` brings the UI's window
 to the front. Start and Stop need no prompt. The tab shows the state and where
 the data comes from, and suggests an update when the service runs but the UI
-does not use it (another build: the protocol version differs). The toolbar's
+does not use it (another build: the protocol version differs), or uses one of
+another build. The toolbar's
 indicator shows the service icon (green) when the data comes from the elevated service.
 
 **Chart history** (Settings › Service › Background refresh;

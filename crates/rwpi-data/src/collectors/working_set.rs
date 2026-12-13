@@ -54,7 +54,7 @@ mod imp {
         pages_shared_across_apps, AnonymousPage, FilePage, PageKind, PageScan, ProcessScan,
         SharedFilePage, WorkingSetScan,
     };
-    use crate::model::hash::FastHasher;
+    use crate::model::hash::{FastHasher, FastMap};
     use crate::model::process_map::{AppMap, ProcessId, ProcessMap};
     use anyhow::Context;
     use windows::Win32::Foundation::{
@@ -66,9 +66,12 @@ mod imp {
     };
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Memory::{
-        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_IMAGE, MEM_MAPPED, PAGE_TYPE,
+        MemoryRegionInfo, QueryVirtualMemoryInformation, VirtualQueryEx, MEMORY_BASIC_INFORMATION,
+        MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_TYPE, WIN32_MEMORY_REGION_INFORMATION,
     };
-    use windows::Win32::System::ProcessStatus::{GetMappedFileNameW, QueryWorkingSet};
+    use windows::Win32::System::ProcessStatus::{
+        GetMappedFileNameW, QueryWorkingSet, QueryWorkingSetEx,
+    };
     use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
@@ -95,18 +98,40 @@ mod imp {
         names: Vec<u16>,
         /// Pages read for hashing their contents.
         read: Vec<u64>,
+        /// Pages whose share counts are queried (`QueryWorkingSetEx`).
+        ex: Vec<WorkingSetExEntry>,
     }
 
     /// A process's working set as classified in an earlier scan.
     struct Cached {
         create_time: u64,
         page_faults: u32,
+        /// Bytes, from the process list.
+        working_set: u64,
+        /// Processor cycles of its threads, from the process list.
+        cycles: u64,
         entries: EntriesKey,
         /// File indices refer to the collector's `files`; contents are not read
-        /// (all 0), share counts are those of the scan that classified it.
+        /// (all 0), share counts are those of the latest scan.
         pages: PageScan,
         /// Addresses of `pages.anonymous_pages`, ascending.
         anonymous_vas: Vec<usize>,
+        /// Hashes of `pages.anonymous_pages` as of the latest scan, where known.
+        contents: Vec<Option<u64>>,
+    }
+
+    impl Cached {
+        /// Whether the process's working set cannot have changed since it was
+        /// cached: the same instance, no page fault (a page enters a working set
+        /// only through one), the same size (pages leave it only by shrinking it)
+        /// and no processor time (nothing of it ran to change a page's protection,
+        /// which `QueryWorkingSet` reports and classification uses).
+        fn unchanged(&self, entry: &ProcessEntry) -> bool {
+            self.create_time == entry.create_time
+                && self.page_faults == entry.page_faults
+                && self.working_set == entry.memory.working_set
+                && self.cycles == entry.cpu.cycles
+        }
     }
 
     /// Identifies a working set's entries, ignoring share counts (which change when
@@ -121,8 +146,12 @@ mod imp {
     struct Scanned {
         pages: PageScan,
         anonymous_vas: Vec<usize>,
+        /// Hashes of `pages.anonymous_pages` known from earlier scans.
+        contents: Vec<Option<u64>>,
         cached: Cached,
         reused: bool,
+        /// Reused without reading the working set ([`Cached::unchanged`]).
+        skipped: bool,
         /// Verification only: the reused classification differed from a fresh one.
         mismatch: bool,
     }
@@ -150,6 +179,35 @@ mod imp {
         verify_reuse: bool,
         #[cfg(test)]
         reuse_mismatches: usize,
+        /// Verification: groups whose reused contents split views differently
+        /// from contents read afresh.
+        #[cfg(test)]
+        content_mismatches: usize,
+        #[cfg(test)]
+        last_stats: ScanStats,
+    }
+
+    /// Pages that can match each other: view size, page in the view and, when
+    /// exact, share count; see [`WorkingSetCollector::hash_contents`].
+    type ContentGroup = (u32, u32, Option<u8>);
+
+    /// What the latest scan reused.
+    #[cfg(test)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct ScanStats {
+        skipped: usize,
+        contents_read: usize,
+        contents_reused: usize,
+    }
+
+    /// How [`scan_process`] scans.
+    #[derive(Clone, Copy)]
+    struct ProcessOptions {
+        /// Classify reused processes afresh too and compare.
+        verify: bool,
+        page_size: u64,
+        classify_private: bool,
+        share_counts_exact: bool,
     }
 
     impl WorkingSetCollector {
@@ -185,6 +243,10 @@ mod imp {
                 verify_reuse: false,
                 #[cfg(test)]
                 reuse_mismatches: 0,
+                #[cfg(test)]
+                content_mismatches: 0,
+                #[cfg(test)]
+                last_stats: ScanStats::default(),
             })
         }
 
@@ -268,23 +330,19 @@ mod imp {
             #[cfg(not(test))]
             let verify = false;
 
-            let page_size = self.page_size;
-            let classify_private = self.detail.classify_private;
+            let options = ProcessOptions {
+                verify,
+                page_size: self.page_size,
+                classify_private: self.detail.classify_private,
+                share_counts_exact: self.share_counts_exact,
+            };
             let cache = &self.cache;
             let files = Mutex::new(std::mem::take(&mut self.files));
             let entries_ref = entries;
             let results = parallel(&mut self.buffers, entries.len(), |i, buffers| {
                 let entry = &entries_ref[i];
                 let previous = cache.get(&entry.memory.pid).filter(|_| !full);
-                scan_process(
-                    entry,
-                    previous,
-                    verify,
-                    page_size,
-                    buffers,
-                    &files,
-                    classify_private,
-                )
+                scan_process(entry, previous, options, buffers, &files)
             });
             self.files = files
                 .into_inner()
@@ -292,7 +350,9 @@ mod imp {
 
             let mut processes = Vec::with_capacity(entries.len());
             let mut anonymous_vas = Vec::with_capacity(entries.len());
+            let mut known_contents = Vec::with_capacity(entries.len());
             let mut cache = HashMap::with_capacity(entries.len());
+            let mut skipped = 0;
             for ((entry, info), result) in entries.iter().zip(infos).zip(results) {
                 let (pages, reused) = match result {
                     Ok(scanned) => {
@@ -307,13 +367,16 @@ mod imp {
                                 self.reuse_mismatches += 1;
                             }
                         }
+                        skipped += usize::from(scanned.skipped);
                         cache.insert(entry.memory.pid, scanned.cached);
                         anonymous_vas.push(scanned.anonymous_vas);
+                        known_contents.push(scanned.contents);
                         (Some(scanned.pages), scanned.reused)
                     }
                     Err(e) => {
                         tracing::trace!("cannot scan {} ({}): {e:#}", info.name, info.pid);
                         anonymous_vas.push(Vec::new());
+                        known_contents.push(Vec::new());
                         (None, false)
                     }
                 };
@@ -335,28 +398,99 @@ mod imp {
                 share_counts_exact: self.share_counts_exact,
                 duration: Default::default(),
             };
-            if self.detail.match_contents {
-                self.hash_contents(&mut scan, &anonymous_vas, apps);
-            }
+            let (contents_read, contents_reused) = if self.detail.match_contents {
+                self.hash_contents(&mut scan, &anonymous_vas, known_contents, apps)
+            } else {
+                (0, 0)
+            };
             scan.duration = start.elapsed();
+            tracing::debug!(
+                "working sets: {} processes, {} read, {} skipped (unchanged); contents of {} \
+                 pages read, {} reused; {:?}",
+                scan.processes.len(),
+                scan.processes.iter().filter(|p| p.pages.is_some()).count() - skipped,
+                skipped,
+                contents_read,
+                contents_reused,
+                scan.duration
+            );
+            #[cfg(test)]
+            {
+                self.last_stats = ScanStats {
+                    skipped,
+                    contents_read,
+                    contents_reused,
+                };
+            }
             Ok(scan)
         }
 
-        /// Fills in the contents of the pages that need them; see
-        /// [`pages_shared_across_apps`]. Contents change without page faults, so
-        /// they are read in every scan, reused classification or not.
+        /// Fills in the contents of the pages that need them (see
+        /// [`pages_shared_across_apps`]); returns how many pages were read and
+        /// how many hashes were reused.
+        ///
+        /// Pages can only match within a group of one view size, page offset and
+        /// (when exact) share count, and contents only tell views of different
+        /// sections in such a group apart. A group whose every page is known from
+        /// the previous scan (its process reused, its share count unchanged) is
+        /// one where no view was mapped or dropped since: which views belong to
+        /// one section cannot have changed, so its hashes are reused, all of
+        /// them, so they stay comparable. Any other group is read afresh, all of
+        /// it. Contents written since do not change the outcome unless they made
+        /// two sections' pages read alike or one section's pages differ, which
+        /// reading them afresh would have taken for a change of sections.
         fn hash_contents(
             &mut self,
             scan: &mut WorkingSetScan,
             anonymous_vas: &[Vec<usize>],
+            known: Vec<Vec<Option<u64>>>,
             apps: &AppMap,
-        ) {
+        ) -> (usize, usize) {
             let needed = pages_shared_across_apps(scan, apps);
-            let work: Vec<(usize, Vec<usize>)> = needed
-                .into_iter()
-                .enumerate()
-                .filter(|(i, indices)| !indices.is_empty() && scan.processes[*i].pages.is_some())
-                .collect();
+            let exact = scan.share_counts_exact;
+            let group = |page: &AnonymousPage| {
+                (
+                    page.view_pages,
+                    page.page,
+                    exact.then_some(page.share_count),
+                )
+            };
+            let mut reusable: FastMap<ContentGroup, bool> = FastMap::default();
+            for (i, indices) in needed.iter().enumerate() {
+                let Some(pages) = &scan.processes[i].pages else {
+                    continue;
+                };
+                for &k in indices {
+                    let known = known[i].get(k).copied().flatten().is_some();
+                    *reusable
+                        .entry(group(&pages.anonymous_pages[k]))
+                        .or_insert(true) &= known;
+                }
+            }
+            #[cfg(test)]
+            let verify = self.verify_reuse;
+            #[cfg(not(test))]
+            let verify = false;
+            // Per process, the pages to read: those of groups read afresh (in
+            // verification, all of them).
+            let mut work: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut reused = 0;
+            for (i, indices) in needed.iter().enumerate() {
+                let Some(pages) = &scan.processes[i].pages else {
+                    continue;
+                };
+                let reuse = |k: usize| reusable[&group(&pages.anonymous_pages[k])];
+                reused += indices.iter().filter(|&&k| reuse(k)).count();
+                let read: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&k| verify || !reuse(k))
+                    .collect();
+                if !read.is_empty() {
+                    work.push((i, read));
+                }
+            }
+            let read = work.iter().map(|(_, indices)| indices.len()).sum::<usize>();
             let page_size = self.page_size as usize;
             let processes = &scan.processes;
             let hashes = parallel(&mut self.buffers, work.len(), |w, buffers| {
@@ -367,14 +501,49 @@ mod imp {
                 let vas: Vec<usize> = indices.iter().map(|&k| anonymous_vas[*i][k]).collect();
                 Some(hash_pages(handle.0, page_size, &vas, &mut buffers.read))
             });
+
+            // What the next scan may reuse: every hash known now.
+            let mut contents = known;
+            #[cfg(test)]
+            let mut fresh_of_reused: Vec<(ContentGroup, u64, u64)> = Vec::new();
             for ((i, indices), hashes) in work.into_iter().zip(hashes) {
-                let (Some(hashes), Some(pages)) = (hashes, scan.processes[i].pages.as_mut()) else {
+                let Some(pages) = scan.processes[i].pages.as_ref() else {
                     continue;
                 };
-                for (k, hash) in indices.into_iter().zip(hashes) {
-                    pages.anonymous_pages[k].content = hash;
+                for (n, &k) in indices.iter().enumerate() {
+                    let hash = hashes.as_ref().map(|h| h[n]);
+                    let group = group(&pages.anonymous_pages[k]);
+                    if reusable[&group] {
+                        // Verification only: the reused hash stays.
+                        #[cfg(test)]
+                        if let (Some(fresh), Some(old)) = (hash, contents[i][k]) {
+                            fresh_of_reused.push((group, old, fresh));
+                        }
+                        continue;
+                    }
+                    contents[i][k] = hash;
                 }
             }
+            #[cfg(test)]
+            {
+                self.content_mismatches += partition_mismatches(fresh_of_reused);
+            }
+            for (i, indices) in needed.iter().enumerate() {
+                let Some(pages) = scan.processes[i].pages.as_mut() else {
+                    continue;
+                };
+                for &k in indices {
+                    pages.anonymous_pages[k].content = contents[i][k].unwrap_or(0);
+                }
+            }
+            for (process, contents) in scan.processes.iter().zip(contents) {
+                if let Some(cached) = self.cache.get_mut(&process.info.pid) {
+                    if cached.create_time == process.info.create_time {
+                        cached.contents = contents;
+                    }
+                }
+            }
+            (read, reused)
         }
 
         /// Drops the file table and the cache when most paths are no longer mapped
@@ -402,6 +571,32 @@ mod imp {
                 self.last_full = None;
             }
         }
+    }
+
+    /// Verification: of `(group, reused hash, fresh hash)` triples, the number of
+    /// groups where the reused hashes split pages differently than the fresh
+    /// ones would (hashes need not be equal, only pair up one to one).
+    #[cfg(test)]
+    fn partition_mismatches<G: std::hash::Hash + Eq>(pages: Vec<(G, u64, u64)>) -> usize {
+        let mut fresh_of: HashMap<&G, HashMap<u64, u64>> = HashMap::new();
+        let mut reused_of: HashMap<&G, HashMap<u64, u64>> = HashMap::new();
+        let mut bad: std::collections::HashSet<&G> = std::collections::HashSet::new();
+        for (group, reused, fresh) in &pages {
+            let f = *fresh_of
+                .entry(group)
+                .or_default()
+                .entry(*reused)
+                .or_insert(*fresh);
+            let r = *reused_of
+                .entry(group)
+                .or_default()
+                .entry(*fresh)
+                .or_insert(*reused);
+            if f != *fresh || r != *reused {
+                bad.insert(group);
+            }
+        }
+        bad.len()
     }
 
     /// Runs `work(i, buffers)` for `i` in `0..count` on one thread per element of
@@ -439,20 +634,72 @@ mod imp {
     }
 
     /// Reads one process's working set and classifies its pages, reusing
-    /// `previous` when nothing can have changed: same process instance, no page
-    /// fault since (a page enters a working set only through a fault, so no view
-    /// was replaced), and the same entries (addresses, protection, shared bit).
-    /// Share counts are taken from the fresh entries either way.
+    /// `previous` when nothing can have changed.
+    ///
+    /// When the process list shows the working set unchanged
+    /// ([`Cached::unchanged`]), it is not read at all; only exact share counts
+    /// are, for the pages without a file. Otherwise it is read, and the
+    /// classification reused when the process took no page fault since (a page
+    /// enters a working set only through a fault, so no view was replaced) and
+    /// the entries (addresses, protection, shared bit) are the same. Share counts
+    /// are current either way.
     fn scan_process(
         entry: &ProcessEntry,
         previous: Option<&Cached>,
-        verify: bool,
-        page_size: u64,
+        options: ProcessOptions,
         buffers: &mut Buffers,
         files: &Mutex<FileTable>,
-        classify_private: bool,
     ) -> anyhow::Result<Scanned> {
+        let ProcessOptions {
+            verify,
+            page_size,
+            classify_private,
+            share_counts_exact,
+        } = options;
         let pid = entry.memory.pid;
+        if let Some(previous) = previous.filter(|p| p.unchanged(entry)) {
+            // Exact share counts can change without this process doing anything
+            // (another one maps or drops a page it shares); they are the only part
+            // that needs reading, and only for its pages without a file.
+            let counts = if share_counts_exact {
+                // SAFETY: OpenProcess has no memory-safety preconditions.
+                unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }
+                    .ok()
+                    .map(OwnedHandle)
+                    .and_then(|handle| {
+                        query_share_counts(handle.0, &previous.anonymous_vas, &mut buffers.ex)
+                    })
+            } else {
+                Some(Vec::new())
+            };
+            if let Some(counts) = counts {
+                let mut pages = previous.pages.clone();
+                for (page, &count) in pages.anonymous_pages.iter_mut().zip(&counts) {
+                    page.share_count = count;
+                }
+                let mismatch =
+                    verify && skipped_differs(entry, previous, &pages, options, buffers, files)?;
+                let contents = known_contents(previous, &pages);
+                return Ok(Scanned {
+                    cached: Cached {
+                        create_time: previous.create_time,
+                        page_faults: previous.page_faults,
+                        working_set: previous.working_set,
+                        cycles: previous.cycles,
+                        entries: previous.entries,
+                        pages: pages.clone(),
+                        anonymous_vas: previous.anonymous_vas.clone(),
+                        contents: Vec::new(),
+                    },
+                    pages,
+                    anonymous_vas: previous.anonymous_vas.clone(),
+                    contents,
+                    reused: true,
+                    skipped: true,
+                    mismatch,
+                });
+            }
+        }
         // SAFETY: OpenProcess has no memory-safety preconditions.
         let handle =
             unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
@@ -472,7 +719,7 @@ mod imp {
                 && p.page_faults == entry.page_faults
                 && p.entries == key
         });
-        let (pages, anonymous_vas, reused, mismatch) = match reusable {
+        let (pages, anonymous_vas, contents, reused, mismatch) = match reusable {
             Some(previous) => {
                 let mut pages = previous.pages.clone();
                 refresh_share_counts(&mut pages, &previous.anonymous_vas, entries, page_mask);
@@ -481,27 +728,138 @@ mod imp {
                         classify(handle.0, entries, page_size, names, files, classify_private);
                     fresh != pages || fresh_vas != previous.anonymous_vas
                 };
-                (pages, previous.anonymous_vas.clone(), true, mismatch)
+                let contents = known_contents(previous, &pages);
+                (
+                    pages,
+                    previous.anonymous_vas.clone(),
+                    contents,
+                    true,
+                    mismatch,
+                )
             }
             None => {
                 let (pages, vas) =
                     classify(handle.0, entries, page_size, names, files, classify_private);
-                (pages, vas, false, false)
+                let contents = vec![None; vas.len()];
+                (pages, vas, contents, false, false)
             }
         };
         Ok(Scanned {
             cached: Cached {
                 create_time: entry.create_time,
                 page_faults: entry.page_faults,
+                working_set: entry.memory.working_set,
+                cycles: entry.cpu.cycles,
                 entries: key,
                 pages: pages.clone(),
                 anonymous_vas: anonymous_vas.clone(),
+                contents: Vec::new(),
             },
             pages,
             anonymous_vas,
+            contents,
             reused,
+            skipped: false,
             mismatch,
         })
+    }
+
+    /// Verification: whether a skipped process's `pages` differ from its
+    /// working set read and classified afresh. The skip was decided on the
+    /// process list, which is older than that read; a process that changed in
+    /// between (the list says so when read again) is not counted.
+    fn skipped_differs(
+        entry: &ProcessEntry,
+        previous: &Cached,
+        pages: &PageScan,
+        options: ProcessOptions,
+        buffers: &mut Buffers,
+        files: &Mutex<FileTable>,
+    ) -> anyhow::Result<bool> {
+        let pid = entry.memory.pid;
+        // SAFETY: OpenProcess has no memory-safety preconditions.
+        let handle = OwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
+                .context("OpenProcess")?,
+        );
+        let entries = query_working_set(handle.0, &mut buffers.ws)?;
+        entries.sort_unstable();
+        let (fresh, fresh_vas) = classify(
+            handle.0,
+            entries,
+            options.page_size,
+            &mut buffers.names,
+            files,
+            options.classify_private,
+        );
+        let differs = entries_key(entries) != previous.entries
+            || fresh != *pages
+            || fresh_vas != previous.anonymous_vas;
+        if !differs {
+            return Ok(false);
+        }
+        let now = ProcessLister::default().entries()?;
+        Ok(now
+            .iter()
+            .find(|e| e.memory.pid == pid)
+            .is_some_and(|now| previous.unchanged(now)))
+    }
+
+    /// The contents of `pages.anonymous_pages` (reused from `previous`) known
+    /// from earlier scans: those whose share count is unchanged. See
+    /// [`WorkingSetCollector::hash_contents`] for why they may be reused.
+    fn known_contents(previous: &Cached, pages: &PageScan) -> Vec<Option<u64>> {
+        if previous.contents.len() != pages.anonymous_pages.len() {
+            return vec![None; pages.anonymous_pages.len()];
+        }
+        pages
+            .anonymous_pages
+            .iter()
+            .zip(&previous.pages.anonymous_pages)
+            .zip(&previous.contents)
+            .map(|((now, before), &content)| {
+                content.filter(|_| now.share_count == before.share_count)
+            })
+            .collect()
+    }
+
+    /// `PSAPI_WORKING_SET_EX_INFORMATION` (an address and a pointer-sized
+    /// `PSAPI_WORKING_SET_EX_BLOCK`), as plain words so buffers can move between
+    /// threads.
+    type WorkingSetExEntry = [usize; 2];
+    const _: () = assert!(
+        size_of::<WorkingSetExEntry>()
+            == size_of::<windows::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION>()
+    );
+    /// `PSAPI_WORKING_SET_EX_BLOCK` bit fields.
+    const EX_VALID_BIT: usize = 1;
+    const EX_SHARE_COUNT_SHIFT: usize = 1;
+    const EX_SHARED_BIT: usize = 1 << 15;
+
+    /// Share counts of the pages at `vas`, which were resident and shareable when
+    /// last scanned; `None` if one of them no longer is (the working set changed
+    /// after all) or the query fails.
+    fn query_share_counts(
+        process: HANDLE,
+        vas: &[usize],
+        buf: &mut Vec<WorkingSetExEntry>,
+    ) -> Option<Vec<u8>> {
+        if vas.is_empty() {
+            return Some(Vec::new());
+        }
+        buf.clear();
+        buf.extend(vas.iter().map(|&va| [va, 0]));
+        let bytes = u32::try_from(size_of_val(buf.as_slice())).ok()?;
+        // SAFETY: `buf` holds `vas.len()` PSAPI_WORKING_SET_EX_INFORMATION records
+        // (same size and layout, asserted above) with their addresses filled in;
+        // the call writes only their attribute words.
+        unsafe { QueryWorkingSetEx(process, buf.as_mut_ptr().cast(), bytes) }.ok()?;
+        buf.iter()
+            .map(|&[_, attributes]| {
+                (attributes & EX_VALID_BIT != 0 && attributes & EX_SHARED_BIT != 0)
+                    .then_some(((attributes >> EX_SHARE_COUNT_SHIFT) & SHARE_COUNT_MASK) as u8)
+            })
+            .collect()
     }
 
     fn entries_key(entries: &[usize]) -> EntriesKey {
@@ -549,7 +907,7 @@ mod imp {
         let mut scan = PageScan::default();
         let mut region: Option<Region> = None;
         let mut mapped_names: HashMap<usize, Option<u32>> = HashMap::new();
-        let mut view_pages: HashMap<usize, usize> = HashMap::new();
+        let mut view_sizes: HashMap<usize, usize> = HashMap::new();
         let mut anonymous_vas: Vec<usize> = Vec::new();
         for &e in entries {
             let va = e & page_mask;
@@ -558,28 +916,19 @@ mod imp {
                 continue;
             }
             if !region.is_some_and(|r| r.contains(va)) {
-                region = query_region(process, va).map(|mbi| {
-                    let alloc = mbi.AllocationBase as usize;
-                    let file = if mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED {
-                        *mapped_names.entry(alloc).or_insert_with(|| {
-                            let name = mapped_file_name(process, alloc, name_buf)?;
+                region = query_allocation(process, va).map(|mut r| {
+                    if r.region_type == MEM_IMAGE || r.region_type == MEM_MAPPED {
+                        r.file = *mapped_names.entry(r.alloc).or_insert_with(|| {
+                            let name = mapped_file_name(process, r.alloc, name_buf)?;
                             Some(
                                 files
                                     .lock()
                                     .expect("a scanning thread panicked holding the file table")
                                     .intern(name),
                             )
-                        })
-                    } else {
-                        None
-                    };
-                    Region {
-                        start: mbi.BaseAddress as usize,
-                        end: mbi.BaseAddress as usize + mbi.RegionSize,
-                        alloc,
-                        region_type: mbi.Type,
-                        file,
+                        });
                     }
+                    r
                 });
             }
             let kind = page_kind(region.map(|r| r.region_type), is_executable(e));
@@ -600,10 +949,15 @@ mod imp {
                     // Pages of an unqueryable region get view size 0; they only
                     // match each other.
                     let (view_pages, page) = region.map_or((0, 0), |r| {
-                        let view = *view_pages.entry(r.alloc).or_insert_with(|| {
-                            allocation_size(process, r.alloc) / page_size as usize
+                        let size = r.alloc_size.unwrap_or_else(|| {
+                            *view_sizes
+                                .entry(r.alloc)
+                                .or_insert_with(|| allocation_size(process, r.alloc))
                         });
-                        (view, (va - r.alloc) / page_size as usize)
+                        (
+                            size / page_size as usize,
+                            (va - r.alloc) / page_size as usize,
+                        )
                     });
                     anonymous_vas.push(va);
                     scan.anonymous_pages.push(AnonymousPage {
@@ -640,11 +994,15 @@ mod imp {
         matches!(entry & 0b111, 2 | 3 | 6 | 7)
     }
 
-    #[derive(Clone, Copy)]
+    /// Addresses that share an allocation base and type: a whole allocation, or
+    /// where that cannot be queried, one region of it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Region {
         start: usize,
         end: usize,
         alloc: usize,
+        /// Size of the whole allocation, when known.
+        alloc_size: Option<usize>,
         region_type: PAGE_TYPE,
         file: Option<u32>,
     }
@@ -654,6 +1012,58 @@ mod imp {
             (self.start..self.end).contains(&va)
         }
     }
+
+    /// The allocation holding `va`: one `QueryVirtualMemoryInformation` call
+    /// for the whole allocation, where `VirtualQueryEx` answers for one region
+    /// (a run of one protection) and its size takes a walk over all of them.
+    /// Falls back to the region on Windows before 10 1803.
+    fn query_allocation(process: HANDLE, va: usize) -> Option<Region> {
+        let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+        // SAFETY: `info` is a valid, writable WIN32_MEMORY_REGION_INFORMATION of
+        // the given size; the address is only used as a lookup key in the target.
+        let queried = unsafe {
+            QueryVirtualMemoryInformation(
+                process,
+                va as *const c_void,
+                MemoryRegionInfo,
+                (&raw mut info).cast(),
+                size_of::<WIN32_MEMORY_REGION_INFORMATION>(),
+                None,
+            )
+        };
+        if queried.is_err() {
+            return query_region(process, va).map(|mbi| Region {
+                start: mbi.BaseAddress as usize,
+                end: mbi.BaseAddress as usize + mbi.RegionSize,
+                alloc: mbi.AllocationBase as usize,
+                alloc_size: None,
+                region_type: mbi.Type,
+                file: None,
+            });
+        }
+        let alloc = info.AllocationBase as usize;
+        // SAFETY: every variant of the union is a u32 of flag bits.
+        let flags = unsafe { info.Anonymous.Flags };
+        let region_type = if flags & REGION_MAPPED_IMAGE != 0 {
+            MEM_IMAGE
+        } else if flags & REGION_PRIVATE != 0 {
+            MEM_PRIVATE
+        } else {
+            MEM_MAPPED
+        };
+        Some(Region {
+            start: alloc,
+            end: alloc + info.RegionSize,
+            alloc,
+            alloc_size: Some(info.RegionSize),
+            region_type,
+            file: None,
+        })
+    }
+
+    /// `WIN32_MEMORY_REGION_INFORMATION` flag bits.
+    const REGION_PRIVATE: u32 = 1;
+    const REGION_MAPPED_IMAGE: u32 = 1 << 2;
 
     /// Interns mapped-file paths into indices.
     #[derive(Default)]
@@ -863,7 +1273,6 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use windows::Win32::System::Memory::MEM_PRIVATE;
 
         #[test]
         fn classifies_pages() {
@@ -921,20 +1330,79 @@ mod imp {
             collector.verify_reuse = true;
             let first = collector.scan(&mut map).expect("scan");
             assert_eq!(reused(&first), 0, "nothing to reuse in the first scan");
-            let (mut reused, mut readable) = (0, 0);
+            let (mut reused, mut skipped, mut readable) = (0, 0, 0);
+            let (mut contents_read, mut contents_reused) = (0, 0);
             for _ in 0..3 {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let scan = collector.scan(&mut map).expect("scan");
                 reused += self::reused(&scan);
                 readable += scan.processes.iter().filter(|p| p.pages.is_some()).count();
+                skipped += collector.last_stats.skipped;
+                contents_read += collector.last_stats.contents_read;
+                contents_reused += collector.last_stats.contents_reused;
             }
-            println!("verified {reused} reused of {readable} readable processes");
+            println!(
+                "verified {reused} reused of {readable} readable processes, {skipped} of them \
+                 skipped; {contents_reused} contents reused, {contents_read} read"
+            );
             // Many processes sit idle for a second and a half (services, tray apps).
             assert!(reused > 0, "no process was reused");
+            assert!(skipped > 0, "no process was skipped");
+            assert!(contents_reused > 0, "no contents were reused");
             assert_eq!(
                 collector.reuse_mismatches, 0,
                 "of {reused} reused processes"
             );
+            // Reused contents split views as contents read afresh do.
+            assert_eq!(collector.content_mismatches, 0);
+        }
+
+        #[test]
+        fn partition_mismatches_compare_groupings_not_values() {
+            // Other values, same grouping: (1, 1, 2) as (7, 7, 9).
+            assert_eq!(
+                partition_mismatches(vec![("a", 1, 7), ("a", 1, 7), ("a", 2, 9)]),
+                0
+            );
+            // Reused alike, fresh different; reused different, fresh alike.
+            assert_eq!(partition_mismatches(vec![("a", 1, 7), ("a", 1, 8)]), 1);
+            assert_eq!(partition_mismatches(vec![("b", 1, 7), ("b", 2, 7)]), 1);
+            // Groups are separate: equal values in two groups mean nothing.
+            assert_eq!(partition_mismatches(vec![("a", 1, 7), ("b", 1, 8)]), 0);
+        }
+
+        #[test]
+        fn contents_are_known_only_where_share_counts_are_unchanged() {
+            let page = |share_count| AnonymousPage {
+                view_pages: 4,
+                page: 0,
+                share_count,
+                content: 0,
+            };
+            let previous = Cached {
+                create_time: 1,
+                page_faults: 0,
+                working_set: 0,
+                cycles: 0,
+                entries: EntriesKey { len: 0, hash: 0 },
+                pages: PageScan {
+                    anonymous_pages: vec![page(2), page(3), page(4)],
+                    ..Default::default()
+                },
+                anonymous_vas: vec![0x1000, 0x2000, 0x3000],
+                contents: vec![Some(10), None, Some(30)],
+            };
+            let now = PageScan {
+                anonymous_pages: vec![page(2), page(3), page(5)],
+                ..Default::default()
+            };
+            assert_eq!(known_contents(&previous, &now), [Some(10), None, None]);
+            // Contents never stored (matching was off): none known.
+            let unread = Cached {
+                contents: Vec::new(),
+                ..previous
+            };
+            assert_eq!(known_contents(&unread, &now), [None, None, None]);
         }
 
         #[test]
@@ -1084,6 +1552,83 @@ mod imp {
                 .collect();
             assert!(!anonymous.is_empty());
             assert!(anonymous.iter().all(|p| p.content == 0));
+        }
+
+        /// Compares, for every resident page of `pid`, the allocation query with
+        /// what `VirtualQueryEx` says (allocation base, type) and with a walk over
+        /// the allocation's regions (size); returns (allocations, differences).
+        fn compare_allocation_queries(pid: u32) -> Option<(usize, Vec<String>)> {
+            // SAFETY: OpenProcess has no memory-safety preconditions.
+            let handle = OwnedHandle(
+                unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
+                    .ok()?,
+            );
+            let mut ws = Vec::new();
+            let mut entries = query_working_set(handle.0, &mut ws).ok()?.to_vec();
+            entries.sort_unstable();
+            let (mut allocations, mut differences) = (0, Vec::new());
+            let mut current: Option<Region> = None;
+            for e in entries {
+                let va = e & !0xfff;
+                if current.is_some_and(|r| r.contains(va)) {
+                    continue;
+                }
+                let (Some(region), Some(mbi)) =
+                    (query_allocation(handle.0, va), query_region(handle.0, va))
+                else {
+                    continue;
+                };
+                allocations += 1;
+                let expected = (
+                    mbi.AllocationBase as usize,
+                    mbi.Type,
+                    Some(allocation_size(handle.0, mbi.AllocationBase as usize)),
+                );
+                let got = (region.alloc, region.region_type, region.alloc_size);
+                if got != expected {
+                    differences.push(format!("{va:#x}: {got:x?} against {expected:x?}"));
+                }
+                current = Some(region);
+            }
+            Some((allocations, differences))
+        }
+
+        /// Classification takes allocation base, type and size from one query
+        /// per allocation; they must be what the region queries give.
+        #[test]
+        fn allocation_queries_match_region_queries() {
+            let mut child = std::process::Command::new("cmd.exe")
+                .arg("/q")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("start cmd.exe");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let idle = compare_allocation_queries(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            let (allocations, differences) = idle.expect("child process readable");
+            assert!(allocations > 10, "{allocations} allocations");
+            assert!(differences.is_empty(), "{differences:#?}");
+
+            // Every readable process: they run, so an allocation may change
+            // between the two queries; a difference is reported, and must be rare.
+            let mut lister = ProcessLister::default();
+            let (mut total, mut differing) = (0, 0);
+            for entry in lister.entries().expect("process list") {
+                let Some((allocations, differences)) = compare_allocation_queries(entry.memory.pid)
+                else {
+                    continue;
+                };
+                total += allocations;
+                differing += differences.len();
+                for d in differences {
+                    println!("{} ({}): {d}", entry.memory.name, entry.memory.pid);
+                }
+            }
+            println!("{differing} of {total} allocations differ");
+            assert!(total > 1000, "{total} allocations");
+            assert!(differing * 1000 <= total, "{differing} of {total} differ");
         }
 
         #[test]
