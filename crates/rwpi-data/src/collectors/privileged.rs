@@ -436,8 +436,9 @@ mod imp {
     use std::collections::HashMap;
     use std::mem::size_of;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Weak;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
@@ -493,8 +494,9 @@ mod imp {
         next_client: AtomicU64,
         traces: Mutex<Traces>,
         /// Made when first needed: making it enables a privilege and prepares a
-        /// scan; it keeps classifications to reuse between scans.
-        scanner: Mutex<Option<WorkingSetCollector>>,
+        /// scan; it keeps classifications to reuse between scans while some
+        /// client that scanned is still there.
+        scanner: Mutex<Scanner>,
         drivers: Mutex<Drivers>,
         /// What was read from driver files, kept between readings.
         kernel: Mutex<KernelCollector>,
@@ -520,7 +522,7 @@ mod imp {
                     elevated: elevation::is_elevated(),
                     next_client: AtomicU64::new(1),
                     traces: Mutex::new(Traces::default()),
-                    scanner: Mutex::new(None),
+                    scanner: Mutex::new(Scanner::default()),
                     drivers: Mutex::new(Drivers::default()),
                     kernel: Mutex::new(KernelCollector::default()),
                 }),
@@ -552,6 +554,7 @@ mod imp {
                 id: self.shared.next_client.fetch_add(1, Ordering::Relaxed),
                 handles: HashMap::new(),
                 command_line_buf: vec![0; 1024],
+                scans: false,
             }
         }
     }
@@ -563,6 +566,8 @@ mod imp {
         id: u64,
         handles: HashMap<ProcessId, OwnedHandle>,
         command_line_buf: Vec<u64>,
+        /// It has scanned: one of [`Scanner::users`].
+        scans: bool,
     }
 
     impl Drop for HostClient {
@@ -572,6 +577,15 @@ mod imp {
             traces.network.leave(self.id);
             traces.disk.leave(self.id);
             traces.energy.leave(self.id);
+            drop(traces);
+            if self.scans {
+                // Bound first: the guard is released before a release that runs
+                // at once locks the scanner again.
+                let idle = lock(&self.shared.scanner).leave();
+                if let Some(idle) = idle {
+                    release_later(Arc::downgrade(&self.shared), idle);
+                }
+            }
         }
     }
 
@@ -767,11 +781,8 @@ mod imp {
         }
 
         fn scan(&mut self, request: &ScanRequest) -> anyhow::Result<Attribution> {
-            let mut scanner = lock(&self.shared.scanner);
-            let scanner = match &mut *scanner {
-                Some(scanner) => scanner,
-                None => scanner.insert(WorkingSetCollector::new()?),
-            };
+            let mut shared = lock(&self.shared.scanner);
+            let scanner = shared.join(&mut self.scans)?;
             scanner.set_recheck_interval(request.recheck);
             scanner.set_detail(ScanDetail {
                 match_contents: request.match_contents,
@@ -779,6 +790,133 @@ mod imp {
             });
             let (scan, apps) = scanner.scan_for(&request.processes)?;
             Ok(attribute(&scan, &apps))
+        }
+    }
+
+    /// How long the scanner is kept after the last client that scanned left:
+    /// RWPI opened again within it (closed and reopened, restarted) scans
+    /// warm, ~0.27–0.42 s sooner; after it, the scanner's memory is freed.
+    const SCANNER_GRACE: Duration = Duration::from_secs(5 * 60);
+
+    /// The memory scanner and the clients that scan with it. It keeps what it
+    /// read of every process to reuse in the next scan (~190 MB elevated), so
+    /// it is dropped [`SCANNER_GRACE`] after the last client that scanned
+    /// left, unless one scanned since: an idle service holds no memory for
+    /// it.
+    #[derive(Default)]
+    struct Scanner {
+        collector: Option<WorkingSetCollector>,
+        users: usize,
+        /// Changes whenever the users change, so a release planned when the
+        /// last one left knows whether one came since.
+        idle: u64,
+    }
+
+    impl Scanner {
+        /// The collector, made when missing; counts the client (`scans`) on
+        /// its first scan.
+        fn join(&mut self, scans: &mut bool) -> anyhow::Result<&mut WorkingSetCollector> {
+            if !*scans {
+                *scans = true;
+                self.users += 1;
+                self.idle += 1;
+            }
+            let collector = match self.collector.take() {
+                Some(collector) => collector,
+                None => WorkingSetCollector::new()?,
+            };
+            Ok(self.collector.insert(collector))
+        }
+
+        /// A client that scanned left; when it was the last and the collector
+        /// is kept, returns the mark to [`release`](Self::release) it by.
+        fn leave(&mut self) -> Option<u64> {
+            self.users = self.users.saturating_sub(1);
+            self.idle += 1;
+            (self.users == 0 && self.collector.is_some()).then_some(self.idle)
+        }
+
+        /// Drops the collector if nobody scanned since the last client left
+        /// with mark `idle`.
+        fn release(&mut self, idle: u64) {
+            if self.users == 0 && self.idle == idle {
+                self.collector = None;
+            }
+        }
+
+        #[cfg(test)]
+        fn kept(&self) -> bool {
+            self.collector.is_some()
+        }
+    }
+
+    /// Releases the scanner [`SCANNER_GRACE`] from now unless a client
+    /// scanned since: a thread that sleeps once and ends, holding the host
+    /// only weakly. Without a thread, it is released at once.
+    fn release_later(shared: Weak<Shared>, idle: u64) {
+        let later = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rwpi-scanner-release".into())
+            .spawn(move || {
+                std::thread::sleep(SCANNER_GRACE);
+                release(&later, idle);
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("cannot wait to release the scanner, releasing it now: {e}");
+            release(&shared, idle);
+        }
+    }
+
+    fn release(shared: &Weak<Shared>, idle: u64) {
+        if let Some(shared) = shared.upgrade() {
+            lock(&shared.scanner).release(idle);
+        }
+    }
+
+    #[cfg(test)]
+    mod scanner_tests {
+        use super::*;
+
+        /// Kept while any client that scanned is there, also through clients
+        /// that never scanned (the service's chart history holds one for
+        /// good), and for the grace period after the last that scanned left.
+        #[test]
+        fn the_scanner_is_kept_while_clients_scan_and_for_a_grace_period() {
+            let host = Host::new();
+            let scanner = || lock(&host.shared.scanner);
+            let history = host.client();
+            let (mut first, mut second) = (host.client(), host.client());
+            scanner().join(&mut first.scans).expect("scanner");
+            scanner().join(&mut second.scans).expect("scanner");
+            // Counted once per client, however often it scans.
+            scanner().join(&mut first.scans).expect("scanner");
+            assert_eq!(scanner().users, 2);
+            drop(first);
+            assert!(scanner().kept(), "the second client still scans");
+            drop(second);
+            drop(history);
+            assert!(scanner().kept(), "kept for the grace period");
+            assert_eq!(scanner().users, 0);
+        }
+
+        /// Released when the grace period ends, unless a client scanned in it.
+        #[test]
+        fn a_client_scanning_in_the_grace_period_keeps_the_scanner() {
+            let mut scanner = Scanner::default();
+            let (mut first, mut second) = (false, false);
+            scanner.join(&mut first).expect("scanner");
+            let idle = scanner.leave().expect("the last one left: release planned");
+            scanner.join(&mut second).expect("scanner");
+            scanner.release(idle);
+            assert!(scanner.kept(), "scanned again within the grace period");
+            let idle = scanner.leave().expect("release planned");
+            scanner.release(idle);
+            assert!(!scanner.kept(), "released after it");
+            // Nothing to release: nothing planned.
+            let mut third = false;
+            scanner.join(&mut third).expect("scanner");
+            scanner.collector = None;
+            assert_eq!(scanner.leave(), None);
         }
     }
 

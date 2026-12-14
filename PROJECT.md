@@ -505,7 +505,10 @@ view and collector follows these rules (the current mechanism is described under
   is what the UI would do itself, so it counts as the app's. Measured idle
   (release, plugged in, normal speed, no client): 0.42 ms/s; installed, an
   hour after its last client: 0.39 ms/s over 2 minutes, with 194 MB private
-  memory, nearly all of it resident (the scanner kept between UIs). Background work
+  memory, nearly all of it resident: the scanner, then kept between UIs. It
+  is now kept for 5 minutes after the last client that scanned left
+  (`Scanner`, `SCANNER_GRACE`), then dropped: measured after a scan through
+  the service, 17 MB private once dropped, against 75 MB kept before. Background work
   besides the history: searching the driver files for pool tags once at the
   service's start (~1 s of CPU, `Host::prepare_kernel`), so RAM › Pools and
   Drivers get their first reading without it.
@@ -1485,8 +1488,10 @@ checks on a reusing scan.
 release, unelevated, throttling off as in the service, ~385 processes): cold
 773 ms (1.77 s CPU); after 5 s 350 ms (1.0 s); after 60 s 402 ms (1.25 s);
 after 5 min 500 ms (1.5 s); after 10 min 552 ms (1.67 s). The service keeps
-its scanner between UIs, but scanning in the background to keep it warm is
-not done: a scan every 10 minutes would cost ~2.8 ms of CPU per second of the
+its scanner for 5 minutes after the last client that scanned left, so RWPI
+opened again within them scans warm (0.27–0.42 s sooner), then frees it (a
+UI started later scans cold, 0.2–0.3 s more than it would have), and scanning in the
+background to keep it warm is not done: a scan every 10 minutes would cost ~2.8 ms of CPU per second of the
 service's 5 ms/s budget to save ~0.2 s at an app start.
 
 Two optional parts of a scan can be turned off in Settings (`ScanDetail`); neither
@@ -2309,10 +2314,6 @@ and per-process memory views.
   - After Update from the startup prompt, the UI moves to the service at
     its next privileged call: on Overview there is none, so the toolbar
     keeps showing "not the service" until a page needs privileged data.
-  - Idle, the service holds ~194 MB (the shared `WorkingSetCollector`, never
-    dropped) to save ~0.2 s on the next UI's first scan once 10 minutes have
-    passed (see "Reuse against the time since the last scan"). Drop it when
-    the last client leaves.
   - Measure the installed service with a UI (CPU and memory per refresh),
     and confirm that opting out of power throttling brings its scans to the
     elevated UI's time (525 ms against 1110 ms here).
