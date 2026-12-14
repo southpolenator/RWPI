@@ -439,6 +439,11 @@ mod imp {
             .filter_map(|d| d.base.map(|b| (b, b + d.image_size, d.name.as_str())))
             .collect();
         images.sort();
+        let image_area = (
+            images.first().map_or(0, |i| i.0),
+            images.iter().map(|i| i.1).max().unwrap_or(0),
+        );
+        let mut between_images = 0u64;
         let mut bigs: Vec<(u64, u64, [u8; 4])> = big
             .iter()
             .filter(|b| b.address & !1 != 0)
@@ -507,6 +512,9 @@ mod imp {
                         if let Some(d) = find(&images, va) {
                             in_image[use_] += 1;
                             per_driver.entry(images[d].2).or_default()[use_] += 1;
+                        } else if use_ == 6 && (image_area.0..image_area.1).contains(&va) {
+                            // Between the listed images: unlisted image pages?
+                            between_images += 1;
                         }
                         // For file and pagefile-mapped pages the field is a file
                         // object or prototype PTE address, not the page's own.
@@ -526,8 +534,10 @@ mod imp {
         }
         println!("page database read in {:?}", start.elapsed());
         println!("use              active     standby    modified   other   | active: kernel VA, in driver image, in big pool");
-        for (u, name) in USES.iter().enumerate() {
-            let l = by_use_list[u];
+        for (u, &l) in by_use_list.iter().enumerate() {
+            let name = USES
+                .get(u)
+                .map_or_else(|| format!("use {u}"), |n| n.to_string());
             let other: u64 = l.iter().sum::<u64>() - l[6] - l[2] - l[3];
             if l.iter().sum::<u64>() == 0 {
                 continue;
@@ -545,9 +555,19 @@ mod imp {
             );
         }
         let _ = LISTS;
+        println!(
+            "System PTE pages in the image area ({:x}..{:x}) outside every listed image: {}",
+            image_area.0,
+            image_area.1,
+            format_bytes(between_images * PAGE)
+        );
         println!("examples (pfn, u1, u2) of active pages:");
         for (u, ex) in &examples {
-            println!("  {:16} {:x?}", USES.get(*u).unwrap_or(&"?"), ex);
+            println!(
+                "  {:16} {:x?}",
+                USES.get(*u).copied().unwrap_or("(unnamed)"),
+                ex
+            );
         }
         let mut drivers: Vec<_> = per_driver.into_iter().collect();
         drivers.sort_by_key(|(_, uses)| std::cmp::Reverse(uses.iter().sum::<u64>()));

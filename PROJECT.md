@@ -2117,6 +2117,16 @@ and per-process memory views.
     System view, out of Shared & other.
   - The driver images in RAM (elevated, ~60 MB) against the System view's
     "Drivers" plus "Kernel code" (~67 MB): the ~10 % gap is not explained.
+    Measured again: 60.3 MB of `System PTE` pages in module ranges against
+    54.9 + 11.8 MB. Not pages between the listed images
+    (`examples/kernel_memory_probe.rs`: 556 KB in the image area outside
+    every module). Left as the likely cause: an image's file-backed pageable
+    sections, whose pages have use `File`, whose `u2` is a prototype PTE, not
+    an address, so they cannot be matched to a module from the page database.
+  - The page database has a use beyond the 12 named ones (`u1 & 0xF` = 12,
+    `u2` at `fffffaa4…`, outside the image area): 22 MB active and 3 MB
+    standby here. `kernel_pages` drops such pages from the uses; name it or
+    count it as other.
 - **Trace explorer**: an on-demand, elevated view that records a short ETW kernel
   trace (e.g. 10 s, started by the user, never continuously; `etw.rs`) and explains
   CPU time the Applications view cannot attribute: interrupt and DPC time per
