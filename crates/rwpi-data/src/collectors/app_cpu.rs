@@ -467,25 +467,33 @@ mod imp {
                 .expect("spawn cmd")
         }
 
-        /// The process `pid` has not exited (`STILL_ACTIVE`).
-        fn still_running(pid: u32) -> bool {
+        /// The exit code of process `pid` (259, `STILL_ACTIVE`, while it runs),
+        /// or `None` when no process object of that PID can be opened.
+        fn exit_code(pid: u32) -> Option<u32> {
             use windows::Win32::Foundation::CloseHandle;
             use windows::Win32::System::Threading::{
                 GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
             // SAFETY: OpenProcess has no memory-safety preconditions.
-            let Ok(handle) =
-                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-            else {
-                return false;
-            };
+            let handle =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
             let mut code = 0u32;
             // SAFETY: the handle is valid and `code` is writable.
-            let running =
-                unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok_and(|()| code == 259);
+            let read = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
             // SAFETY: opened above, not used after this.
             let _ = unsafe { CloseHandle(handle) };
-            running
+            read.then_some(code)
+        }
+
+        /// The process `pid` has not exited.
+        fn still_running(pid: u32) -> bool {
+            exit_code(pid) == Some(259)
+        }
+
+        /// The process `pid` has exited but its object can still be opened:
+        /// something holds a handle to it.
+        fn exited_but_open(pid: u32) -> bool {
+            exit_code(pid).is_some_and(|code| code != 259)
         }
 
         fn find(cpu: &AppsCpu, pid: u32) -> Vec<&ProcessCpu> {
@@ -604,11 +612,20 @@ mod imp {
             // Closes this test's handle: once it exits, nothing keeps it.
             drop(gone);
             assert!(held.wait().expect("wait").success());
-            // Wait for the other one to exit too, without a handle.
+            // Wait for the other one to exit too, without a handle, and for its
+            // process object to go. Another program may keep it open (endpoint
+            // security does), and then it is still read exactly.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline && still_running(gone_pid) {
+            while std::time::Instant::now() < deadline
+                && (still_running(gone_pid) || exited_but_open(gone_pid))
+            {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            let gone_held_elsewhere = exited_but_open(gone_pid);
+            // Its exit event may be only just logged: a flush hands it to the
+            // consumer thread without waiting, and the collector would wait for
+            // it a sample longer. Windows delivers buffers at least once a second.
+            std::thread::sleep(Duration::from_millis(1100));
             let cpu = collector.sample(None, &mut map, &mut p).expect("sample");
             let elevated = crate::collectors::elevation::is_elevated();
             assert_eq!(cpu.exit_events, elevated);
@@ -637,8 +654,14 @@ mod imp {
                 .first()
                 .and_then(|p| p.exit)
                 .expect("gone one listed");
-            assert!(gone_exit.estimated, "known only from its exit event");
-            assert!(gone_listed[0].usage.estimated > 0.);
+            if gone_held_elsewhere {
+                eprintln!("another program holds the exited child open: read exactly");
+                assert!(!gone_exit.estimated, "opened through its start event");
+                assert!(gone_listed[0].usage.total() > 0.);
+            } else {
+                assert!(gone_exit.estimated, "known only from its exit event");
+                assert!(gone_listed[0].usage.estimated > 0.);
+            }
             for p in [held_listed[0], gone_listed[0]] {
                 let app = cpu
                     .apps
