@@ -5,7 +5,12 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, ElementId, IntoElement, SharedString};
+use gpui::{
+    prelude::FluentBuilder as _, rgb, AnyElement, Context, ElementId, IntoElement, SharedString,
+    Styled as _,
+};
+
+use crate::theme;
 use gpui_component::{
     button::{Button, ButtonGroup},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -33,9 +38,12 @@ pub fn buttons<V: 'static, T: Copy + PartialEq + 'static>(
         .small()
         .outline()
         .children(options.into_iter().enumerate().map(|(i, (value, label))| {
+            // The selected background is only a shade lighter: the others'
+            // muted text is what tells the choice (as in the design).
             Button::new(ElementId::from((id, i)))
                 .label(label)
                 .selected(value == current)
+                .when(value != current, |b| b.text_color(rgb(theme::text_muted())))
         }))
         .on_click(cx.listener(move |this, clicked: &Vec<usize>, _, cx| {
             if let Some(&value) = clicked.first().and_then(|&i| values.get(i)) {
