@@ -18,6 +18,7 @@ use super::protocol::{
 };
 use crate::collectors::pipe::{ClientIdentity, Connection, Listener};
 use crate::collectors::privileged::{Host, HostClient, Privileged};
+use crate::collectors::service_control;
 use crate::collectors::shm;
 
 /// Clients served at once; more are refused.
@@ -149,7 +150,7 @@ fn serve_client(
     let mut last_scan: Option<Instant> = None;
     while let Some(message) = connection.reader.read()? {
         let call = decode::<Call>(message)?;
-        let reply = match answer(&mut privileged, history, call, &mut last_scan) {
+        let reply = match answer(&mut privileged, history, &client, call, &mut last_scan) {
             Ok(answer) => {
                 let bytes = encode(&answer)?;
                 let replaced = if bytes.len() > section.capacity() {
@@ -173,10 +174,20 @@ fn serve_client(
     Ok(())
 }
 
+/// Whether `client` gets command lines: other users' can hold passwords and
+/// tokens, and any program an administrator runs, unelevated, can connect.
+/// So only elevated clients do, unless the administrators allowed it for the
+/// others (`allowed_unelevated`, [`service_control::COMMAND_LINES_UNELEVATED`]).
+/// A client that is not elevated reads its own user's itself.
+fn gets_command_lines(client: &ClientIdentity, allowed_unelevated: bool) -> bool {
+    client.elevated || allowed_unelevated
+}
+
 /// Runs `call` for one client.
 fn answer(
     privileged: &mut HostClient,
     history: &HistoryKeeper,
+    client: &ClientIdentity,
     call: Call,
     last_scan: &mut Option<Instant>,
 ) -> anyhow::Result<Answer> {
@@ -199,7 +210,13 @@ fn answer(
             Answer::KernelMemory(Box::new(memory))
         }
         Call::ThreadDetails(threads) => Answer::Threads(privileged.thread_details(&threads)?),
-        Call::CommandLines(ids) => Answer::CommandLines(privileged.command_lines(&ids)?),
+        Call::CommandLines(ids) => Answer::CommandLines(
+            if gets_command_lines(client, service_control::command_lines_unelevated()) {
+                privileged.command_lines(&ids)?
+            } else {
+                vec![None; ids.len()]
+            },
+        ),
         Call::Scan(request) => {
             if let Some(wait) = last_scan.and_then(|at| MIN_SCAN_INTERVAL.checked_sub(at.elapsed()))
             {
@@ -222,19 +239,33 @@ fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::Access;
+    use super::{gets_command_lines, Access};
     use crate::collectors::pipe::ClientIdentity;
+
+    fn client(administrator: bool, elevated: bool) -> ClientIdentity {
+        ClientIdentity {
+            pid: 1,
+            user: "S-1-5-21-1-2-3-1001".into(),
+            administrator,
+            elevated,
+        }
+    }
 
     /// Administrators are served, elevated or not; anyone else is refused,
     /// whoever installed the service.
     #[test]
     fn only_administrators_are_served() {
-        let client = |administrator| ClientIdentity {
-            pid: 1,
-            user: "S-1-5-21-1-2-3-1001".into(),
-            administrator,
-        };
-        assert!(Access::Administrators.admits(&client(true)));
-        assert!(!Access::Administrators.admits(&client(false)));
+        assert!(Access::Administrators.admits(&client(true, false)));
+        assert!(Access::Administrators.admits(&client(true, true)));
+        assert!(!Access::Administrators.admits(&client(false, false)));
+    }
+
+    /// Command lines go to elevated clients; to the others only when the
+    /// administrators allowed it.
+    #[test]
+    fn command_lines_go_to_elevated_clients_unless_allowed_for_all() {
+        assert!(gets_command_lines(&client(true, true), false));
+        assert!(!gets_command_lines(&client(true, false), false));
+        assert!(gets_command_lines(&client(true, false), true));
     }
 }

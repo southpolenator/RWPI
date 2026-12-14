@@ -9,6 +9,8 @@
 //! rwpi-service install [--build BUILD] install or update the service (administrator);
 //!                                     refused if BUILD is not this build (`protocol::BUILD`)
 //! rwpi-service stop                   stop the service (administrator)
+//! rwpi-service command-lines on|off  let clients that are not elevated have other
+//!                                     users' command lines, or not (administrator)
 //! rwpi-service uninstall              remove the service (administrator)
 //! ```
 //!
@@ -65,6 +67,10 @@ fn run(args: &[String]) -> anyhow::Result<()> {
             log_to_stderr();
             require_elevation().and_then(|()| service_control::stop())
         }
+        Some("command-lines") => {
+            log_to_stderr();
+            require_elevation().and_then(|()| command_lines(args.get(1).map(String::as_str)))
+        }
         Some("uninstall") => {
             log_to_stderr();
             require_elevation().and_then(|()| service_control::uninstall())
@@ -73,6 +79,18 @@ fn run(args: &[String]) -> anyhow::Result<()> {
             "unknown argument {other:?}; see the program's documentation"
         )),
     }
+}
+
+/// Sets whether clients that are not elevated get other users' command lines
+/// ([`service_control::COMMAND_LINES_UNELEVATED`]); the service reads it at
+/// each request.
+fn command_lines(value: Option<&str>) -> anyhow::Result<()> {
+    let on = match value {
+        Some("on") => 1,
+        Some("off") => 0,
+        _ => anyhow::bail!("command-lines takes on or off"),
+    };
+    service_control::set_setting(service_control::COMMAND_LINES_UNELEVATED, on)
 }
 
 /// `install` was asked for by a UI of another build.

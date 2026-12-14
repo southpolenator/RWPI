@@ -73,7 +73,13 @@ mod tests {
         );
         client.close_processes(&[me]).expect("close");
         let lines = client.command_lines(&[me]).expect("command lines");
-        assert!(lines[0].as_deref().is_some_and(|l| !l.is_empty()));
+        if crate::collectors::elevation::is_elevated()
+            || crate::collectors::service_control::command_lines_unelevated()
+        {
+            assert!(lines[0].as_deref().is_some_and(|l| !l.is_empty()));
+        } else {
+            assert_eq!(lines, [None], "withheld from a client that is not elevated");
+        }
         // SAFETY: GetCurrentThreadId has no preconditions.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let details = client
@@ -252,5 +258,89 @@ mod tests {
         let build = super::protocol::BUILD;
         assert_eq!(build.len(), 16, "{build}");
         assert!(build.chars().all(|c| c.is_ascii_hexdigit()), "{build}");
+    }
+
+    /// Fuzzing over the pipe: damaged requests and hellos end only their own
+    /// connection, requests that still decode (any values) are answered, and
+    /// the service goes on serving. Test only.
+    #[test]
+    fn damaged_requests_end_only_their_connection() {
+        use super::protocol::{decode, encode, hello, Call, Reply, VERSION};
+        use crate::collectors::pipe;
+        let name = start("fuzz", Access::User(current_user().expect("user")));
+        let me = this_process();
+        let seeds: Vec<Vec<u8>> = [
+            Call::OpenProcesses(vec![me; 3]),
+            Call::ProcessEnds(vec![me]),
+            Call::CloseProcesses(vec![me]),
+            Call::CommandLines(vec![me; 2]),
+            Call::ThreadDetails(vec![ThreadQuery {
+                pid: me.pid,
+                tid: 1,
+            }]),
+            Call::ProcessEvents,
+            Call::Settings,
+        ]
+        .iter()
+        .map(|call| encode(call).expect("encode").to_vec())
+        .collect();
+        let mut state = 0x0bad_5eed_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let connect = || {
+            let (mut reader, mut writer, _) = pipe::connect(&name)
+                .expect("connect")
+                .expect("the service is listening");
+            writer.write(&hello(VERSION)).expect("hello");
+            let welcome = reader.read().expect("read").expect("welcome");
+            assert!(matches!(
+                decode::<Reply>(welcome).expect("decode"),
+                Reply::Welcome { .. }
+            ));
+            (reader, writer)
+        };
+        let (mut reader, mut writer) = connect();
+        let (mut answered, mut dropped) = (0, 0);
+        for round in 0..400u64 {
+            if round % 50 == 0 {
+                // A damaged hello: refused, and the next client is served.
+                let (mut r, mut w, _) = pipe::connect(&name).expect("connect").expect("listening");
+                let mut bad = hello(VERSION);
+                bad[(next() % 8) as usize] ^= 1 << (next() % 8);
+                w.write(&bad).expect("write");
+                let _ = r.read();
+            }
+            let mut message = seeds[(next() % seeds.len() as u64) as usize].clone();
+            for _ in 0..=next() % 6 {
+                let at = (next() % message.len() as u64) as usize;
+                message[at] = next() as u8;
+            }
+            writer.write(&message).expect("write");
+            match reader.read() {
+                Ok(Some(reply)) => {
+                    assert!(matches!(
+                        decode::<Reply>(reply).expect("a reply the client can read"),
+                        Reply::Answer { .. } | Reply::Failed { .. }
+                    ));
+                    answered += 1;
+                }
+                Ok(None) | Err(_) => {
+                    dropped += 1;
+                    (reader, writer) = connect();
+                }
+            }
+        }
+        eprintln!("{answered} damaged requests answered, {dropped} connections ended");
+        assert!(dropped > 0 && answered > 0);
+        drop((reader, writer));
+        // Served as before.
+        let mut client = ServiceClient::connect(&name, Some(std::process::id()))
+            .expect("connect")
+            .expect("served");
+        assert_eq!(client.open_processes(&[me]).expect("open"), vec![true]);
     }
 }

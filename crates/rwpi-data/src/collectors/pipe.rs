@@ -37,8 +37,9 @@ mod imp {
         SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, RevertToSelf, TokenGroups, TokenUser, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, RevertToSelf, TokenElevation, TokenGroups, TokenUser,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -221,6 +222,8 @@ mod imp {
         /// A member of Administrators, elevated or not (an unelevated token has
         /// the group as deny-only).
         pub administrator: bool,
+        /// Running elevated (`TokenElevation`).
+        pub elevated: bool,
     }
 
     /// A connected client. Dropping its reader and writer closes the pipe
@@ -260,6 +263,7 @@ mod imp {
                 administrator: token_groups(&token)?
                     .iter()
                     .any(|sid| sid == ADMINISTRATORS),
+                elevated: token_elevated(&token)?,
             })
         }
     }
@@ -442,6 +446,25 @@ mod imp {
         groups.iter().map(|group| sid_string(group.Sid)).collect()
     }
 
+    /// Whether the token is elevated.
+    fn token_elevated(token: &OwnedHandle) -> anyhow::Result<bool> {
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        // SAFETY: `elevation` is writable for the size passed, which must be
+        // exactly its own (a larger buffer is refused for this class).
+        unsafe {
+            GetTokenInformation(
+                raw(token),
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        }
+        .context("GetTokenInformation(TokenElevation) failed")?;
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
     /// The current process's user, as a SID string.
     pub fn current_user() -> anyhow::Result<String> {
         let mut token = HANDLE::default();
@@ -520,6 +543,7 @@ mod imp {
         pub pid: u32,
         pub user: String,
         pub administrator: bool,
+        pub elevated: bool,
     }
 
     pub struct Connection {
@@ -593,6 +617,10 @@ mod tests {
                             if !identified {
                                 let client = connection.identify().expect("identify");
                                 assert_eq!(client.user, current_user().expect("user"));
+                                assert_eq!(
+                                    client.elevated,
+                                    crate::collectors::elevation::is_elevated()
+                                );
                                 identified = true;
                             }
                             connection.writer.write(&message).expect("echo");

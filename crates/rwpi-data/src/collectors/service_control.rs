@@ -59,6 +59,19 @@ pub use imp::{
     install, open_log, run_as_service, set_setting, setting, start, status, stop, uninstall,
 };
 
+/// The setting ([`setting`]) that lets the service hand other users'
+/// command lines to clients that are not elevated; 1 on, absent or else off.
+/// Command lines can hold passwords and tokens, and any program running as
+/// an administrator, unelevated, can connect to the service. Only
+/// administrators can write the service's key, so turning it on asks for
+/// UAC (`rwpi-service command-lines on`).
+pub const COMMAND_LINES_UNELEVATED: &str = "CommandLinesUnelevated";
+
+/// Whether [`COMMAND_LINES_UNELEVATED`] is on.
+pub fn command_lines_unelevated() -> bool {
+    setting(COMMAND_LINES_UNELEVATED) == Some(1)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt as _;

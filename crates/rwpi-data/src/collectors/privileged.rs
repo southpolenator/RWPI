@@ -1491,8 +1491,18 @@ mod live {
         };
         let read = with_group(&p.command_lines(&ids).expect("command lines"));
         eprintln!("command lines of {read} of {} service hosts", ids.len());
-        // Protected ones refuse even administrators.
-        assert!(read * 10 >= ids.len() * 8);
+        // The service hands them to a client that is not elevated (this one,
+        // unelevated, through the service) only when allowed.
+        let withheld = !is_elevated()
+            && std::env::var_os(crate::service::source::TEST_THROUGH_SERVICE_VARIABLE).is_some()
+            && !crate::collectors::service_control::command_lines_unelevated();
+        if withheld {
+            eprintln!("withheld from this unelevated client, as set");
+            assert_eq!(read, 0);
+        } else {
+            // Protected ones refuse even administrators.
+            assert!(read * 10 >= ids.len() * 8);
+        }
 
         let threads: Vec<ThreadQuery> = hosts
             .iter()
@@ -1546,7 +1556,8 @@ mod live {
                 "unelevated here: {here_read} command lines, {here_named} start modules, \
                  {here_drivers} drivers"
             );
-            assert!(here_read < read && here_named < named && here_drivers < drivers.len());
+            assert!(withheld || here_read < read);
+            assert!(here_named < named && here_drivers < drivers.len());
         }
     }
 

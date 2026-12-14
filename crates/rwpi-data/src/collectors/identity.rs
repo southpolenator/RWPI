@@ -94,6 +94,8 @@ mod imp {
         /// For `EnumServicesStatusExW`; u64 for the alignment of the records.
         services_buf: Vec<u64>,
         services_failing: bool,
+        /// `Privileged::generation` when command lines were last asked of it.
+        generation: Option<u64>,
     }
 
     impl IdentityResolver {
@@ -107,17 +109,30 @@ mod imp {
                 path_buf: vec![0; 1024],
                 services_buf: vec![0; 8 * 1024],
                 services_failing: false,
+                generation: None,
             }
         }
 
         /// Identity of every process in `processes`, in the same order. Command
         /// lines this process cannot read (other users' processes) are asked of
-        /// `privileged`, once per process instance.
+        /// `privileged`, once per process instance, and again where it gave none
+        /// when the calls moved (the service may hand them out now: started,
+        /// or its setting changed).
         pub(crate) fn identify(
             &mut self,
             processes: &[ProcessEntry],
             privileged: Option<&mut dyn Privileged>,
         ) -> Vec<ProcessInfo> {
+            if let Some(privileged) = privileged.as_deref() {
+                let generation = privileged.generation();
+                if self
+                    .generation
+                    .replace(generation)
+                    .is_some_and(|g| g != generation)
+                {
+                    self.command_lines.retain(|_, line| line.is_some());
+                }
+            }
             // Drives can be mounted at any time; the mapping is cheap to rebuild.
             self.devices = dos_devices();
             let mut services = match self.services() {

@@ -1924,8 +1924,20 @@ collectors for the archived types.
   group as deny-only): people who could read the same data by running RWPI as
   administrator. Anyone else is refused, whoever installed the service; no
   list of users is kept (earlier builds kept one, `ServiceUsers`, which an
-  install removes). The service hands out every process's command line and
-  memory figures, other users' included.
+  install removes). The service hands out every process's memory figures,
+  other users' included.
+- *Command lines* (`server::gets_command_lines`): other users' can hold
+  passwords and tokens, and any program an administrator runs, unelevated,
+  can connect. The service gives them only to elevated clients (the
+  client's token, `ClientIdentity::elevated`), and to the others only when
+  Settings › Service › Command lines allows it for any RWPI
+  (`HKLM\SOFTWARE\RWPI\CommandLinesUnelevated` = 1, off when absent; only
+  administrators can write the key, so the UI sets it with
+  `rwpi-service command-lines on|off` through UAC; read at each request).
+  An unelevated UI reads its own user's itself, so it loses only the roles
+  and tooltips of other users' processes; command lines it got none for are
+  asked again when the calls move (`IdentityResolver`, on
+  `Privileged::generation`).
 - *Read only, metadata only*: no call changes another process or the
   system, and no answer carries memory contents (the scan reads shared pages'
   contents to tell sections apart; only sizes, counts, names and paths leave
@@ -1935,7 +1947,13 @@ collectors for the archived types.
   driver each one was in, defeating kernel address randomization), and the
   kernel's memory comes without the drivers' load addresses.
 - *Random data*: requests are size-limited and validated; anything malformed
-  ends that connection. At most 4 clients; a memory scan at most once a second
+  ends that connection. Fuzzed in tests only (nothing of it is in the
+  programs): `protocol::tests::random_and_damaged_requests_never_panic`
+  decodes 50,000 random and damaged requests (~19,000 still decode, with
+  any values), and `service::tests::damaged_requests_end_only_their_connection`
+  sends damaged hellos and requests to a running service, which answers
+  those that decode, ends the connections of the others and goes on
+  serving. At most 4 clients; a memory scan at most once a second
   per client.
 - *Impostors*: while the service is stopped any program could create the pipe
   name, so the UI connects only to the process the service control manager
@@ -2141,8 +2159,9 @@ read through the service's handles (`reads_how_other_users_processes_ended`,
 ignored: waits for one), command lines and thread start modules of service
 hosts and drivers of System's threads, scans and the kernel's page
 database. `privileged::live` also compares with what the unelevated test
-process reaches itself. Measured: 102 of 102 service hosts' command lines
-(8 unelevated), drivers of 40 of 40 kernel threads (0), 20 of 337 processes
+process reaches itself. Measured: 105 of 105 service hosts' command lines
+with Command lines allowed for any RWPI, 0 of 104 with it off (the default),
+the unelevated test process itself reading 9, drivers of 40 of 40 kernel threads (0), 20 of 337 processes
 unreadable by a scan (202), and the driver files only LocalSystem can read.
 
 ### Program icon

@@ -211,4 +211,116 @@ mod tests {
             "too long"
         );
     }
+
+    /// A small, seeded generator, so a failure repeats.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Requests as a UI sends them, to damage.
+    fn valid_calls() -> Vec<rkyv::util::AlignedVec> {
+        use crate::collectors::privileged::{ScanRequest, ThreadQuery, Trace};
+        use crate::model::apps::ProcessInfo;
+        let id = |pid| ProcessId {
+            pid,
+            create_time: u64::from(pid) * 1000,
+        };
+        let info = ProcessInfo {
+            pid: 7,
+            name: "firefox.exe".into(),
+            parent_pid: 1,
+            create_time: 42,
+            path: Some(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
+            description: Some("Firefox".into()),
+            windows_component: false,
+            services: Vec::new(),
+            has_window: true,
+            window_titles: vec!["A page".into()],
+            command_line: Some("firefox.exe -contentproc".into()),
+        };
+        [
+            Call::OpenProcesses((1..40).map(id).collect()),
+            Call::ProcessEnds(vec![id(5)]),
+            Call::CloseProcesses(Vec::new()),
+            Call::SetTrace(Trace::Network, true),
+            Call::NetworkTraffic,
+            Call::KernelMemory,
+            Call::ThreadDetails(vec![ThreadQuery { pid: 4, tid: 8 }; 5]),
+            Call::CommandLines((1..10).map(id).collect()),
+            Call::Scan(ScanRequest {
+                processes: vec![info.clone(), info],
+                recheck: Some(std::time::Duration::from_secs(60)),
+                match_contents: true,
+                classify_private: false,
+            }),
+            Call::SetBackground(Background::OFF),
+            Call::Settings,
+        ]
+        .iter()
+        .map(|call| encode(call).expect("encode"))
+        .collect()
+    }
+
+    /// Fuzzing the service's input: random messages and damaged requests are
+    /// refused or decoded, never a panic (the service runs as SYSTEM and
+    /// decodes what any administrator's program sends). Test only: nothing of
+    /// it is built into the programs.
+    #[test]
+    fn random_and_damaged_requests_never_panic() {
+        let seeds = valid_calls();
+        for seed in &seeds {
+            assert!(decode::<Call>(seed).is_ok(), "the seeds decode");
+        }
+        let mut rng = XorShift(0x5eed_1234_abcd_0001);
+        let mut decoded = 0;
+        for round in 0..50_000 {
+            let mut message: Vec<u8> = match round % 4 {
+                // Random bytes of any length.
+                0 => (0..rng.below(600)).map(|_| rng.next() as u8).collect(),
+                // A request with bytes changed.
+                1 | 2 => {
+                    let mut m = seeds[rng.below(seeds.len())].to_vec();
+                    for _ in 0..=rng.below(8) {
+                        let at = rng.below(m.len());
+                        m[at] = match rng.below(4) {
+                            0 => 0,
+                            1 => 0xff,
+                            2 => m[at] ^ (1 << rng.below(8)),
+                            _ => rng.next() as u8,
+                        };
+                    }
+                    m
+                }
+                // A request cut short or with bytes added.
+                _ => {
+                    let mut m = seeds[rng.below(seeds.len())].to_vec();
+                    if rng.below(2) == 0 {
+                        m.truncate(rng.below(m.len()));
+                    } else {
+                        m.extend((0..rng.below(64)).map(|_| rng.next() as u8));
+                    }
+                    m
+                }
+            };
+            if decode::<Call>(&message).is_ok() {
+                decoded += 1;
+            }
+            // Unaligned too, as a pipe message may be.
+            message.insert(0, 0);
+            let _ = decode::<Call>(&message[1..]);
+            let _ = read_hello(&message[1..]);
+        }
+        eprintln!("{decoded} of 50000 damaged or random messages still decoded");
+    }
 }

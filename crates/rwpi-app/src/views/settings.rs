@@ -81,6 +81,9 @@ pub struct SettingsDialog {
     background: Option<Background>,
     /// The running service refused this user: it serves administrators only.
     refused: bool,
+    /// The service hands other users' command lines to clients that are not
+    /// elevated (`service_control::COMMAND_LINES_UNELEVATED`).
+    command_lines_unelevated: bool,
     /// A service action is running (its label).
     busy: Option<&'static str>,
     /// How the last service action ended.
@@ -105,6 +108,7 @@ impl SettingsDialog {
             service: None,
             background: None,
             refused: false,
+            command_lines_unelevated: false,
             busy: None,
             outcome: None,
             scroll: ScrollState::default(),
@@ -170,7 +174,8 @@ impl SettingsDialog {
             ),
             Tab::Service => (
                 self.service_section(cx),
-                "Defaults: background refresh normal (5 s), low (15 s) on battery. Installing \
+                "Defaults: background refresh normal (5 s), low (15 s) on battery; other users' \
+                 command lines for administrator RWPI only. Installing \
                  and removing the service ask for administrator rights once. The service \
                  program is copied to Program Files and starts with Windows."
                     .to_owned(),
@@ -246,6 +251,7 @@ impl SettingsDialog {
     }
 
     fn read_service(&mut self) {
+        self.command_lines_unelevated = service_control::command_lines_unelevated();
         self.service = match service_control::status() {
             Ok(status) => Some(status),
             Err(e) => {
@@ -292,6 +298,10 @@ impl SettingsDialog {
             }
             Some(Status::Changing) | None => {}
         }
+        let installed = matches!(
+            self.service,
+            Some(Status::Stopped | Status::Running { .. } | Status::Changing)
+        );
         // Running but not used: most likely another build of RWPI installed it.
         let mismatch = matches!(self.service, Some(Status::Running { .. }))
             && matches!(origin, Origin::Local { .. })
@@ -390,6 +400,34 @@ impl SettingsDialog {
                          4 ms of CPU. Off on both forgets the history.",
                     ))
             })
+            .when(installed && self.busy.is_none(), |d| {
+                d.child(heading("Command lines"))
+                    .child(row(
+                        "Other users'",
+                        choice::buttons(
+                            "command-lines",
+                            [(false, "Administrator RWPI only"), (true, "Any RWPI")],
+                            self.command_lines_unelevated,
+                            cx,
+                            |this: &mut Self, on, cx| {
+                                if on != this.command_lines_unelevated {
+                                    this.run_service_action(
+                                        ServiceAction::CommandLines(on),
+                                        "Command lines",
+                                        cx,
+                                    );
+                                }
+                            },
+                        ),
+                    ))
+                    .child(muted(
+                        "Command lines can hold passwords and tokens. The service gives other \
+                         users' processes' command lines only to RWPI running as administrator, \
+                         unless allowed for any RWPI here; any program you run could then read \
+                         them through the service. Changing it asks for administrator rights. \
+                         Your own processes' command lines are always read.",
+                    ))
+            })
             .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome)))
     }
 
@@ -406,6 +444,7 @@ impl SettingsDialog {
             ServiceAction::Uninstall => "Removing",
             ServiceAction::Start => "Starting",
             ServiceAction::Stop => "Stopping",
+            ServiceAction::CommandLines(_) => "Changing",
         });
         self.outcome = None;
         cx.notify();
@@ -888,6 +927,9 @@ pub(crate) enum ServiceAction {
     Uninstall,
     Start,
     Stop,
+    /// Lets clients that are not elevated have other users' command lines,
+    /// or not.
+    CommandLines(bool),
 }
 
 impl ServiceAction {
@@ -935,6 +977,15 @@ impl ServiceAction {
             }
             // Only administrators may stop the service: through UAC.
             ServiceAction::Stop => elevated(vec!["stop".into()], "The service is stopped."),
+            // Only administrators may write the service's settings: through UAC.
+            ServiceAction::CommandLines(on) => elevated(
+                vec!["command-lines".into(), if on { "on" } else { "off" }.into()],
+                if on {
+                    "Command lines go to RWPI without administrator rights too."
+                } else {
+                    "Command lines go to RWPI running as administrator only."
+                },
+            ),
         }
     }
 }
