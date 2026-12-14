@@ -208,11 +208,11 @@ impl AppsData {
         self.origin().elevated()
     }
 
-    /// Has the next privileged call try the service again (it was just
-    /// installed or started).
+    /// Has the next pass try the service again (it was just installed,
+    /// started or stopped); a stopped service is not started.
     pub fn reconnect_service(&self) {
         self.source.reconnect();
-        // A pass makes that call soon, whatever is shown.
+        // A pass, soon, whatever is shown.
         self.worker.request(AppPart::Cpu as usize);
     }
 

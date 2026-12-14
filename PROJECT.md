@@ -663,7 +663,7 @@ pool charged (782 of 961 MB); paged pool; paged pool in RAM (263 MB of
 | Pool use by tag: bytes and allocations, paged and non-paged | `NtQuerySystemInformation(SystemPoolTagInformation)` (class 22, as `poolmon`); unelevated, ~0.5 ms for ~3,300 tags |
 | Pool totals | `GetPerformanceInfo` (`KernelNonpaged`; `KernelPaged` is paged pool committed, in RAM or paged out) |
 | Modules: file name, reported path, image size, load order | `NtQuerySystemInformation(SystemModuleInformation)` (class 11, `drivers::modules`, shared with the thread-driver lookup in `privileged.rs`) |
-| Load address | the same call; Windows reports it only with `SeDebugPrivilege` (elevated), zero otherwise, so the Address column is shown only elevated |
+| Load address | the same call; Windows reports it only with `SeDebugPrivilege` (elevated), zero otherwise, so the Address column is shown only elevated, and never through the RWPI service, which hands out no kernel addresses (`DriverList::hide_addresses`) |
 | Drive path | the reported path: `\SystemRoot\…` (most), `\??\C:\…`, `\Windows\…`, `System32\…` (`model::drivers::dos_path`), `\Device\…` (`identity::nt_to_dos_paths`) |
 | Description, company, version | the file's version resource (`identity::version_strings`: `FileDescription`, `CompanyName`, `FileVersion` without its build tag) |
 | A tag's owner | the loaded driver files that contain the tag's four bytes (`KernelCollector`, `TagFiles`): preferably as the constant of an instruction in an executable section (`mov r32, imm32`, `mov [rsp+d], imm32`), else anywhere |
@@ -1592,7 +1592,8 @@ application shown in the CPU page's detail panel (`AppCpuCollector::sample`'s
 instance. Unelevated, threads of other users' processes cannot be opened, and
 kernel threads (System) show no driver: Windows reports their start addresses
 as 0 to an unelevated process list. Through the service, the service looks
-those addresses up in its own process list (`HostClient::start_addresses`).
+those addresses up in its own process list (`HostClient::start_addresses`):
+the UI sends only process and thread IDs, never an address.
 
 The detail panel inspects kernel time: kernel/user split, the activity that makes
 the kernel work for the application (context switches, page faults, I/O
@@ -1831,7 +1832,13 @@ transfer always comes on top of the reading, see the measurements below).
   attribute it. `Host` implements it in a process; each `HostClient` has its own
   handles and its own share of each trace (`Fan`: a trace session shared by its
   subscribers, each taking what was counted since its own last call), so several
-  UIs never take each other's data.
+  UIs never take each other's data. A client joining a session others keep
+  running counts from then on: network and disk events stamped before it
+  joined go only to the clients already there (`Counted`, `etw::Split`),
+  whenever they arrive, since a flush only asks Windows to hand the buffers
+  over (found by `period_counts_traffic_while_paused_only_when_always`
+  through the service with a second UI counting always: a UI resuming got
+  the traffic of its pause).
 - The collectors take a `&mut dyn Privileged` and keep their logic: rates,
   periods ("Since clear"), grouping (`ProcessMap`), which processes to open,
   read and close. Two computations run in the service. The memory scan: the
@@ -1843,12 +1850,18 @@ transfer always comes on top of the reading, see the measurements below).
   and whose driver-file search is worth keeping for every UI (6.4 MB kept,
   ~1.3 s saved per UI start; see "Kernel memory").
 - **`Source`** (`service/source.rs`) is the UI's `Privileged`: the installed
-  service if it runs (or starts: its installer may start it), else a `HostClient`
-  in the UI's process. If the service goes away, the calls carry on there; after
-  Settings or the startup prompt installs, updates or starts it,
-  `SourceHandle::reconnect` has the next call (a pass is asked for at once)
+  service if it runs, else a `HostClient` in the UI's process. A UI starting
+  up starts a stopped service (in the minutes after logon, before Windows'
+  delayed start, it is not running yet); nothing else in the UI starts it
+  but Settings' Start. If the service goes away, the calls carry on there; after
+  Settings or the startup prompt installs, updates, starts or stops it,
+  `SourceHandle::reconnect` has the next pass (asked for at once; it settles
+  first, `Privileged::settle`, since a pass may make no call: unelevated,
+  with no process started or exited, the toolbar kept showing the old place)
   drop any connection it has, which is to the service the installer
-  replaced, and connect again. A switch changes `Privileged::generation`, and `TraceUse` and
+  replaced or Stop stopped, and connect again, without starting it (it
+  did, and undid Stop at once:
+  `source::tests::only_starting_up_may_start_the_service`). A switch changes `Privileged::generation`, and `TraceUse` and
   `ExitTracker` start their traces and open their processes again in the new
   place (processes that exited during the switch are not counted). A call the
   service answers as failed (`CallFailed`) is not a switch. `Origin` tells the
@@ -1906,12 +1919,21 @@ collectors for the archived types.
 **Security.**
 
 - *Who is served* (`service/server.rs`, `Access`): from each client's token,
-  read after its first message (`Connection::identify`): the users recorded at
-  installation (`HKLM\SOFTWARE\RWPI\ServiceUsers`, writable by administrators
-  only), and members of Administrators, elevated or not (an unelevated admin's
-  token has the group as deny-only): people who could read the same data by
-  running RWPI as administrator. Others are refused: the service hands out every
-  process's command line and memory figures, other users' included.
+  read after its first message (`Connection::identify`): members of
+  Administrators only, elevated or not (an unelevated admin's token has the
+  group as deny-only): people who could read the same data by running RWPI as
+  administrator. Anyone else is refused, whoever installed the service; no
+  list of users is kept (earlier builds kept one, `ServiceUsers`, which an
+  install removes). The service hands out every process's command line and
+  memory figures, other users' included.
+- *Read only, metadata only*: no call changes another process or the
+  system, and no answer carries memory contents (the scan reads shared pages'
+  contents to tell sections apart; only sizes, counts, names and paths leave
+  the service) or a kernel address: thread details take process and thread
+  IDs only, the service finding the start addresses itself (a client sending
+  addresses could have found where every driver is loaded by asking which
+  driver each one was in, defeating kernel address randomization), and the
+  kernel's memory comes without the drivers' load addresses.
 - *Random data*: requests are size-limited and validated; anything malformed
   ends that connection. At most 4 clients; a memory scan at most once a second
   per client.
@@ -1919,9 +1941,18 @@ collectors for the archived types.
   name, so the UI connects only to the process the service control manager
   reports as the service (`GetNamedPipeServerProcessId`). The console mode
   (development) is used only with `RWPI_SERVICE_CONSOLE` set.
-- *The program*: installed to `%ProgramFiles%\RWPI`, where only administrators
+- *The program*: installed to `Program Files\RWPI`, where only administrators
   can change it (from a folder the user can write to, any program of the user's
-  could replace it and run as SYSTEM).
+  could replace it and run as SYSTEM). The folder comes from Windows' known
+  folders, not the `ProgramFiles` variable: the installer runs elevated with
+  the user's environment.
+- *The log*: in `ProgramData\RWPI`, which the installer makes (or replaces,
+  with what is in it) owned by Administrators with a protected DACL for SYSTEM
+  and administrators only; the service logs only into such a folder
+  (`service_control::open_log`, `is_secure`), not following a link in place
+  of the log, else not at all. `ProgramData`'s subfolders let users add files,
+  and a user could make the folder before RWPI is installed: a link there
+  would have had SYSTEM write, or truncate, a file of the user's choosing.
 - *The limit*: a program running as the user cannot be told apart from RWPI
   without code signing, and could read what RWPI shows the user.
 
@@ -1931,25 +1962,25 @@ hangs holds up only its own thread, and a new UI can be started next to it.
 Killing it closes its connection, and with it its handles and subscriptions.
 
 **Installing** (`collectors/service_control.rs`, Settings › Service). The UI runs
-`rwpi-service install --user <its SID>` through the UAC prompt (`run_elevated`,
+`rwpi-service install` through the UAC prompt (`run_elevated`,
 hidden): it stops an installed service, copies `rwpi-service.exe` (from next to
-`rwpi.exe`) to `%ProgramFiles%\RWPI`, creates or updates the service (LocalSystem,
-automatic delayed start, restart after a failure), records the user, grants
-every recorded user start, stop and query rights on it (not the latest
-only: an unelevated administrator's Administrators group is deny-only, so a
-user left out could no longer start or stop it), and starts it. A user the
-service refuses sees so in Settings › Service (`client::Refused`) and can
-add themselves with Update, with an administrator's approval. The UI passes its
+`rwpi.exe`) to `Program Files\RWPI`, creates or updates the service (LocalSystem,
+automatic delayed start, restart after a failure), lets interactive users
+start and query it (`SERVICE_SDDL`: an unelevated administrator's
+Administrators group is deny-only, and starting it gives nobody anything),
+makes its data folder and starts it. A user the service refuses (not an
+administrator) sees so in Settings › Service (`client::Refused`). The UI passes its
 build (`--build`), and a `rwpi-service.exe` of another build refuses
 (`EXIT_OTHER_BUILD`; an older one rejects the argument), so rebuilding
 `rwpi.exe` alone cannot install a service other than its own. Update is the same;
-Remove (`uninstall`, also through UAC) stops and deletes the service, its files
-and its key. The UI also passes `--return-focus <its PID>`: the elevated
+Remove (`uninstall`, also through UAC) stops and deletes the service, its files,
+its data folder and its key. The UI also passes `--return-focus <its PID>`: the elevated
 installer takes the foreground (Windows gives it to the program the user
 approved), and without a window of its own nothing of RWPI's had it when it
 ended, so the window was left behind others. The installer hands the foreground
 back (`elevation::hand_foreground_to`) and `run_elevated` brings the UI's window
-to the front. Start and Stop need no prompt. The tab shows the state and where
+to the front. Start needs no prompt; Stop does (`rwpi-service stop` through
+UAC: only administrators may stop it). The tab shows the state and where
 the data comes from, and suggests an update when the service runs but the UI
 does not use it (another build: the protocol version differs), or uses one of
 another build. The toolbar's
@@ -1988,7 +2019,7 @@ why the speeds are the user's to choose.
 **Running.** `rwpi-service --service` runs under the service control manager
 (`run_as_service`); stopping stops every trace session (`Host::shutdown`):
 sessions outlive a process that ends without stopping them. It logs to
-`%ProgramData%\RWPI\service.log`. Its token keeps only the privileges it uses
+`ProgramData\RWPI\service.log` (see "Security"). Its token keeps only the privileges it uses
 (`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`, set at install: debug, profile
 single process for the page database, change notify; Windows removes
 LocalSystem's others), which it logs at start. Trace sessions need
@@ -2096,9 +2127,7 @@ clients, a user not admitted and a server that is not the service refused),
 removing from Settings, and the installed LocalSystem service serving an
 unelevated UI (pipe, sections, client identity, elevated scans). A UI of a
 user who is not an administrator (a temporary local account) was refused
-until that user updated the service from its Settings with an
-administrator's credentials, then served; the installing administrator
-could still stop and start it unelevated.
+(`server::tests::only_administrators_are_served` keeps it so).
 
 **The elevated paths through the installed service**: with
 `RWPI_TEST_THROUGH_SERVICE` set, tests make their privileged calls in the
@@ -2330,7 +2359,10 @@ and per-process memory views.
     then sampled before its exit event arrived. Removing from Settings, a
     UI of a user who is not an administrator and every elevated path
     through the service are checked too (see "Tested" there); they found
-    kernel threads' drivers missing for unelevated UIs and an install
-    taking Start and Stop from earlier users, both fixed.
-  - Code signing, so the service could tell RWPI's UI from other programs of
-    the same user.
+    kernel threads' drivers missing for unelevated UIs, fixed.
+  - Code signing of `rwpi.exe` and `rwpi-service.exe`: UAC then names the
+    publisher when installing (a program running as the user that swaps
+    `rwpi-service.exe` next to the UI before the prompt would show as
+    unknown), the installer can check the program it copies, and the service
+    can tell RWPI's UI from other programs of the same user (a check, not a
+    boundary: such a program can still inject code into RWPI).

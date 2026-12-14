@@ -6,21 +6,21 @@
 //! ```text
 //! rwpi-service --service              run under the service control manager (as installed)
 //! rwpi-service [--console]            serve from a console (as administrator; development)
-//! rwpi-service install [--user SID] [--build BUILD]
-//!                                     install or update the service, serving SID (administrator);
+//! rwpi-service install [--build BUILD] install or update the service (administrator);
 //!                                     refused if BUILD is not this build (`protocol::BUILD`)
+//! rwpi-service stop                   stop the service (administrator)
 //! rwpi-service uninstall              remove the service (administrator)
 //! ```
 //!
-//! Any of them also takes `--return-focus PID`: the process to hand the
-//! foreground back to when it ends (the UI that ran it through UAC).
+//! The service serves administrators only (elevated or not). Each command
+//! also takes `--return-focus PID`: the process to hand the foreground back to
+//! when it ends (the UI that ran it through UAC).
 
-use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::Context;
 use rwpi_data::collectors::elevation;
-use rwpi_data::collectors::pipe::{current_user, Listener, PIPE_NAME};
+use rwpi_data::collectors::pipe::{Listener, PIPE_NAME};
 use rwpi_data::collectors::power;
 use rwpi_data::collectors::privileged::Host;
 use rwpi_data::collectors::service_control;
@@ -28,9 +28,6 @@ use rwpi_data::service::history::HistoryKeeper;
 use rwpi_data::service::protocol;
 use rwpi_data::service::server::{serve, Access};
 use std::sync::Arc;
-
-/// The service's log is started afresh when it has grown past this.
-const MAX_LOG: u64 = 1 << 20;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,6 +61,10 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         Some("--service") => run_service(),
         None | Some("--console") => run_console(),
         Some("install") => install(&args[1..]),
+        Some("stop") => {
+            log_to_stderr();
+            require_elevation().and_then(|()| service_control::stop())
+        }
         Some("uninstall") => {
             log_to_stderr();
             require_elevation().and_then(|()| service_control::uninstall())
@@ -102,16 +103,12 @@ fn require_elevation() -> anyhow::Result<()> {
 
 fn install(args: &[String]) -> anyhow::Result<()> {
     log_to_stderr();
-    // The UI passes its user: run with another administrator's credentials, the
-    // elevated process is that administrator, not the user who asked.
-    let mut user = None;
     let mut build = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match (flag.as_str(), rest.next()) {
-            ("--user", Some(sid)) => user = Some(sid.clone()),
             ("--build", Some(id)) => build = Some(id.clone()),
-            _ => anyhow::bail!("usage: rwpi-service install [--user SID] [--build BUILD]"),
+            _ => anyhow::bail!("usage: rwpi-service install [--build BUILD]"),
         }
     }
     // The UI passes its build: Update copies the rwpi-service.exe next to it,
@@ -126,15 +123,11 @@ fn install(args: &[String]) -> anyhow::Result<()> {
             return Err(OtherBuild.into());
         }
     }
-    let user = match user {
-        Some(sid) => sid,
-        None => current_user()?,
-    };
     require_elevation()?;
     let program = std::env::current_exe().context("cannot locate this program")?;
-    service_control::install(&program, &user)?;
+    service_control::install(&program)?;
     tracing::info!(
-        "installed the RWPI service in {}, serving {user}",
+        "installed the RWPI service in {}",
         service_control::install_dir().display()
     );
     Ok(())
@@ -147,11 +140,8 @@ fn run_console() -> anyhow::Result<()> {
         tracing::warn!("not running as administrator: clients get what they could read themselves");
     }
     let listener = Listener::create(PIPE_NAME)?;
-    let access = Access {
-        users: vec![current_user()?],
-        administrators: true,
-    };
-    tracing::info!("serving on {PIPE_NAME}");
+    let access = Access::Administrators;
+    tracing::info!("serving administrators on {PIPE_NAME}");
     let host = Host::new();
     let history = history_keeper(&host);
     prepare(&host, &history);
@@ -159,17 +149,11 @@ fn run_console() -> anyhow::Result<()> {
 }
 
 fn run_service() -> anyhow::Result<()> {
-    log_to_file()?;
+    log_to_file();
     full_speed();
     let listener = Listener::create(PIPE_NAME)?;
-    let access = Access {
-        users: service_control::allowed_users(),
-        administrators: true,
-    };
-    tracing::info!(
-        "serving on {PIPE_NAME} for {:?} and administrators",
-        access.users
-    );
+    let access = Access::Administrators;
+    tracing::info!("serving administrators on {PIPE_NAME}");
     match rwpi_data::collectors::elevation::own_privileges() {
         Ok(privileges) => tracing::info!("privileges: {}", privileges.join(", ")),
         Err(e) => tracing::warn!("cannot read the privileges: {e:#}"),
@@ -234,26 +218,16 @@ fn full_speed() {
     }
 }
 
-/// Logs to `%ProgramData%\RWPI\service.log`: a service has no console.
-fn log_to_file() -> anyhow::Result<()> {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
-    )
-    .join("RWPI");
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("service.log");
-    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(!fresh)
-        .write(true)
-        .truncate(fresh)
-        .open(&path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    writeln!(file).ok();
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::sync::Mutex::new(file))
-        .init();
-    Ok(())
+/// Logs to `ProgramData\RWPI\service.log`: a service has no console. Only in
+/// the folder the installer made for administrators (`service_control::open_log`);
+/// without it, the service runs without a log rather than write as SYSTEM
+/// where a user could have put a link.
+fn log_to_file() {
+    match service_control::open_log() {
+        Ok(file) => tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        Err(e) => eprintln!("rwpi-service: not logging: {e:#}"),
+    }
 }

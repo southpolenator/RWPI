@@ -115,9 +115,6 @@ pub enum Trace {
 pub struct ThreadQuery {
     pub pid: u32,
     pub tid: u32,
-    /// From the process list: in kernel space for a kernel thread, whose routine
-    /// is in a driver.
-    pub start_address: u64,
 }
 
 /// What a thread is: its name and the module its routine is in.
@@ -178,6 +175,13 @@ pub trait Privileged: Send {
     fn generation(&self) -> u64 {
         0
     }
+
+    /// Applies a pending move to another place (`Source`: the service was
+    /// installed, started or stopped), so `elevated` and `generation`
+    /// describe where the next calls run. Called at the start of each pass:
+    /// a pass may make no call at all (unelevated, with no process started
+    /// or exited), and the move would wait for one.
+    fn settle(&mut self) {}
 
     /// Opens these process instances and keeps them open, so their final
     /// counters can be read after they exit; returns which ones opened
@@ -366,11 +370,44 @@ impl Batch for Vec<EnergyEvent> {
     }
 }
 
+/// What a trace counted since it was last asked, split where the latest
+/// client joined: `before` is for the clients there before it, `after` for
+/// every client.
+#[derive(Default)]
+struct Counted<B> {
+    before: B,
+    after: B,
+}
+
+impl<B: Default> Counted<B> {
+    /// Counted with no split: all of it for every client.
+    fn all(after: B) -> Self {
+        Self {
+            before: B::default(),
+            after,
+        }
+    }
+}
+
+impl<B> From<[B; 2]> for Counted<B> {
+    fn from([before, after]: [B; 2]) -> Self {
+        Self { before, after }
+    }
+}
+
+/// A client's batch, and whether it joined at the session's latest cut (and
+/// so takes only what was counted after it).
+#[derive(Default)]
+struct Share<B> {
+    batch: B,
+    since_cut: bool,
+}
+
 /// One trace session shared by the clients counting with it: what it counts is
 /// added to every subscribed client's batch, and each client takes its own.
 struct Fan<S, B> {
     session: Option<S>,
-    subscribers: HashMap<u64, B>,
+    subscribers: HashMap<u64, Share<B>>,
 }
 
 impl<S, B: Batch> Default for Fan<S, B> {
@@ -392,42 +429,81 @@ impl<S, B: Batch> Fan<S, B> {
     }
 
     /// Subscribes `client`, starting the session (`start`) for the first
-    /// subscriber; returns whether the client counts.
-    fn join(&mut self, client: u64, start: impl FnOnce() -> anyhow::Result<S>, name: &str) -> bool {
-        if self.session.is_none() {
-            match start() {
-                Ok(session) => self.session = Some(session),
+    /// subscriber; returns whether the client counts. A client joining a
+    /// session others keep running counts from now, or a client that left and
+    /// came back would get what was counted while it was away: `cut` takes
+    /// what the session counted so far, which goes to the subscribers already
+    /// there, and splits what it counts next at now. Events reach the session
+    /// a little after they happen, so the split is by their time, not their
+    /// arrival.
+    fn join(
+        &mut self,
+        client: u64,
+        start: impl FnOnce() -> anyhow::Result<S>,
+        cut: impl FnOnce(&S) -> Counted<B>,
+        name: &str,
+    ) -> bool {
+        if self.subscribers.contains_key(&client) && self.session.is_some() {
+            return true;
+        }
+        let since_cut = match &self.session {
+            None => match start() {
+                Ok(session) => {
+                    self.session = Some(session);
+                    false
+                }
                 Err(e) => {
                     tracing::warn!("{name} trace unavailable: {e:#}");
                     return false;
                 }
+            },
+            Some(session) => {
+                let counted = cut(session);
+                self.hand_out(&counted);
+                for share in self.subscribers.values_mut() {
+                    share.since_cut = false;
+                }
+                true
             }
-        }
-        self.subscribers.entry(client).or_default();
+        };
+        self.subscribers.insert(
+            client,
+            Share {
+                batch: B::default(),
+                since_cut,
+            },
+        );
         true
     }
 
     /// Adds what `make` gives (from the running session) to `client`'s batch.
     fn seed(&mut self, client: u64, make: impl FnOnce(&S) -> B) {
-        if let (Some(session), Some(batch)) = (&self.session, self.subscribers.get_mut(&client)) {
-            batch.merge(&make(session));
+        if let (Some(session), Some(share)) = (&self.session, self.subscribers.get_mut(&client)) {
+            share.batch.merge(&make(session));
         }
     }
 
     /// Hands what the session counted since any client's last call to every
     /// subscriber (`take`), then returns `client`'s batch.
-    fn take(&mut self, client: u64, take: impl FnOnce(&S) -> B) -> B {
+    fn take(&mut self, client: u64, take: impl FnOnce(&S) -> Counted<B>) -> B {
         let Some(session) = &self.session else {
             return B::default();
         };
-        let fresh = take(session);
-        for batch in self.subscribers.values_mut() {
-            batch.merge(&fresh);
-        }
+        let counted = take(session);
+        self.hand_out(&counted);
         self.subscribers
             .get_mut(&client)
-            .map(std::mem::take)
+            .map(|share| std::mem::take(&mut share.batch))
             .unwrap_or_default()
+    }
+
+    fn hand_out(&mut self, counted: &Counted<B>) {
+        for share in self.subscribers.values_mut() {
+            if !share.since_cut {
+                share.batch.merge(&counted.before);
+            }
+            share.batch.merge(&counted.after);
+        }
     }
 }
 
@@ -454,7 +530,7 @@ mod imp {
     };
 
     use super::{
-        Fan, IoTotals, Privileged, ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail,
+        Counted, Fan, IoTotals, Privileged, ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail,
         ThreadQuery, Trace,
     };
     use crate::collectors::elevation;
@@ -590,13 +666,14 @@ mod imp {
     }
 
     impl HostClient {
-        /// Start addresses of the threads `threads` gives none for, from this
-        /// process's own process list: Windows reports kernel threads' start
-        /// addresses as 0 to a caller without administrator rights (an
-        /// unelevated UI), so their drivers can only be found here. Read only
-        /// when elevated and some address is missing.
-        fn start_addresses(&self, threads: &[ThreadQuery]) -> HashMap<(u32, u32), u64> {
-            if !self.shared.elevated || threads.iter().all(|t| t.start_address != 0) {
+        /// Threads' start addresses, from this process's own process list,
+        /// never from the caller: the service would otherwise name the driver
+        /// at any kernel address a client sent, which tells where every
+        /// driver is loaded. Read only when elevated: Windows reports kernel
+        /// threads' start addresses as 0 otherwise, and a user-mode thread's
+        /// start module is read from the thread itself.
+        fn start_addresses(&self) -> HashMap<(u32, u32), u64> {
+            if !self.shared.elevated {
                 return HashMap::new();
             }
             let entries = match ProcessLister::default().entries_with_threads() {
@@ -677,12 +754,23 @@ mod imp {
                 return Ok(false);
             }
             Ok(match trace {
-                Trace::Processes => traces.processes.join(id, ProcessEvents::start, "process"),
-                Trace::Network => traces.network.join(id, NetworkEvents::start, "network"),
-                Trace::Disk => traces.disk.join(id, DiskEvents::start, "disk"),
+                Trace::Processes => {
+                    traces
+                        .processes
+                        .join(id, ProcessEvents::start, take_process_events, "process")
+                }
+                Trace::Network => {
+                    traces
+                        .network
+                        .join(id, NetworkEvents::start, cut_network_traffic, "network")
+                }
+                Trace::Disk => traces.disk.join(id, DiskEvents::start, cut_disk_io, "disk"),
                 Trace::Energy => {
                     let joining = !traces.energy.subscribers.contains_key(&id);
-                    let counts = traces.energy.join(id, EnergyEvents::start, "energy");
+                    let counts =
+                        traces
+                            .energy
+                            .join(id, EnergyEvents::start, take_energy_events, "energy");
                     if counts && joining {
                         // E3 estimates about once a minute: a client joining
                         // gets the latest estimate at once, not a minute later.
@@ -694,37 +782,25 @@ mod imp {
         }
 
         fn process_events(&mut self) -> anyhow::Result<Vec<ProcessEvent>> {
-            Ok(lock(&self.shared.traces).processes.take(self.id, |events| {
-                // Events up to now arrive within milliseconds instead of with
-                // the once-a-second buffer flush.
-                events.flush();
-                events.drain()
-            }))
+            Ok(lock(&self.shared.traces)
+                .processes
+                .take(self.id, take_process_events))
         }
 
         fn network_traffic(&mut self) -> anyhow::Result<HashMap<u32, Traffic>> {
-            Ok(lock(&self.shared.traces).network.take(self.id, |events| {
-                events.flush();
-                let (traffic, count) = events.take();
-                tracing::trace!("{count} network events");
-                traffic
-            }))
+            Ok(lock(&self.shared.traces)
+                .network
+                .take(self.id, take_network_traffic))
         }
 
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
-            Ok(lock(&self.shared.traces).disk.take(self.id, |events| {
-                events.flush();
-                let (bytes, count) = events.take();
-                tracing::trace!("{count} disk events");
-                bytes
-            }))
+            Ok(lock(&self.shared.traces).disk.take(self.id, take_disk_io))
         }
 
         fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
-            Ok(lock(&self.shared.traces).energy.take(self.id, |events| {
-                events.flush();
-                events.take()
-            }))
+            Ok(lock(&self.shared.traces)
+                .energy
+                .take(self.id, take_energy_events))
         }
 
         fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
@@ -741,18 +817,12 @@ mod imp {
 
         fn thread_details(&mut self, threads: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
             let mut processes: HashMap<u32, Option<OwnedHandle>> = HashMap::new();
-            let own_addresses = self.start_addresses(threads);
+            let addresses = self.start_addresses();
             let mut drivers = lock(&self.shared.drivers);
             Ok(threads
                 .iter()
                 .map(|t| {
-                    let start_address = match t.start_address {
-                        0 => own_addresses
-                            .get(&(t.pid, t.tid))
-                            .copied()
-                            .unwrap_or_default(),
-                        known => known,
-                    };
+                    let start_address = addresses.get(&(t.pid, t.tid)).copied().unwrap_or_default();
                     if start_address >= KERNEL_SPACE {
                         return ThreadDetail {
                             name: None,
@@ -848,6 +918,46 @@ mod imp {
         fn kept(&self) -> bool {
             self.collector.is_some()
         }
+    }
+
+    /// What a trace session counted since it was last asked.
+    fn take_process_events(events: &ProcessEvents) -> Counted<Vec<ProcessEvent>> {
+        // Events up to now arrive within milliseconds instead of with the
+        // once-a-second buffer flush.
+        events.flush();
+        // Not split: a client joining again may get a start or exit from just
+        // before, which `ExitTracker` matches to the processes it knows.
+        Counted::all(events.drain())
+    }
+
+    fn take_network_traffic(events: &NetworkEvents) -> Counted<HashMap<u32, Traffic>> {
+        events.flush();
+        let (traffic, count) = events.take();
+        tracing::trace!("{count} network events");
+        traffic.into()
+    }
+
+    fn cut_network_traffic(events: &NetworkEvents) -> Counted<HashMap<u32, Traffic>> {
+        events.flush();
+        events.cut().into()
+    }
+
+    fn take_disk_io(events: &DiskEvents) -> Counted<HashMap<u32, DiskBytes>> {
+        events.flush();
+        let (bytes, count) = events.take();
+        tracing::trace!("{count} disk events");
+        bytes.into()
+    }
+
+    fn cut_disk_io(events: &DiskEvents) -> Counted<HashMap<u32, DiskBytes>> {
+        events.flush();
+        events.cut().into()
+    }
+
+    fn take_energy_events(events: &EnergyEvents) -> Counted<Vec<EnergyEvent>> {
+        events.flush();
+        // Not split: a joining client is seeded with the latest estimate anyway.
+        Counted::all(events.take())
     }
 
     /// Releases the scanner [`SCANNER_GRACE`] from now unless a client
@@ -1215,35 +1325,71 @@ mod imp {
 mod tests {
     use super::*;
 
+    fn traffic(received: u64) -> HashMap<u32, Traffic> {
+        HashMap::from([(7, Traffic { received, sent: 0 })])
+    }
+
+    fn received(batch: &HashMap<u32, Traffic>) -> u64 {
+        batch.get(&7).map_or(0, |t| t.received)
+    }
+
     #[test]
     fn each_subscriber_takes_its_own_share_of_a_trace() {
         let mut fan: Fan<u32, HashMap<u32, Traffic>> = Fan::default();
         let start = || Ok(0u32);
-        assert!(fan.join(1, start, "test"));
-        assert!(fan.join(2, start, "test"));
-        let counted = |_: &u32| {
-            HashMap::from([(
-                7,
-                Traffic {
-                    received: 10,
-                    sent: 1,
-                },
-            )])
-        };
+        assert!(fan.join(1, start, |_| Counted::default(), "test"));
+        assert!(fan.join(2, start, |_| Counted::default(), "test"));
+        let counted = |_: &u32| Counted::all(traffic(10));
         // Client 1 takes; client 2's share waits for it.
-        assert_eq!(fan.take(1, counted)[&7].received, 10);
-        assert_eq!(
-            fan.take(2, counted)[&7].received,
-            20,
-            "its share and the new"
-        );
-        assert_eq!(fan.take(1, counted)[&7].received, 20);
+        assert_eq!(received(&fan.take(1, counted)), 10);
+        assert_eq!(received(&fan.take(2, counted)), 20, "its share and the new");
+        assert_eq!(received(&fan.take(1, counted)), 20);
         // Unsubscribed: nothing; the session stops after the last one.
         fan.leave(1);
         assert!(fan.take(1, counted).is_empty());
         assert!(fan.session.is_some());
         fan.leave(2);
         assert!(fan.session.is_none());
+    }
+
+    #[test]
+    fn a_client_coming_back_counts_from_then_not_while_it_was_away() {
+        let mut fan: Fan<u32, HashMap<u32, Traffic>> = Fan::default();
+        assert!(fan.join(1, || Ok(0), |_| Counted::default(), "test"));
+        assert!(fan.join(2, || Ok(0), |_| Counted::default(), "test"));
+        // Client 2 leaves; client 1 keeps the session running, which counted
+        // 10 before client 2 comes back.
+        fan.leave(2);
+        assert!(fan.join(
+            2,
+            || unreachable!("running"),
+            |_| Counted::all(traffic(10)),
+            "test"
+        ));
+        // Joining again while subscribed cuts nothing.
+        assert!(fan.join(2, || unreachable!("running"), |_| unreachable!(), "test"));
+        // Events reach the session late: 3 stamped before client 2 came back
+        // arrive after it, with 5 stamped after.
+        let late = |_: &u32| Counted {
+            before: traffic(3),
+            after: traffic(5),
+        };
+        assert_eq!(received(&fan.take(2, late)), 5, "only after it came back");
+        assert_eq!(
+            received(&fan.take(1, |_| Counted::default())),
+            18,
+            "all of it"
+        );
+        // The next client to join ends client 2's split: from then on, what
+        // was stamped before the new cut is client 2's too.
+        assert!(fan.join(
+            3,
+            || unreachable!("running"),
+            |_| Counted::default(),
+            "test"
+        ));
+        assert_eq!(received(&fan.take(2, late)), 8);
+        assert_eq!(received(&fan.take(3, |_| Counted::default())), 5);
     }
 
     #[test]
@@ -1259,14 +1405,22 @@ mod tests {
         // The session (here, the latest event it received) runs for client 1,
         // as the service's own subscription keeps it running.
         let mut fan: Fan<EnergyEvent, Vec<EnergyEvent>> = Fan::default();
-        assert!(fan.join(1, || Ok(event(1)), "test"));
-        assert!(fan.join(2, || unreachable!("running already"), "test"));
+        assert!(fan.join(1, || Ok(event(1)), |_| Counted::default(), "test"));
+        assert!(fan.join(
+            2,
+            || unreachable!("running already"),
+            |_| Counted::default(),
+            "test"
+        ));
         fan.seed(2, |latest| vec![latest.clone()]);
         // The latest comes before what is new.
-        assert_eq!(fan.take(2, |_| vec![event(2)]), [event(1), event(2)]);
+        assert_eq!(
+            fan.take(2, |_| Counted::all(vec![event(2)])),
+            [event(1), event(2)]
+        );
         // Not subscribed: nothing to seed.
         fan.seed(3, |latest| vec![latest.clone()]);
-        assert!(fan.take(3, |_| Vec::new()).is_empty());
+        assert!(fan.take(3, |_| Counted::default()).is_empty());
     }
 }
 
@@ -1346,7 +1500,6 @@ mod live {
                 e.threads.iter().take(3).map(|t| ThreadQuery {
                     pid: e.memory.pid,
                     tid: t.tid,
-                    start_address: t.start_address,
                 })
             })
             .collect();
@@ -1363,17 +1516,13 @@ mod live {
             .iter()
             .find(|e| e.memory.pid == 4)
             .expect("System is listed");
-        // With the start addresses this process read: unelevated, Windows
-        // reports them as 0, and the calls find them.
+        // The calls read the start addresses themselves (unelevated, Windows
+        // reports them as 0) and name each thread's driver.
         let kernel: Vec<ThreadQuery> = system
             .threads
             .iter()
             .take(40)
-            .map(|t| ThreadQuery {
-                pid: 4,
-                tid: t.tid,
-                start_address: t.start_address,
-            })
+            .map(|t| ThreadQuery { pid: 4, tid: t.tid })
             .collect();
         let details = p.thread_details(&kernel).expect("thread details");
         let drivers: Vec<&str> = details.iter().filter_map(|d| d.start.as_deref()).collect();

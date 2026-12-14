@@ -30,17 +30,24 @@ const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whom the service serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Access {
-    /// Users (SID strings) served, as the one who installed the service.
-    pub users: Vec<String>,
-    /// Members of Administrators are served too, elevated or not: they could
-    /// read the same data by running RWPI as administrator.
-    pub administrators: bool,
+pub enum Access {
+    /// Members of Administrators, elevated or not: they could read the same
+    /// data by running RWPI as administrator. Nobody else, whoever installed
+    /// the service.
+    Administrators,
+    /// This user only, administrator or not: for tests, independent of the
+    /// account running them.
+    #[cfg(test)]
+    User(String),
 }
 
 impl Access {
     pub fn admits(&self, client: &ClientIdentity) -> bool {
-        (self.administrators && client.administrator) || self.users.contains(&client.user)
+        match self {
+            Access::Administrators => client.administrator,
+            #[cfg(test)]
+            Access::User(user) => *user == client.user,
+        }
     }
 }
 
@@ -186,7 +193,11 @@ fn answer(
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
-        Call::KernelMemory => Answer::KernelMemory(Box::new(privileged.kernel_memory()?)),
+        Call::KernelMemory => {
+            let mut memory = privileged.kernel_memory()?;
+            memory.drivers.hide_addresses();
+            Answer::KernelMemory(Box::new(memory))
+        }
         Call::ThreadDetails(threads) => Answer::Threads(privileged.thread_details(&threads)?),
         Call::CommandLines(ids) => Answer::CommandLines(privileged.command_lines(&ids)?),
         Call::Scan(request) => {
@@ -207,4 +218,23 @@ fn answer(
             background: history.background(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Access;
+    use crate::collectors::pipe::ClientIdentity;
+
+    /// Administrators are served, elevated or not; anyone else is refused,
+    /// whoever installed the service.
+    #[test]
+    fn only_administrators_are_served() {
+        let client = |administrator| ClientIdentity {
+            pid: 1,
+            user: "S-1-5-21-1-2-3-1001".into(),
+            administrator,
+        };
+        assert!(Access::Administrators.admits(&client(true)));
+        assert!(!Access::Administrators.admits(&client(false)));
+    }
 }

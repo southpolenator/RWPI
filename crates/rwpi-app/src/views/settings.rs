@@ -7,8 +7,8 @@ use gpui::{
     div, prelude::*, px, rgb, rgba, AnyElement, Context, Div, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, Stateful, Window,
 };
+use rwpi_data::collectors::elevation;
 use rwpi_data::collectors::service_control::{self, Status};
-use rwpi_data::collectors::{elevation, pipe};
 use rwpi_data::model::attribution::Noticeable;
 use rwpi_data::service::client::Refused;
 use rwpi_data::service::history::{Background, BackgroundSpeed};
@@ -79,8 +79,7 @@ pub struct SettingsDialog {
     /// How often the running service samples the charts in the background;
     /// `None` until read (or without a running service).
     background: Option<Background>,
-    /// The running service refused this user (not recorded at installation,
-    /// not an administrator).
+    /// The running service refused this user: it serves administrators only.
     refused: bool,
     /// A service action is running (its label).
     busy: Option<&'static str>,
@@ -337,9 +336,8 @@ impl SettingsDialog {
             })
             .when(self.refused, |d| {
                 d.child(muted(
-                    "The service does not serve this user: it serves the users who installed or \
-                     updated it, and administrators. Update it, with an administrator's approval, \
-                     to add this user.",
+                    "The service serves administrators only, and this user is not one: this app \
+                     collects its data itself.",
                 ))
             })
             .when(other_build, |d| {
@@ -425,8 +423,8 @@ impl SettingsDialog {
                 });
                 this.read_service();
                 this.read_background(cx);
-                // The data moves to the service at its next call; leaving it is
-                // noticed at the next call too.
+                // The data moves to or from the service at the next pass,
+                // asked for now.
                 DataProvider::global(cx).apps.read(cx).reconnect_service();
                 cx.notify();
             });
@@ -925,13 +923,7 @@ impl ServiceAction {
             };
         match self {
             ServiceAction::Install => elevated(
-                vec![
-                    "install".into(),
-                    "--user".into(),
-                    pipe::current_user()?,
-                    "--build".into(),
-                    protocol::BUILD.into(),
-                ],
+                vec!["install".into(), "--build".into(), protocol::BUILD.into()],
                 "The service is installed and running.",
             ),
             ServiceAction::Uninstall => {
@@ -941,10 +933,8 @@ impl ServiceAction {
                 service_control::start()?;
                 Ok(Some("The service is running."))
             }
-            ServiceAction::Stop => {
-                service_control::stop()?;
-                Ok(Some("The service is stopped."))
-            }
+            // Only administrators may stop the service: through UAC.
+            ServiceAction::Stop => elevated(vec!["stop".into()], "The service is stopped."),
         }
     }
 }

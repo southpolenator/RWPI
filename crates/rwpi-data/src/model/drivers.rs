@@ -85,6 +85,14 @@ impl DriverList {
     pub fn addresses_hidden(&self) -> bool {
         !self.drivers.is_empty() && self.drivers.iter().all(|d| d.base.is_none())
     }
+
+    /// Forgets where the drivers are loaded: the RWPI service hands out no
+    /// kernel addresses, which would defeat kernel address randomization.
+    pub fn hide_addresses(&mut self) {
+        for driver in &mut self.drivers {
+            driver.base = None;
+        }
+    }
 }
 
 /// The drive path of a module's image from the path `SystemModuleInformation`
@@ -219,6 +227,9 @@ mod tests {
             drivers: vec![driver(None, 100, Some(0xFFFF_F800_0000_0000))],
         };
         assert!(!list.addresses_hidden());
+        let mut hidden = list.clone();
+        hidden.hide_addresses();
+        assert!(hidden.addresses_hidden());
         assert!(!DriverList::default().addresses_hidden());
     }
 }

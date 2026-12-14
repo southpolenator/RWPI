@@ -257,6 +257,7 @@ fn collect(
     let wants_gpu = pass.due.contains(AppPart::Gpu as usize);
     let period_demanded = pass.demanded.contains(AppPart::Period as usize);
     let privileged = collectors.privileged.as_mut();
+    privileged.settle();
     collectors
         .network
         .set_always(options.traces_always, privileged);

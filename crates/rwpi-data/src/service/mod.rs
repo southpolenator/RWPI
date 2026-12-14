@@ -59,13 +59,7 @@ mod tests {
 
     #[test]
     fn calls_are_answered_through_the_service() {
-        let name = start(
-            "calls",
-            Access {
-                users: vec![current_user().expect("user")],
-                administrators: false,
-            },
-        );
+        let name = start("calls", Access::User(current_user().expect("user")));
         let mut client = ServiceClient::connect(&name, Some(std::process::id()))
             .expect("connect")
             .expect("the service is listening");
@@ -83,11 +77,7 @@ mod tests {
         // SAFETY: GetCurrentThreadId has no preconditions.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let details = client
-            .thread_details(&[ThreadQuery {
-                pid: me.pid,
-                tid,
-                start_address: 0,
-            }])
+            .thread_details(&[ThreadQuery { pid: me.pid, tid }])
             .expect("thread details");
         assert_eq!(details.len(), 1);
         // A whole scan: larger than the first section, so it grows.
@@ -106,6 +96,8 @@ mod tests {
         let first_took = start.elapsed();
         assert!(kernel.tags.len() > 100 && kernel.drivers.drivers.len() > 50);
         assert_eq!(kernel.found_in.len(), kernel.tags.len());
+        // Where drivers are loaded never leaves the service.
+        assert!(kernel.drivers.addresses_hidden());
         // Another client at the same time.
         let mut second = ServiceClient::connect(&name, None)
             .expect("connect")
@@ -137,13 +129,7 @@ mod tests {
 
     #[test]
     fn the_service_keeps_chart_history_at_the_speeds_set() {
-        let name = start(
-            "history",
-            Access {
-                users: vec![current_user().expect("user")],
-                administrators: false,
-            },
-        );
+        let name = start("history", Access::User(current_user().expect("user")));
         let mut client = ServiceClient::connect(&name, None)
             .expect("connect")
             .expect("the service is listening");
@@ -172,13 +158,7 @@ mod tests {
 
     #[test]
     fn users_not_admitted_and_impostors_are_refused() {
-        let name = start(
-            "refused",
-            Access {
-                users: vec!["S-1-5-21-0-0-0-1001".into()],
-                administrators: false,
-            },
-        );
+        let name = start("refused", Access::User("S-1-5-21-0-0-0-1001".into()));
         let refused = ServiceClient::connect(&name, None).err().expect("refused");
         assert!(
             format!("{refused:#}").contains("may not use"),
@@ -223,13 +203,7 @@ mod tests {
             server.join().expect("server");
         }
         // And the real service tells a UI of another version its own.
-        let name = start(
-            "version",
-            Access {
-                users: vec![current_user().expect("user")],
-                administrators: true,
-            },
-        );
+        let name = start("version", Access::User(current_user().expect("user")));
         let (mut reader, mut writer, _) = crate::collectors::pipe::connect(&name)
             .expect("connect")
             .expect("served");

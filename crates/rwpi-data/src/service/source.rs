@@ -1,7 +1,8 @@
 //! Where the UI's privileged calls go: the RWPI service when it is installed
 //! and answers, else this process (unelevated, unless the UI is). If the
-//! service goes away, the calls carry on here; after the user installs or
-//! starts it, [`SourceHandle::reconnect`] has the next call try it again.
+//! service goes away, the calls carry on here; after the user installs,
+//! starts or stops it, [`SourceHandle::reconnect`] has the next pass try it
+//! again (`Privileged::settle`).
 //!
 //! Process handles and trace subscriptions live where the calls ran, so a
 //! switch changes [`Privileged::generation`]: the collectors open their
@@ -93,15 +94,16 @@ impl SourceHandle {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Has the next call try the service again (it was just installed or
-    /// started).
+    /// Has the next call try the service again (it was just installed,
+    /// started or stopped), without starting it.
     pub fn reconnect(&self) {
         self.shared.reconnect.store(true, Ordering::SeqCst);
     }
 }
 
-/// Connects to the service: [`connect_installed`], or a test's.
-type Connector = Box<dyn Fn() -> anyhow::Result<Option<ServiceClient>> + Send>;
+/// Connects to the service ([`connect_installed`], or a test's), starting it
+/// if stopped when told to.
+type Connector = Box<dyn Fn(bool) -> anyhow::Result<Option<ServiceClient>> + Send>;
 
 /// The calls, in the service or here.
 pub struct Source {
@@ -112,11 +114,15 @@ pub struct Source {
     connector: Connector,
 }
 
-/// Connects to the installed service (starting it if it is stopped; its
-/// installer may); `None` when it is not installed or does not answer.
-pub fn connect_installed() -> anyhow::Result<Option<ServiceClient>> {
+/// Connects to the installed service; `None` when it is not installed, does
+/// not answer, or is stopped and not to be started. With `start`, a stopped
+/// service is started: a UI starting up within the minutes after logon,
+/// before Windows' delayed start, gets it at once. Reconnecting must not
+/// start it, or Settings' Stop would be undone at once.
+pub fn connect_installed(start: bool) -> anyhow::Result<Option<ServiceClient>> {
     let pid = match service_control::status()? {
         Status::Running { pid } => Some(pid),
+        Status::Stopped if !start => return Ok(None),
         Status::Stopped => match service_control::start() {
             Ok(pid) => Some(pid),
             Err(e) => {
@@ -165,7 +171,7 @@ pub fn privileged_for_tests() -> anyhow::Result<Box<dyn Privileged>> {
             crate::collectors::privileged::Host::new().client(),
         ));
     }
-    let service = connect_installed()?.with_context(|| {
+    let service = connect_installed(true)?.with_context(|| {
         format!("{TEST_THROUGH_SERVICE_VARIABLE} is set, but the RWPI service does not answer")
     })?;
     if service.other_build() {
@@ -186,7 +192,7 @@ pub struct InstalledService {
 /// another protocol version is an [`OtherVersion`](super::client::OtherVersion)
 /// error.
 pub fn installed_service() -> anyhow::Result<Option<InstalledService>> {
-    let Some(mut service) = connect_installed()? else {
+    let Some(mut service) = connect_installed(true)? else {
         return Ok(None);
     };
     let history = if service.background()? == super::history::Background::OFF {
@@ -215,7 +221,7 @@ impl Source {
         source.set_origin(Origin::Local {
             elevated: source.local.elevated(),
         });
-        source.connect();
+        source.connect(true);
         source
     }
 
@@ -227,8 +233,9 @@ impl Source {
             .unwrap_or_else(PoisonError::into_inner) = origin;
     }
 
-    fn connect(&mut self) {
-        match (self.connector)() {
+    /// Connects to the service, starting it if stopped with `start`.
+    fn connect(&mut self, start: bool) {
+        match (self.connector)(start) {
             Ok(Some(service)) => {
                 tracing::info!(
                     "per-application data from the RWPI service (process {}, {})",
@@ -263,17 +270,7 @@ impl Source {
         &mut self,
         f: impl Fn(&mut dyn Privileged) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        if self.shared.reconnect.swap(false, Ordering::SeqCst) {
-            // The service was installed, updated or started: a connection from
-            // before is to the one it replaced (its pipe closed, or about to).
-            if self.service.take().is_some() {
-                self.generation += 1;
-                self.set_origin(Origin::Local {
-                    elevated: self.local.elevated(),
-                });
-            }
-            self.connect();
-        }
+        self.settle();
         if let Some(service) = &mut self.service {
             match f(service) {
                 Ok(value) => return Ok(value),
@@ -302,6 +299,25 @@ impl Privileged for Source {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn settle(&mut self) {
+        if self.shared.reconnect.swap(false, Ordering::SeqCst) {
+            // The service was installed, updated, started or stopped: a
+            // connection from before is to the one it replaced or stopped (its
+            // pipe closed, or about to). A stopped service stays stopped.
+            let had = self.service.take().is_some();
+            if had {
+                self.generation += 1;
+                self.set_origin(Origin::Local {
+                    elevated: self.local.elevated(),
+                });
+            }
+            self.connect(false);
+            if had && self.service.is_none() {
+                tracing::info!("the RWPI service is not running; collecting here");
+            }
+        }
     }
 
     fn open_processes(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<bool>> {
@@ -403,7 +419,7 @@ mod tests {
             local: Host::new().client(),
             shared: shared.clone(),
             generation: 1,
-            connector: Box::new(|| Ok(None)),
+            connector: Box::new(|_| Ok(None)),
         };
         let handle = SourceHandle { shared };
         assert!(source.elevated(), "the service's rights");
@@ -430,10 +446,7 @@ mod tests {
         use crate::service::server::{serve, Access};
         let serve_on = |name: String| {
             let listener = Listener::create(&name).expect("create the pipe");
-            let access = Access {
-                users: vec![current_user().expect("user")],
-                administrators: false,
-            };
+            let access = Access::User(current_user().expect("user"));
             std::thread::spawn(move || {
                 serve(
                     listener,
@@ -461,11 +474,11 @@ mod tests {
         let handle = SourceHandle::new();
         let mut source = Source::start(Host::new().client(), &handle);
         let connects_to = target.clone();
-        source.connector = Box::new(move || {
+        source.connector = Box::new(move |_| {
             let name = connects_to.lock().expect("lock").clone();
             ServiceClient::connect(&name, None)
         });
-        source.connect();
+        source.connect(false);
         let me = ProcessId {
             pid: std::process::id(),
             create_time: 0,
@@ -492,5 +505,28 @@ mod tests {
             "the new service"
         );
         service.set_background(Background::OFF).expect("switch off");
+    }
+
+    /// Starting up, the UI may start a stopped service; reconnecting (after
+    /// Settings installed, started or stopped it) never does, or Stop would
+    /// be undone at once.
+    #[test]
+    fn only_starting_up_may_start_the_service() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let handle = SourceHandle::new();
+        let mut source = Source::start(Host::new().client(), &handle);
+        let record = asked.clone();
+        source.connector = Box::new(move |start| {
+            record.lock().expect("lock").push(start);
+            Ok(None)
+        });
+        source.connect(true);
+        handle.reconnect();
+        // A pass settles first, whether or not it makes a call.
+        source.settle();
+        assert_eq!(*asked.lock().expect("lock"), [true, false]);
+        source.settle();
+        assert_eq!(*asked.lock().expect("lock"), [true, false], "once");
+        assert!(matches!(handle.origin(), Origin::Local { .. }));
     }
 }

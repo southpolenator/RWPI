@@ -112,7 +112,7 @@ pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, P
 mod imp {
     use std::collections::{HashMap, VecDeque};
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
@@ -132,11 +132,58 @@ mod imp {
         PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
         TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
     };
+    use windows::Win32::System::Performance::QueryPerformanceCounter;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     use super::ProcessEvent;
+
+    /// Amounts added up as events arrive, split at a moment (`cut`): those of
+    /// events stamped before it apart from those after, whenever they arrive.
+    /// A flush only asks Windows to hand the buffers over; they reach the
+    /// consumer thread a little later, so arrival cannot tell before from
+    /// after. Sessions stamp events with the performance counter
+    /// (`ClientContext` 1).
+    struct Split<T> {
+        cut: AtomicI64,
+        /// Before the cut, and after it.
+        parts: Mutex<[T; 2]>,
+    }
+
+    impl<T: Default> Default for Split<T> {
+        fn default() -> Self {
+            Self {
+                cut: AtomicI64::new(i64::MIN),
+                parts: Mutex::new([T::default(), T::default()]),
+            }
+        }
+    }
+
+    impl<T: Default> Split<T> {
+        /// Adds an event stamped `stamp` with `add`.
+        fn add(&self, stamp: i64, add: impl FnOnce(&mut T)) {
+            let after = stamp >= self.cut.load(Ordering::Relaxed);
+            let mut parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+            add(&mut parts[usize::from(after)]);
+        }
+
+        /// What was added since the previous call, before the cut and after.
+        fn take(&self) -> [T; 2] {
+            std::mem::take(&mut *self.parts.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        /// Takes what was added (as `take`) and cuts now.
+        fn cut(&self) -> [T; 2] {
+            let mut parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut now = 0;
+            // SAFETY: writes the counter into `now`; cannot fail on Windows XP
+            // and later.
+            let _ = unsafe { QueryPerformanceCounter(&mut now) };
+            self.cut.store(now, Ordering::Relaxed);
+            std::mem::take(&mut *parts)
+        }
+    }
 
     /// Sessions are named `RWPI-<kind>-<PID>-<process creation time>-<n>`: one per
     /// collector, so instances (and tests) do not share one, and a session whose
@@ -583,7 +630,7 @@ mod imp {
 
     #[derive(Default)]
     struct TrafficCounter {
-        by_pid: Mutex<HashMap<u32, Traffic>>,
+        by_pid: Split<HashMap<u32, Traffic>>,
         /// Events counted, for measuring the session's cost.
         events: std::sync::atomic::AtomicU64,
     }
@@ -607,13 +654,14 @@ mod imp {
             let [pid, size] =
                 [&data[..4], &data[4..]].map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             self.events.fetch_add(1, Ordering::Relaxed);
-            let mut by_pid = self.by_pid.lock().unwrap_or_else(PoisonError::into_inner);
-            let traffic = by_pid.entry(pid).or_default();
-            if sent {
-                traffic.sent += u64::from(size);
-            } else {
-                traffic.received += u64::from(size);
-            }
+            self.by_pid.add(record.EventHeader.TimeStamp, |by_pid| {
+                let traffic = by_pid.entry(pid).or_default();
+                if sent {
+                    traffic.sent += u64::from(size);
+                } else {
+                    traffic.received += u64::from(size);
+                }
+            });
         }
     }
 
@@ -638,17 +686,19 @@ mod imp {
             self.session.flush();
         }
 
-        /// The traffic per process ID since the previous call, and the number of
-        /// events it came from.
-        pub(crate) fn take(&self) -> (HashMap<u32, Traffic>, u64) {
+        /// The traffic per process ID since the previous call, before the
+        /// latest `cut` and after it, and the number of events it came from.
+        pub(crate) fn take(&self) -> ([HashMap<u32, Traffic>; 2], u64) {
             let counter = &self.session.consumer;
-            let traffic = std::mem::take(
-                &mut *counter
-                    .by_pid
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-            (traffic, counter.events.swap(0, Ordering::Relaxed))
+            (
+                counter.by_pid.take(),
+                counter.events.swap(0, Ordering::Relaxed),
+            )
+        }
+
+        /// As `take` (without the count), then splits what comes next at now.
+        pub(crate) fn cut(&self) -> [HashMap<u32, Traffic>; 2] {
+            self.session.consumer.by_pid.cut()
         }
     }
 
@@ -660,7 +710,7 @@ mod imp {
 
     #[derive(Default)]
     struct DiskCounter {
-        by_process: Mutex<HashMap<u32, DiskBytes>>,
+        by_process: Split<HashMap<u32, DiskBytes>>,
         /// Events counted, for measuring the session's cost.
         events: std::sync::atomic::AtomicU64,
     }
@@ -687,16 +737,15 @@ mod imp {
             };
             let size = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
             self.events.fetch_add(1, Ordering::Relaxed);
-            let mut by_process = self
-                .by_process
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let bytes = by_process.entry(record.EventHeader.ProcessId).or_default();
-            if read {
-                bytes.read += size;
-            } else {
-                bytes.written += size;
-            }
+            let header = &record.EventHeader;
+            self.by_process.add(header.TimeStamp, |by_process| {
+                let bytes = by_process.entry(header.ProcessId).or_default();
+                if read {
+                    bytes.read += size;
+                } else {
+                    bytes.written += size;
+                }
+            });
         }
     }
 
@@ -721,17 +770,19 @@ mod imp {
             self.session.flush();
         }
 
-        /// The I/O per process ID since the previous call, and the number of events
-        /// it came from.
-        pub(crate) fn take(&self) -> (HashMap<u32, DiskBytes>, u64) {
+        /// The I/O per process ID since the previous call, before the latest
+        /// `cut` and after it, and the number of events it came from.
+        pub(crate) fn take(&self) -> ([HashMap<u32, DiskBytes>; 2], u64) {
             let counter = &self.session.consumer;
-            let by_process = std::mem::take(
-                &mut *counter
-                    .by_process
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-            (by_process, counter.events.swap(0, Ordering::Relaxed))
+            (
+                counter.by_process.take(),
+                counter.events.swap(0, Ordering::Relaxed),
+            )
+        }
+
+        /// As `take` (without the count), then splits what comes next at now.
+        pub(crate) fn cut(&self) -> [HashMap<u32, DiskBytes>; 2] {
+            self.session.consumer.by_process.cut()
         }
     }
 
@@ -1158,6 +1209,22 @@ mod imp {
         use std::io::{Read, Write};
         use std::time::{Duration, Instant};
 
+        #[test]
+        fn a_split_tells_events_by_their_time_not_their_arrival() {
+            let split: Split<Vec<i64>> = Split::default();
+            split.add(5, |v| v.push(5));
+            assert_eq!(split.take(), [vec![], vec![5]], "never cut: all after");
+            let mut before = 0;
+            // SAFETY: writes the counter into `before`.
+            let _ = unsafe { QueryPerformanceCounter(&mut before) };
+            split.add(before, |v| v.push(1));
+            assert_eq!(split.cut(), [vec![], vec![1]], "taken at the cut");
+            // Arriving after the cut: one stamped before it, one after.
+            split.add(before, |v| v.push(2));
+            split.add(i64::MAX, |v| v.push(3));
+            assert_eq!(split.take(), [vec![2], vec![3]]);
+        }
+
         /// Needs administrator rights; without them it checks only that starting
         /// fails cleanly.
         #[test]
@@ -1262,8 +1329,9 @@ mod imp {
             {
                 events.flush();
                 std::thread::sleep(Duration::from_millis(100));
-                let (traffic, _) = events.take();
-                if let Some(t) = traffic.get(&pid) {
+                let ([before, after], _) = events.take();
+                assert!(before.is_empty(), "never cut");
+                if let Some(t) = after.get(&pid) {
                     own.add(*t);
                 }
             }
@@ -1338,8 +1406,9 @@ mod imp {
             {
                 events.flush();
                 std::thread::sleep(Duration::from_millis(100));
-                let (by_process, _) = events.take();
-                if let Some(b) = by_process.get(&pid) {
+                let ([before, after], _) = events.take();
+                assert!(before.is_empty(), "never cut");
+                if let Some(b) = after.get(&pid) {
                     own.add(*b);
                 }
             }

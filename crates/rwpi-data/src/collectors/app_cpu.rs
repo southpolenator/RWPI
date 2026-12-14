@@ -357,7 +357,6 @@ mod imp {
                     .map(|&(p, t)| ThreadQuery {
                         pid: cpu.processes[p].pid,
                         tid: cpu.processes[p].threads[t].tid,
-                        start_address: cpu.processes[p].threads[t].start_address,
                     })
                     .collect();
                 match privileged.thread_details(&queries) {
