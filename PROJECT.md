@@ -1430,14 +1430,6 @@ measures changes a result:
   every minute) bounds it with full scans
   (`WorkingSetCollector::set_recheck_interval`). The file-path table persists
   across scans for reuse and is reset when mostly unused.
-- **Reusing contents.** Pages without a file can only match within a group of
-  one view size, page offset and (elevated) share count. When every page of a
-  group is in a skipped or reused process with its share count unchanged, no
-  view of it was mapped or dropped, so which views are one section cannot have
-  changed: the whole group keeps its earlier hashes (`hash_contents`). Any other
-  group is read afresh, all of it, so hashes in a group are always from one
-  reading. Few groups qualify (~1–4 k of ~50 k pages read): most include a
-  busy process.
 - **One query per allocation.** Classification needs each page's allocation
   (base, type, file, size), not its region: `QueryVirtualMemoryInformation`
   (`MemoryRegionInfo`) answers for a whole allocation in one call, where
@@ -1464,7 +1456,15 @@ repeat scan: contents of ~50 k pages (~210 ms of thread time; ~11 k
 ~0.9 µs a page in long runs), `QueryWorkingSet` of the processes that changed
 (~200 ms), their classification, `attribute()` (~45 ms).
 
-Tried and dropped: not reading the Control Flow Guard bitmap's views (a
+Tried and dropped: reusing the contents' hashes of a group of pages that
+could match (one view size, page offset and share count) when its every page
+was in a skipped or reused process. A shared page can be written without a
+fault, by a running thread of a reused process, by a protected process the
+scan cannot read, or by the kernel, so the reused hashes could tell sections
+apart differently than their contents did. The elevated verification found it
+(1 group in ~27,000 reused pages); limited to skipped processes it still did
+in 1 of 4 runs, while reusing 1.7 k of ~455 k pages read (0.4 %). Contents
+are read afresh every scan (`hash_contents`). Not reading the Control Flow Guard bitmap's views (a
 third of the pages read, 2 TB views): its pages are shared per set of images
 at an address, not one section for all, and a test found two processes'
 views of one page differ. Merging reads across gaps of resident pages: the
@@ -1473,8 +1473,7 @@ gaps are almost never resident shared pages (10,998 → 10,997 calls).
 Tests: `working_set::tests::reused_classification_equals_a_fresh_one` classifies
 every skipped and reused process afresh as well on the live system and requires
 identical results (a skipped process that changed after the process list is
-not counted), and reads every reused group's contents afresh and requires the
-same grouping; `allocation_queries_match_region_queries` compares the
+not counted); `allocation_queries_match_region_queries` compares the
 allocation query with region queries for every resident page of every readable
 process (0 of ~31 k allocations differ); the end-to-end test repeats all its
 checks on a reusing scan.

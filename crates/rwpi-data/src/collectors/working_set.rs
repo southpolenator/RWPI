@@ -54,7 +54,7 @@ mod imp {
         pages_shared_across_apps, AnonymousPage, FilePage, PageKind, PageScan, ProcessScan,
         SharedFilePage, WorkingSetScan,
     };
-    use crate::model::hash::{FastHasher, FastMap};
+    use crate::model::hash::FastHasher;
     use crate::model::process_map::{AppMap, ProcessId, ProcessMap};
     use anyhow::Context;
     use windows::Win32::Foundation::{
@@ -116,8 +116,6 @@ mod imp {
         pages: PageScan,
         /// Addresses of `pages.anonymous_pages`, ascending.
         anonymous_vas: Vec<usize>,
-        /// Hashes of `pages.anonymous_pages` as of the latest scan, where known.
-        contents: Vec<Option<u64>>,
     }
 
     impl Cached {
@@ -146,8 +144,6 @@ mod imp {
     struct Scanned {
         pages: PageScan,
         anonymous_vas: Vec<usize>,
-        /// Hashes of `pages.anonymous_pages` known from earlier scans.
-        contents: Vec<Option<u64>>,
         cached: Cached,
         reused: bool,
         /// Reused without reading the working set ([`Cached::unchanged`]).
@@ -179,25 +175,16 @@ mod imp {
         verify_reuse: bool,
         #[cfg(test)]
         reuse_mismatches: usize,
-        /// Verification: groups whose reused contents split views differently
-        /// from contents read afresh.
-        #[cfg(test)]
-        content_mismatches: usize,
         #[cfg(test)]
         last_stats: ScanStats,
     }
 
-    /// Pages that can match each other: view size, page in the view and, when
-    /// exact, share count; see [`WorkingSetCollector::hash_contents`].
-    type ContentGroup = (u32, u32, Option<u8>);
-
-    /// What the latest scan reused.
+    /// What the latest scan reused and read.
     #[cfg(test)]
     #[derive(Debug, Default, Clone, Copy)]
     struct ScanStats {
         skipped: usize,
         contents_read: usize,
-        contents_reused: usize,
     }
 
     /// How [`scan_process`] scans.
@@ -243,8 +230,6 @@ mod imp {
                 verify_reuse: false,
                 #[cfg(test)]
                 reuse_mismatches: 0,
-                #[cfg(test)]
-                content_mismatches: 0,
                 #[cfg(test)]
                 last_stats: ScanStats::default(),
             })
@@ -350,7 +335,6 @@ mod imp {
 
             let mut processes = Vec::with_capacity(entries.len());
             let mut anonymous_vas = Vec::with_capacity(entries.len());
-            let mut known_contents = Vec::with_capacity(entries.len());
             let mut cache = HashMap::with_capacity(entries.len());
             let mut skipped = 0;
             for ((entry, info), result) in entries.iter().zip(infos).zip(results) {
@@ -370,13 +354,11 @@ mod imp {
                         skipped += usize::from(scanned.skipped);
                         cache.insert(entry.memory.pid, scanned.cached);
                         anonymous_vas.push(scanned.anonymous_vas);
-                        known_contents.push(scanned.contents);
                         (Some(scanned.pages), scanned.reused)
                     }
                     Err(e) => {
                         tracing::trace!("cannot scan {} ({}): {e:#}", info.name, info.pid);
                         anonymous_vas.push(Vec::new());
-                        known_contents.push(Vec::new());
                         (None, false)
                     }
                 };
@@ -398,20 +380,19 @@ mod imp {
                 share_counts_exact: self.share_counts_exact,
                 duration: Default::default(),
             };
-            let (contents_read, contents_reused) = if self.detail.match_contents {
-                self.hash_contents(&mut scan, &anonymous_vas, known_contents, apps)
+            let contents_read = if self.detail.match_contents {
+                self.hash_contents(&mut scan, &anonymous_vas, apps)
             } else {
-                (0, 0)
+                0
             };
             scan.duration = start.elapsed();
             tracing::debug!(
                 "working sets: {} processes, {} read, {} skipped (unchanged); contents of {} \
-                 pages read, {} reused; {:?}",
+                 pages read; {:?}",
                 scan.processes.len(),
                 scan.processes.iter().filter(|p| p.pages.is_some()).count() - skipped,
                 skipped,
                 contents_read,
-                contents_reused,
                 scan.duration
             );
             #[cfg(test)]
@@ -419,131 +400,53 @@ mod imp {
                 self.last_stats = ScanStats {
                     skipped,
                     contents_read,
-                    contents_reused,
                 };
             }
             Ok(scan)
         }
 
         /// Fills in the contents of the pages that need them (see
-        /// [`pages_shared_across_apps`]); returns how many pages were read and
-        /// how many hashes were reused.
+        /// [`pages_shared_across_apps`]); returns how many pages were read.
         ///
-        /// Pages can only match within a group of one view size, page offset and
-        /// (when exact) share count, and contents only tell views of different
-        /// sections in such a group apart. A group whose every page is known from
-        /// the previous scan (its process reused, its share count unchanged) is
-        /// one where no view was mapped or dropped since: which views belong to
-        /// one section cannot have changed, so its hashes are reused, all of
-        /// them, so they stay comparable. Any other group is read afresh, all of
-        /// it. Contents written since do not change the outcome unless they made
-        /// two sections' pages read alike or one section's pages differ, which
-        /// reading them afresh would have taken for a change of sections.
+        /// Read afresh every scan, never reused: a process's threads, a protected
+        /// process the scan cannot read, or the kernel can write a resident shared
+        /// page without any sign in the process list (no fault), so hashes kept from
+        /// an earlier scan can tell sections apart differently than their contents
+        /// now would (measured elevated: reuse limited to processes that had not run
+        /// still disagreed in 1 of 4 verifications, while saving 0.4 % of the pages
+        /// read).
         fn hash_contents(
             &mut self,
             scan: &mut WorkingSetScan,
             anonymous_vas: &[Vec<usize>],
-            known: Vec<Vec<Option<u64>>>,
             apps: &AppMap,
-        ) -> (usize, usize) {
+        ) -> usize {
             let needed = pages_shared_across_apps(scan, apps);
-            let exact = scan.share_counts_exact;
-            let group = |page: &AnonymousPage| {
-                (
-                    page.view_pages,
-                    page.page,
-                    exact.then_some(page.share_count),
-                )
-            };
-            let mut reusable: FastMap<ContentGroup, bool> = FastMap::default();
-            for (i, indices) in needed.iter().enumerate() {
-                let Some(pages) = &scan.processes[i].pages else {
-                    continue;
-                };
-                for &k in indices {
-                    let known = known[i].get(k).copied().flatten().is_some();
-                    *reusable
-                        .entry(group(&pages.anonymous_pages[k]))
-                        .or_insert(true) &= known;
-                }
-            }
-            #[cfg(test)]
-            let verify = self.verify_reuse;
-            #[cfg(not(test))]
-            let verify = false;
-            // Per process, the pages to read: those of groups read afresh (in
-            // verification, all of them).
-            let mut work: Vec<(usize, Vec<usize>)> = Vec::new();
-            let mut reused = 0;
-            for (i, indices) in needed.iter().enumerate() {
-                let Some(pages) = &scan.processes[i].pages else {
-                    continue;
-                };
-                let reuse = |k: usize| reusable[&group(&pages.anonymous_pages[k])];
-                reused += indices.iter().filter(|&&k| reuse(k)).count();
-                let read: Vec<usize> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&k| verify || !reuse(k))
-                    .collect();
-                if !read.is_empty() {
-                    work.push((i, read));
-                }
-            }
+            let work: Vec<(usize, &Vec<usize>)> = needed
+                .iter()
+                .enumerate()
+                .filter(|(i, indices)| !indices.is_empty() && scan.processes[*i].pages.is_some())
+                .collect();
             let read = work.iter().map(|(_, indices)| indices.len()).sum::<usize>();
             let page_size = self.page_size as usize;
             let processes = &scan.processes;
             let hashes = parallel(&mut self.buffers, work.len(), |w, buffers| {
-                let (i, indices) = &work[w];
-                let pid = processes[*i].info.pid;
+                let (i, indices) = work[w];
+                let pid = processes[i].info.pid;
                 // SAFETY: OpenProcess has no memory-safety preconditions.
                 let handle = OwnedHandle(unsafe { OpenProcess(PROCESS_VM_READ, false, pid) }.ok()?);
-                let vas: Vec<usize> = indices.iter().map(|&k| anonymous_vas[*i][k]).collect();
+                let vas: Vec<usize> = indices.iter().map(|&k| anonymous_vas[i][k]).collect();
                 Some(hash_pages(handle.0, page_size, &vas, &mut buffers.read))
             });
-
-            // What the next scan may reuse: every hash known now.
-            let mut contents = known;
-            #[cfg(test)]
-            let mut fresh_of_reused: Vec<(ContentGroup, u64, u64)> = Vec::new();
             for ((i, indices), hashes) in work.into_iter().zip(hashes) {
-                let Some(pages) = scan.processes[i].pages.as_ref() else {
-                    continue;
-                };
-                for (n, &k) in indices.iter().enumerate() {
-                    let hash = hashes.as_ref().map(|h| h[n]);
-                    let group = group(&pages.anonymous_pages[k]);
-                    if reusable[&group] {
-                        // Verification only: the reused hash stays.
-                        #[cfg(test)]
-                        if let (Some(fresh), Some(old)) = (hash, contents[i][k]) {
-                            fresh_of_reused.push((group, old, fresh));
-                        }
-                        continue;
-                    }
-                    contents[i][k] = hash;
-                }
-            }
-            #[cfg(test)]
-            {
-                self.content_mismatches += partition_mismatches(fresh_of_reused);
-            }
-            for (i, indices) in needed.iter().enumerate() {
                 let Some(pages) = scan.processes[i].pages.as_mut() else {
                     continue;
                 };
-                for &k in indices {
-                    pages.anonymous_pages[k].content = contents[i][k].unwrap_or(0);
+                for (n, &k) in indices.iter().enumerate() {
+                    pages.anonymous_pages[k].content = hashes.as_ref().map_or(0, |h| h[n]);
                 }
             }
-            for (process, contents) in scan.processes.iter().zip(contents) {
-                if let Some(cached) = self.cache.get_mut(&process.info.pid) {
-                    if cached.create_time == process.info.create_time {
-                        cached.contents = contents;
-                    }
-                }
-            }
-            (read, reused)
+            read
         }
 
         /// Drops the file table and the cache when most paths are no longer mapped
@@ -571,32 +474,6 @@ mod imp {
                 self.last_full = None;
             }
         }
-    }
-
-    /// Verification: of `(group, reused hash, fresh hash)` triples, the number of
-    /// groups where the reused hashes split pages differently than the fresh
-    /// ones would (hashes need not be equal, only pair up one to one).
-    #[cfg(test)]
-    fn partition_mismatches<G: std::hash::Hash + Eq>(pages: Vec<(G, u64, u64)>) -> usize {
-        let mut fresh_of: HashMap<&G, HashMap<u64, u64>> = HashMap::new();
-        let mut reused_of: HashMap<&G, HashMap<u64, u64>> = HashMap::new();
-        let mut bad: std::collections::HashSet<&G> = std::collections::HashSet::new();
-        for (group, reused, fresh) in &pages {
-            let f = *fresh_of
-                .entry(group)
-                .or_default()
-                .entry(*reused)
-                .or_insert(*fresh);
-            let r = *reused_of
-                .entry(group)
-                .or_default()
-                .entry(*fresh)
-                .or_insert(*reused);
-            if f != *fresh || r != *reused {
-                bad.insert(group);
-            }
-        }
-        bad.len()
     }
 
     /// Runs `work(i, buffers)` for `i` in `0..count` on one thread per element of
@@ -679,7 +556,6 @@ mod imp {
                 }
                 let mismatch =
                     verify && skipped_differs(entry, previous, &pages, options, buffers, files)?;
-                let contents = known_contents(previous, &pages);
                 return Ok(Scanned {
                     cached: Cached {
                         create_time: previous.create_time,
@@ -689,11 +565,9 @@ mod imp {
                         entries: previous.entries,
                         pages: pages.clone(),
                         anonymous_vas: previous.anonymous_vas.clone(),
-                        contents: Vec::new(),
                     },
                     pages,
                     anonymous_vas: previous.anonymous_vas.clone(),
-                    contents,
                     reused: true,
                     skipped: true,
                     mismatch,
@@ -719,7 +593,7 @@ mod imp {
                 && p.page_faults == entry.page_faults
                 && p.entries == key
         });
-        let (pages, anonymous_vas, contents, reused, mismatch) = match reusable {
+        let (pages, anonymous_vas, reused, mismatch) = match reusable {
             Some(previous) => {
                 let mut pages = previous.pages.clone();
                 refresh_share_counts(&mut pages, &previous.anonymous_vas, entries, page_mask);
@@ -728,20 +602,12 @@ mod imp {
                         classify(handle.0, entries, page_size, names, files, classify_private);
                     fresh != pages || fresh_vas != previous.anonymous_vas
                 };
-                let contents = known_contents(previous, &pages);
-                (
-                    pages,
-                    previous.anonymous_vas.clone(),
-                    contents,
-                    true,
-                    mismatch,
-                )
+                (pages, previous.anonymous_vas.clone(), true, mismatch)
             }
             None => {
                 let (pages, vas) =
                     classify(handle.0, entries, page_size, names, files, classify_private);
-                let contents = vec![None; vas.len()];
-                (pages, vas, contents, false, false)
+                (pages, vas, false, false)
             }
         };
         Ok(Scanned {
@@ -753,11 +619,9 @@ mod imp {
                 entries: key,
                 pages: pages.clone(),
                 anonymous_vas: anonymous_vas.clone(),
-                contents: Vec::new(),
             },
             pages,
             anonymous_vas,
-            contents,
             reused,
             skipped: false,
             mismatch,
@@ -803,24 +667,6 @@ mod imp {
             .iter()
             .find(|e| e.memory.pid == pid)
             .is_some_and(|now| previous.unchanged(now)))
-    }
-
-    /// The contents of `pages.anonymous_pages` (reused from `previous`) known
-    /// from earlier scans: those whose share count is unchanged. See
-    /// [`WorkingSetCollector::hash_contents`] for why they may be reused.
-    fn known_contents(previous: &Cached, pages: &PageScan) -> Vec<Option<u64>> {
-        if previous.contents.len() != pages.anonymous_pages.len() {
-            return vec![None; pages.anonymous_pages.len()];
-        }
-        pages
-            .anonymous_pages
-            .iter()
-            .zip(&previous.pages.anonymous_pages)
-            .zip(&previous.contents)
-            .map(|((now, before), &content)| {
-                content.filter(|_| now.share_count == before.share_count)
-            })
-            .collect()
     }
 
     /// `PSAPI_WORKING_SET_EX_INFORMATION` (an address and a pointer-sized
@@ -1330,8 +1176,7 @@ mod imp {
             collector.verify_reuse = true;
             let first = collector.scan(&mut map).expect("scan");
             assert_eq!(reused(&first), 0, "nothing to reuse in the first scan");
-            let (mut reused, mut skipped, mut readable) = (0, 0, 0);
-            let (mut contents_read, mut contents_reused) = (0, 0);
+            let (mut reused, mut skipped, mut readable, mut contents_read) = (0, 0, 0, 0);
             for _ in 0..3 {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let scan = collector.scan(&mut map).expect("scan");
@@ -1339,70 +1184,18 @@ mod imp {
                 readable += scan.processes.iter().filter(|p| p.pages.is_some()).count();
                 skipped += collector.last_stats.skipped;
                 contents_read += collector.last_stats.contents_read;
-                contents_reused += collector.last_stats.contents_reused;
             }
             println!(
                 "verified {reused} reused of {readable} readable processes, {skipped} of them \
-                 skipped; {contents_reused} contents reused, {contents_read} read"
+                 skipped; contents of {contents_read} pages read"
             );
             // Many processes sit idle for a second and a half (services, tray apps).
             assert!(reused > 0, "no process was reused");
             assert!(skipped > 0, "no process was skipped");
-            assert!(contents_reused > 0, "no contents were reused");
             assert_eq!(
                 collector.reuse_mismatches, 0,
                 "of {reused} reused processes"
             );
-            // Reused contents split views as contents read afresh do.
-            assert_eq!(collector.content_mismatches, 0);
-        }
-
-        #[test]
-        fn partition_mismatches_compare_groupings_not_values() {
-            // Other values, same grouping: (1, 1, 2) as (7, 7, 9).
-            assert_eq!(
-                partition_mismatches(vec![("a", 1, 7), ("a", 1, 7), ("a", 2, 9)]),
-                0
-            );
-            // Reused alike, fresh different; reused different, fresh alike.
-            assert_eq!(partition_mismatches(vec![("a", 1, 7), ("a", 1, 8)]), 1);
-            assert_eq!(partition_mismatches(vec![("b", 1, 7), ("b", 2, 7)]), 1);
-            // Groups are separate: equal values in two groups mean nothing.
-            assert_eq!(partition_mismatches(vec![("a", 1, 7), ("b", 1, 8)]), 0);
-        }
-
-        #[test]
-        fn contents_are_known_only_where_share_counts_are_unchanged() {
-            let page = |share_count| AnonymousPage {
-                view_pages: 4,
-                page: 0,
-                share_count,
-                content: 0,
-            };
-            let previous = Cached {
-                create_time: 1,
-                page_faults: 0,
-                working_set: 0,
-                cycles: 0,
-                entries: EntriesKey { len: 0, hash: 0 },
-                pages: PageScan {
-                    anonymous_pages: vec![page(2), page(3), page(4)],
-                    ..Default::default()
-                },
-                anonymous_vas: vec![0x1000, 0x2000, 0x3000],
-                contents: vec![Some(10), None, Some(30)],
-            };
-            let now = PageScan {
-                anonymous_pages: vec![page(2), page(3), page(5)],
-                ..Default::default()
-            };
-            assert_eq!(known_contents(&previous, &now), [Some(10), None, None]);
-            // Contents never stored (matching was off): none known.
-            let unread = Cached {
-                contents: Vec::new(),
-                ..previous
-            };
-            assert_eq!(known_contents(&unread, &now), [None, None, None]);
         }
 
         #[test]
