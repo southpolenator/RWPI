@@ -10,6 +10,7 @@ use gpui::{
 use rwpi_data::collectors::service_control::{self, Status};
 use rwpi_data::collectors::{elevation, pipe};
 use rwpi_data::model::attribution::Noticeable;
+use rwpi_data::service::client::Refused;
 use rwpi_data::service::history::{Background, BackgroundSpeed};
 use rwpi_data::service::protocol;
 use rwpi_data::service::source::{with_running_service, Origin};
@@ -78,6 +79,9 @@ pub struct SettingsDialog {
     /// How often the running service samples the charts in the background;
     /// `None` until read (or without a running service).
     background: Option<Background>,
+    /// The running service refused this user (not recorded at installation,
+    /// not an administrator).
+    refused: bool,
     /// A service action is running (its label).
     busy: Option<&'static str>,
     /// How the last service action ended.
@@ -101,6 +105,7 @@ impl SettingsDialog {
             tab: Tab::Refresh,
             service: None,
             background: None,
+            refused: false,
             busy: None,
             outcome: None,
             scroll: ScrollState::default(),
@@ -207,6 +212,7 @@ impl SettingsDialog {
                 .background_spawn(async { with_running_service(|s| s.background()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.refused = matches!(&read, Err(e) if e.downcast_ref::<Refused>().is_some());
                 this.background = match read {
                     Ok(background) => background,
                     Err(e) => {
@@ -289,7 +295,8 @@ impl SettingsDialog {
         }
         // Running but not used: most likely another build of RWPI installed it.
         let mismatch = matches!(self.service, Some(Status::Running { .. }))
-            && matches!(origin, Origin::Local { .. });
+            && matches!(origin, Origin::Local { .. })
+            && !self.refused;
         let other_build = matches!(
             origin,
             Origin::Service {
@@ -326,6 +333,13 @@ impl SettingsDialog {
                 d.child(muted(
                     "The service runs but this app does not use it: it may be from another \
                      build of RWPI. Update it.",
+                ))
+            })
+            .when(self.refused, |d| {
+                d.child(muted(
+                    "The service does not serve this user: it serves the users who installed or \
+                     updated it, and administrators. Update it, with an administrator's approval, \
+                     to add this user.",
                 ))
             })
             .when(other_build, |d| {

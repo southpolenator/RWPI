@@ -291,8 +291,12 @@ mod imp {
             }
         };
         configure(&service)?;
-        allow(&service, user)?;
-        add_user(user)?;
+        let mut users = read_users().unwrap_or_default();
+        if !users.iter().any(|u| u == user) {
+            users.push(user.to_string());
+        }
+        allow(&service, &users)?;
+        record_users(&users)?;
         // SAFETY: a valid service handle; no arguments.
         unsafe { StartServiceW(service.0, None) }.context("cannot start the RWPI service")?;
         match wait_until(&service, |s| s != Status::Stopped)? {
@@ -359,18 +363,30 @@ mod imp {
         Ok(())
     }
 
-    /// Lets `user` start, stop and query the service; the rest is Windows'
-    /// default for services (SYSTEM and administrators manage it, interactive
-    /// and service users may query it).
-    fn allow(service: &Handle, user: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            user.starts_with("S-1-") && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
-            "not a SID: {user}"
-        );
-        let sddl = wide(&format!(
+    /// The service's permissions: every recorded user may start, stop and
+    /// query it; the rest is Windows' default for services (SYSTEM and
+    /// administrators manage it, interactive and service users may query it).
+    /// All users, not the latest installer only: an unelevated
+    /// administrator's token has Administrators as deny-only, so a user left
+    /// out could no longer start or stop it from the UI.
+    pub(crate) fn service_sddl(users: &[String]) -> anyhow::Result<String> {
+        let mut sddl = String::from(
             "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)\
-             (A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;CCLCSWRPWPLORC;;;{user})"
-        ));
+             (A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)",
+        );
+        for user in users {
+            anyhow::ensure!(
+                user.starts_with("S-1-")
+                    && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+                "not a SID: {user}"
+            );
+            sddl.push_str(&format!("(A;;CCLCSWRPWPLORC;;;{user})"));
+        }
+        Ok(sddl)
+    }
+
+    fn allow(service: &Handle, users: &[String]) -> anyhow::Result<()> {
+        let sddl = wide(&service_sddl(users)?);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is NUL-terminated; `descriptor` receives a LocalAlloc'ed
         // descriptor, freed below.
@@ -517,12 +533,8 @@ mod imp {
         Ok(Key(key))
     }
 
-    /// Adds `user` to the users the service serves.
-    fn add_user(user: &str) -> anyhow::Result<()> {
-        let mut users = read_users().unwrap_or_default();
-        if !users.iter().any(|u| u == user) {
-            users.push(user.to_string());
-        }
+    /// Records the users the service serves.
+    fn record_users(users: &[String]) -> anyhow::Result<()> {
         let key = open_key()?;
         let value = wide(USERS);
         let data: Vec<u8> = wide(&users.join(";"))
@@ -735,5 +747,24 @@ mod tests {
         // Installed or not, reading the state works for any user.
         let status = status().expect("status");
         eprintln!("RWPI service: {status:?}");
+    }
+
+    /// Every recorded user keeps Start and Stop, not only the latest one to
+    /// install; anything but a SID is refused.
+    #[test]
+    fn every_recorded_user_may_start_and_stop_the_service() {
+        let users = [
+            "S-1-12-1-1-2-3-4".to_string(),
+            "S-1-5-21-5-6-7-1001".to_string(),
+        ];
+        let sddl = imp::service_sddl(&users).expect("valid SIDs");
+        for user in &users {
+            assert!(
+                sddl.contains(&format!("(A;;CCLCSWRPWPLORC;;;{user})")),
+                "{sddl}"
+            );
+        }
+        assert!(imp::service_sddl(&["S-1-5-21)(A;;GA;;;WD".to_string()]).is_err());
+        assert!(imp::service_sddl(&["BU".to_string()]).is_err());
     }
 }

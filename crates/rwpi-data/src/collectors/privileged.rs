@@ -460,6 +460,7 @@ mod imp {
     use crate::collectors::etw::{DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
     use crate::collectors::identity;
     use crate::collectors::kernel::KernelCollector;
+    use crate::collectors::process::ProcessLister;
     use crate::collectors::working_set::{ScanDetail, WorkingSetCollector};
     use crate::model::attribution::{attribute, Attribution};
     use crate::model::disk::DiskBytes;
@@ -571,6 +572,34 @@ mod imp {
             traces.network.leave(self.id);
             traces.disk.leave(self.id);
             traces.energy.leave(self.id);
+        }
+    }
+
+    impl HostClient {
+        /// Start addresses of the threads `threads` gives none for, from this
+        /// process's own process list: Windows reports kernel threads' start
+        /// addresses as 0 to a caller without administrator rights (an
+        /// unelevated UI), so their drivers can only be found here. Read only
+        /// when elevated and some address is missing.
+        fn start_addresses(&self, threads: &[ThreadQuery]) -> HashMap<(u32, u32), u64> {
+            if !self.shared.elevated || threads.iter().all(|t| t.start_address != 0) {
+                return HashMap::new();
+            }
+            let entries = match ProcessLister::default().entries_with_threads() {
+                Ok(entries) => entries,
+                Err(e) => {
+                    tracing::debug!("start addresses: {e:#}");
+                    return HashMap::new();
+                }
+            };
+            entries
+                .iter()
+                .flat_map(|e| {
+                    e.threads
+                        .iter()
+                        .map(move |t| ((e.memory.pid, t.tid), t.start_address))
+                })
+                .collect()
         }
     }
 
@@ -698,14 +727,22 @@ mod imp {
 
         fn thread_details(&mut self, threads: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
             let mut processes: HashMap<u32, Option<OwnedHandle>> = HashMap::new();
+            let own_addresses = self.start_addresses(threads);
             let mut drivers = lock(&self.shared.drivers);
             Ok(threads
                 .iter()
                 .map(|t| {
-                    if t.start_address >= KERNEL_SPACE {
+                    let start_address = match t.start_address {
+                        0 => own_addresses
+                            .get(&(t.pid, t.tid))
+                            .copied()
+                            .unwrap_or_default(),
+                        known => known,
+                    };
+                    if start_address >= KERNEL_SPACE {
                         return ThreadDetail {
                             name: None,
-                            start: drivers.at(t.start_address),
+                            start: drivers.at(start_address),
                         };
                     }
                     let process = processes.entry(t.pid).or_insert_with(|| {
@@ -1092,5 +1129,306 @@ mod tests {
         // Not subscribed: nothing to seed.
         fan.seed(3, |latest| vec![latest.clone()]);
         assert!(fan.take(3, |_| Vec::new()).is_empty());
+    }
+}
+
+/// Each privileged call against work whose effect is known, where the calls
+/// run: in this process, or with `RWPI_TEST_THROUGH_SERVICE` set, in the
+/// installed RWPI service (`privileged_for_tests`). They need administrator
+/// rights and are skipped without them. When the test process itself is
+/// unelevated, each also checks that the calls reach what it cannot.
+/// (Process events, network traffic and GPU allocations are checked through
+/// the same switch by `app_cpu`'s, `app_network`'s and `gpu_usage`'s tests.)
+#[cfg(all(test, windows))]
+mod live {
+    use super::{Host, Privileged, ScanRequest, ThreadQuery, Trace};
+    use crate::collectors::elevation::is_elevated;
+    use crate::collectors::process::{ProcessEntry, ProcessLister};
+    use crate::model::disk::DiskBytes;
+    use crate::model::power::EnergyEvent;
+    use crate::model::process_map::ProcessId;
+    use crate::service::source::privileged_for_tests;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// Where the calls run, if they run with administrator rights.
+    fn elevated() -> Option<Box<dyn Privileged>> {
+        let p = privileged_for_tests().expect("privileged calls");
+        if p.elevated() {
+            Some(p)
+        } else {
+            eprintln!("skipped: the calls run without administrator rights");
+            None
+        }
+    }
+
+    fn id(e: &ProcessEntry) -> ProcessId {
+        ProcessId {
+            pid: e.memory.pid,
+            create_time: e.create_time,
+        }
+    }
+
+    /// A host in this process shows what the calls reach beyond it, when this
+    /// process is unelevated.
+    fn this_process() -> Option<super::HostClient> {
+        (!is_elevated()).then(|| Host::new().client())
+    }
+
+    /// Service hosts (`svchost.exe`) run as SYSTEM and the service accounts:
+    /// their command lines name their group (`-k`), and their threads start
+    /// in a module. System's threads start in a driver.
+    #[test]
+    fn reads_command_lines_and_threads_of_other_users_processes() {
+        let Some(mut p) = elevated() else { return };
+        let entries = ProcessLister::default()
+            .entries_with_threads()
+            .expect("process list");
+        let entries = &entries;
+        let hosts: Vec<&ProcessEntry> = entries
+            .iter()
+            .filter(|e| e.memory.name.eq_ignore_ascii_case("svchost.exe"))
+            .collect();
+        assert!(hosts.len() > 10, "{} service hosts", hosts.len());
+        let ids: Vec<ProcessId> = hosts.iter().map(|e| id(e)).collect();
+        let with_group = |lines: &[Option<String>]| {
+            lines
+                .iter()
+                .filter(|l| l.as_deref().is_some_and(|l| l.contains(" -k ")))
+                .count()
+        };
+        let read = with_group(&p.command_lines(&ids).expect("command lines"));
+        eprintln!("command lines of {read} of {} service hosts", ids.len());
+        // Protected ones refuse even administrators.
+        assert!(read * 10 >= ids.len() * 8);
+
+        let threads: Vec<ThreadQuery> = hosts
+            .iter()
+            .flat_map(|e| {
+                e.threads.iter().take(3).map(|t| ThreadQuery {
+                    pid: e.memory.pid,
+                    tid: t.tid,
+                    start_address: t.start_address,
+                })
+            })
+            .collect();
+        let started =
+            |details: &[super::ThreadDetail]| details.iter().filter(|d| d.start.is_some()).count();
+        let named = started(&p.thread_details(&threads).expect("thread details"));
+        eprintln!(
+            "start modules of {named} of {} service host threads",
+            threads.len()
+        );
+        assert!(named * 10 >= threads.len() * 8);
+
+        let system = entries
+            .iter()
+            .find(|e| e.memory.pid == 4)
+            .expect("System is listed");
+        // With the start addresses this process read: unelevated, Windows
+        // reports them as 0, and the calls find them.
+        let kernel: Vec<ThreadQuery> = system
+            .threads
+            .iter()
+            .take(40)
+            .map(|t| ThreadQuery {
+                pid: 4,
+                tid: t.tid,
+                start_address: t.start_address,
+            })
+            .collect();
+        let details = p.thread_details(&kernel).expect("thread details");
+        let drivers: Vec<&str> = details.iter().filter_map(|d| d.start.as_deref()).collect();
+        eprintln!(
+            "drivers of {} of {} kernel threads: {:?}",
+            drivers.len(),
+            kernel.len(),
+            &drivers[..drivers.len().min(8)]
+        );
+        assert!(drivers.len() * 10 >= kernel.len() * 9);
+        assert!(drivers.iter().all(|d| {
+            let d = d.to_ascii_lowercase();
+            d.ends_with(".sys") || d.ends_with(".exe") || d.ends_with(".dll")
+        }));
+
+        if let Some(mut here) = this_process() {
+            let here_read = with_group(&here.command_lines(&ids).expect("command lines"));
+            let here_named = started(&here.thread_details(&threads).expect("thread details"));
+            let here_drivers = started(&here.thread_details(&kernel).expect("thread details"));
+            eprintln!(
+                "unelevated here: {here_read} command lines, {here_named} start modules, \
+                 {here_drivers} drivers"
+            );
+            assert!(here_read < read && here_named < named && here_drivers < drivers.len());
+        }
+    }
+
+    /// Processes of other users (services, SYSTEM) are opened, and how one
+    /// of them ended is read through its handle. Waits until one exits:
+    /// minutes at most on a desktop, so it runs only when asked for.
+    #[test]
+    #[ignore = "waits up to 5 minutes for another user's process to exit"]
+    fn reads_how_other_users_processes_ended() {
+        let Some(mut p) = elevated() else { return };
+        let mut here = this_process();
+        let mut lister = ProcessLister::default();
+        let mut seen: HashMap<ProcessId, bool> = HashMap::new();
+        let mut watched: HashMap<ProcessId, String> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let ended = loop {
+            let entries = lister.entries().expect("process list");
+            let new: Vec<&ProcessEntry> = entries
+                .iter()
+                .filter(|e| !seen.contains_key(&id(e)))
+                .collect();
+            let ids: Vec<ProcessId> = new.iter().map(|e| id(e)).collect();
+            let opened = p.open_processes(&ids).expect("open");
+            let opened_here = match &mut here {
+                Some(here) => {
+                    let opened = here.open_processes(&ids).expect("open");
+                    here.close_processes(&ids).expect("close");
+                    opened
+                }
+                None => vec![false; ids.len()],
+            };
+            for (i, e) in new.iter().enumerate() {
+                let theirs = opened[i] && !opened_here[i];
+                seen.insert(ids[i], theirs);
+                if theirs {
+                    watched.insert(ids[i], e.memory.name.clone());
+                }
+            }
+            let mine: Vec<ProcessId> = ids
+                .iter()
+                .zip(opened.iter().zip(&opened_here))
+                .filter(|(_, (&there, &here))| there && here)
+                .map(|(id, _)| *id)
+                .collect();
+            p.close_processes(&mine).expect("close");
+            if here.is_some() {
+                let reached = seen.values().filter(|&&theirs| theirs).count();
+                assert!(reached > 0, "the calls open processes this one cannot");
+            }
+            let keys: Vec<ProcessId> = watched.keys().copied().collect();
+            let ends = p.process_ends(&keys).expect("ends");
+            if let Some((id, end)) = keys.iter().zip(ends).find_map(|(k, e)| e.map(|e| (*k, e))) {
+                break Some((id, end));
+            }
+            if Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        eprintln!(
+            "{} processes this one cannot open were watched",
+            watched.len()
+        );
+        let (id, end) = ended.expect("no other user's process exited in 5 minutes");
+        eprintln!("{} ({}) ended: {end:?}", watched[&id], id.pid);
+        assert!(end.exit_time > id.create_time);
+        assert!(end.exit_code.is_some());
+        assert!(end.io.is_some());
+    }
+
+    /// This process's unbuffered disk I/O is counted to it.
+    #[test]
+    fn counts_disk_io_of_this_process() {
+        let Some(mut p) = elevated() else { return };
+        assert!(p.set_trace(Trace::Disk, true).expect("start"), "counting");
+        p.disk_io().expect("disk I/O");
+        const BYTES: usize = 4 << 20;
+        crate::collectors::etw::unbuffered_write_and_read(BYTES);
+        let pid = std::process::id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut own = DiskBytes::default();
+        while (own.read < BYTES as u64 || own.written < BYTES as u64) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(b) = p.disk_io().expect("disk I/O").get(&pid) {
+                own.add(*b);
+            }
+        }
+        p.set_trace(Trace::Disk, false).expect("stop");
+        assert!(own.written >= BYTES as u64, "{own:?}");
+        assert!(own.read >= BYTES as u64, "{own:?}");
+    }
+
+    /// Windows' energy estimate: at once when the session already runs (the
+    /// service keeps it while it keeps the charts' history), else within
+    /// about a minute.
+    #[test]
+    fn receives_windows_energy_estimates() {
+        let Some(mut p) = elevated() else { return };
+        let started = Instant::now();
+        assert!(p.set_trace(Trace::Energy, true).expect("start"), "counting");
+        let deadline = started + Duration::from_secs(75);
+        let cycle = loop {
+            let cycle = p
+                .energy_events()
+                .expect("energy events")
+                .into_iter()
+                .find_map(|e| match e {
+                    EnergyEvent::Cycle(c) if !c.records.is_empty() => Some(c),
+                    _ => None,
+                });
+            if cycle.is_some() || Instant::now() > deadline {
+                break cycle;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        p.set_trace(Trace::Energy, false).expect("stop");
+        let cycle = cycle.expect("an estimate within 75 s");
+        eprintln!(
+            "estimate after {:?}: {} records over {} ms",
+            started.elapsed(),
+            cycle.records.len(),
+            cycle.duration_ms
+        );
+        assert!(cycle.records.len() > 10);
+        assert!(cycle.records.iter().any(|r| r.cpu > 0));
+    }
+
+    /// The kernel's memory with the physical page database, which needs
+    /// administrator rights, and the driver files only they can read.
+    #[test]
+    fn reads_kernel_pages_and_protected_driver_files() {
+        let Some(mut p) = elevated() else { return };
+        let kernel = p.kernel_memory().expect("kernel memory");
+        let pages = kernel
+            .pages
+            .as_ref()
+            .unwrap_or_else(|| panic!("no page database: {:?}", kernel.pages_missing));
+        assert!(pages.images.len() > 50);
+        assert!(!pages.big_pool.is_empty());
+        eprintln!("unreadable driver files: {:?}", kernel.unreadable_names());
+        if let Some(mut here) = this_process() {
+            let here = here.kernel_memory().expect("kernel memory");
+            assert!(here.pages.is_none());
+            eprintln!("unreadable here: {:?}", here.unreadable_names());
+            assert!(kernel.unreadable.len() <= here.unreadable.len());
+        }
+    }
+
+    /// A memory scan reads other users' processes.
+    #[test]
+    fn scans_other_users_processes() {
+        let Some(mut p) = elevated() else { return };
+        let request = ScanRequest {
+            match_contents: false,
+            classify_private: false,
+            ..ScanRequest::default()
+        };
+        let scan = p.scan(&request).expect("scan");
+        eprintln!(
+            "{} of {} processes unreadable",
+            scan.inaccessible_processes,
+            scan.processes.len()
+        );
+        // Protected processes refuse even administrators.
+        assert!(scan.inaccessible_processes * 5 < scan.processes.len());
+        if let Some(mut here) = this_process() {
+            let here = here.scan(&request).expect("scan");
+            eprintln!("unreadable here: {}", here.inaccessible_processes);
+            assert!(scan.inaccessible_processes < here.inaccessible_processes);
+        }
     }
 }

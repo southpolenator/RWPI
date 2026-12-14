@@ -50,6 +50,61 @@ pub enum ProcessEvent {
     },
 }
 
+/// Disk I/O whose effect tests know: `bytes` written to a temporary file and
+/// read back by the calling thread, unbuffered, so every byte goes to the disk
+/// and the I/O is this process's.
+#[cfg(all(test, windows))]
+pub(crate) fn unbuffered_write_and_read(bytes: usize) {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
+        FILE_ATTRIBUTE_TEMPORARY, FILE_BEGIN, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
+        FILE_FLAG_WRITE_THROUGH, FILE_READ_DATA, FILE_SHARE_NONE, FILE_WRITE_DATA,
+    };
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+
+    let path = std::env::temp_dir().join(format!("rwpi-disk-{}-{bytes}.tmp", std::process::id()));
+    // SAFETY: plain allocation; page-aligned, as unbuffered I/O needs.
+    let buffer = unsafe { VirtualAlloc(None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!buffer.is_null());
+    // SAFETY: the buffer is bytes long and writable.
+    let data = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), bytes) };
+    data.fill(5);
+    // SAFETY: valid path; no security attributes or template.
+    let file = unsafe {
+        CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            // Delete-on-close needs delete access; unbuffered files
+            // refuse append access, which FILE_GENERIC_WRITE has.
+            (FILE_READ_DATA | FILE_WRITE_DATA | DELETE).0,
+            FILE_SHARE_NONE,
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY
+                | FILE_FLAG_NO_BUFFERING
+                | FILE_FLAG_WRITE_THROUGH
+                | FILE_FLAG_DELETE_ON_CLOSE,
+            None,
+        )
+    }
+    .expect("create");
+    let mut done = 0u32;
+    // SAFETY: the handle is open; the buffer is valid for bytes.
+    unsafe { WriteFile(file, Some(data), Some(&mut done), None) }.expect("write");
+    assert_eq!(done as usize, bytes);
+    // SAFETY: the handle is open.
+    unsafe { SetFilePointerEx(file, 0, None, FILE_BEGIN) }.expect("seek");
+    // SAFETY: as for the write.
+    unsafe { ReadFile(file, Some(data), Some(&mut done), None) }.expect("read");
+    assert_eq!(done as usize, bytes);
+    // SAFETY: opened above, closed once (deleting the file).
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(file) };
+    // SAFETY: allocated above, released once.
+    let _ = unsafe { VirtualFree(buffer, 0, MEM_RELEASE) };
+}
+
 #[cfg(windows)]
 pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
 
@@ -1261,17 +1316,6 @@ mod imp {
 
         #[test]
         fn counts_disk_io_by_issuing_process() {
-            use windows::core::HSTRING;
-            use windows::Win32::Storage::FileSystem::{
-                CreateFileW, ReadFile, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
-                FILE_ATTRIBUTE_TEMPORARY, FILE_BEGIN, FILE_FLAG_DELETE_ON_CLOSE,
-                FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_DATA, FILE_SHARE_NONE,
-                FILE_WRITE_DATA,
-            };
-            use windows::Win32::System::Memory::{
-                VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
-            };
-
             let events = match DiskEvents::start() {
                 Ok(events) => events,
                 Err(e) => {
@@ -1284,45 +1328,7 @@ mod imp {
                 }
             };
             const BYTES: usize = 4 << 20;
-            let path = std::env::temp_dir().join(format!("rwpi-disk-{}.tmp", std::process::id()));
-            // SAFETY: plain allocation; page-aligned, as unbuffered I/O needs.
-            let buffer =
-                unsafe { VirtualAlloc(None, BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-            assert!(!buffer.is_null());
-            // SAFETY: the buffer is BYTES long and writable.
-            let data = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), BYTES) };
-            data.fill(5);
-            // SAFETY: valid path; no security attributes or template.
-            let file = unsafe {
-                CreateFileW(
-                    &HSTRING::from(path.as_os_str()),
-                    // Delete-on-close needs delete access; unbuffered files
-                    // refuse append access, which FILE_GENERIC_WRITE has.
-                    (FILE_READ_DATA | FILE_WRITE_DATA | DELETE).0,
-                    FILE_SHARE_NONE,
-                    None,
-                    CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_TEMPORARY
-                        | FILE_FLAG_NO_BUFFERING
-                        | FILE_FLAG_WRITE_THROUGH
-                        | FILE_FLAG_DELETE_ON_CLOSE,
-                    None,
-                )
-            }
-            .expect("create");
-            let mut done = 0u32;
-            // SAFETY: the handle is open; the buffer is valid for BYTES.
-            unsafe { WriteFile(file, Some(data), Some(&mut done), None) }.expect("write");
-            assert_eq!(done as usize, BYTES);
-            // SAFETY: the handle is open.
-            unsafe { SetFilePointerEx(file, 0, None, FILE_BEGIN) }.expect("seek");
-            // SAFETY: as for the write.
-            unsafe { ReadFile(file, Some(data), Some(&mut done), None) }.expect("read");
-            assert_eq!(done as usize, BYTES);
-            // SAFETY: opened above, closed once (deleting the file).
-            let _ = unsafe { windows::Win32::Foundation::CloseHandle(file) };
-            // SAFETY: allocated above, released once.
-            let _ = unsafe { VirtualFree(buffer, 0, MEM_RELEASE) };
+            super::super::unbuffered_write_and_read(BYTES);
 
             let pid = std::process::id();
             let deadline = Instant::now() + Duration::from_secs(5);

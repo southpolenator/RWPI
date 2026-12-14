@@ -311,6 +311,7 @@ mod imp {
     /// texture once, with both processes as users, so it is split between them;
     /// the private buffer is its helper's alone.
     fn check_split(
+        privileged: &mut dyn rwpi_data::collectors::privileged::Privileged,
         gpu: &rwpi_data::model::gpu::GpuInfo,
         idle: &Helper,
         private: &Helper,
@@ -320,7 +321,7 @@ mod imp {
     ) -> Result<()> {
         use rwpi_data::model::gpu::{split, GpuMemoryShare};
         let started = Instant::now();
-        let allocations = rwpi_data::collectors::graphics::allocations()?;
+        let allocations = privileged.gpu_allocations()?;
         let on_gpu: Vec<_> = allocations.iter().filter(|a| a.adapter == gpu.id).collect();
         let total: u64 = on_gpu.iter().map(|a| a.size).sum();
         let resident = on_gpu.iter().filter(|a| a.resident).count();
@@ -454,13 +455,12 @@ mod imp {
         let mut map = ProcessMap::new();
         let mut cpu = AppCpuCollector::new()?;
         let mut gpu = AppGpuCollector::new(&gpus);
-        let host = rwpi_data::collectors::privileged::Host::new();
-        let mut privileged = host.client();
-        let first = cpu.sample(None, &mut map, &mut privileged)?;
+        let mut privileged = rwpi_data::service::source::privileged_for_tests()?;
+        let first = cpu.sample(None, &mut map, privileged.as_mut())?;
         gpu.sample(&first);
         let started = Instant::now();
         std::thread::sleep(Duration::from_secs(1));
-        let second = cpu.sample(None, &mut map, &mut privileged)?;
+        let second = cpu.sample(None, &mut map, privileged.as_mut())?;
         let apps = gpu.sample(&second).context("GPU use per process")?;
         let share = |h: &Helper| {
             second
@@ -490,8 +490,16 @@ mod imp {
             &mut failures,
         );
 
-        if rwpi_data::collectors::elevation::is_elevated() {
-            check_split(&gpus[0], &idle, &private, &creator, &opener, &mut failures)?;
+        if privileged.elevated() {
+            check_split(
+                privileged.as_mut(),
+                &gpus[0],
+                &idle,
+                &private,
+                &creator,
+                &opener,
+                &mut failures,
+            )?;
         } else {
             println!("not elevated: the split of shared allocations (event trace) is not checked");
         }

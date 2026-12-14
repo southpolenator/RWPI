@@ -392,14 +392,13 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::collectors::privileged::Host;
         use crate::model::app_cpu::ProcessCpu;
+        use crate::service::source::privileged_for_tests;
 
         #[test]
         fn samples_this_process_and_describes_its_threads() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            let host = Host::new();
-            let mut p = host.client();
+            let mut p = privileged_for_tests().expect("privileged calls");
             let mut map = ProcessMap::new();
             // Keep a thread busy, so this process has processor time to show.
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -415,7 +414,9 @@ mod imp {
                     .expect("spawn")
             };
             let pid = std::process::id();
-            let first = collector.sample(None, &mut map, &mut p).expect("sample");
+            let first = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let app_key = first
                 .apps
                 .iter()
@@ -424,7 +425,7 @@ mod imp {
                 .expect("this process is in an app");
             std::thread::sleep(Duration::from_millis(300));
             let cpu = collector
-                .sample(Some(&app_key), &mut map, &mut p)
+                .sample(Some(&app_key), &mut map, p.as_mut())
                 .expect("sample");
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             spin.join().expect("join");
@@ -503,21 +504,24 @@ mod imp {
         #[test]
         fn the_period_counts_a_process_that_exits_while_paused() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            let host = Host::new();
-            let mut p = host.client();
+            let mut p = privileged_for_tests().expect("privileged calls");
             let mut map = ProcessMap::new();
             let mut child = busy_child();
             let pid = child.id();
             // The first sample starts the period, with the child running.
-            collector.sample(None, &mut map, &mut p).expect("sample");
+            collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             assert!(
                 collector.period(&mut map).is_some(),
                 "two readings: a period"
             );
-            collector.pause(&mut p);
+            collector.pause(p.as_mut());
             assert!(child.wait().expect("wait").success());
 
-            let live = collector.sample(None, &mut map, &mut p).expect("sample");
+            let live = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let exited = |cpu: &AppsCpu| -> Vec<ProcessCpu> {
                 find(cpu, pid)
                     .into_iter()
@@ -544,7 +548,9 @@ mod imp {
                 collector.period(&mut map).is_none(),
                 "one reading: no period yet"
             );
-            let _ = collector.sample(None, &mut map, &mut p).expect("sample");
+            let _ = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let (period, _) = collector.period(&mut map).expect("period");
             assert!(exited(&period).is_empty());
         }
@@ -552,20 +558,25 @@ mod imp {
         #[test]
         fn counts_a_process_that_exits_between_samples_from_its_handle() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            let host = Host::new();
-            let mut p = host.client();
+            let mut p = privileged_for_tests().expect("privileged calls");
             let mut map = ProcessMap::new();
-            collector.sample(None, &mut map, &mut p).expect("sample");
+            collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let mut child = busy_child();
             let pid = child.id();
             // In this sample it runs, so the collector opens it.
-            let running = collector.sample(None, &mut map, &mut p).expect("sample");
+            let running = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             assert!(
                 find(&running, pid).iter().any(|p| p.exit.is_none()),
                 "running child listed"
             );
             assert!(child.wait().expect("wait").success());
-            let after = collector.sample(None, &mut map, &mut p).expect("sample");
+            let after = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let listed = find(&after, pid);
             assert_eq!(listed.len(), 1, "listed once, as exited");
             let gone = listed[0];
@@ -587,7 +598,9 @@ mod imp {
             assert!(!app.exited);
 
             // Still listed in the next sample, adding nothing.
-            let later = collector.sample(None, &mut map, &mut p).expect("sample");
+            let later = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let listed = find(&later, pid);
             assert_eq!(listed.len(), 1);
             assert!(listed[0].exit.is_some());
@@ -601,10 +614,11 @@ mod imp {
         #[test]
         fn counts_processes_that_start_and_exit_between_samples_when_elevated() {
             let mut collector = AppCpuCollector::new().expect("collector");
-            let host = Host::new();
-            let mut p = host.client();
+            let mut p = privileged_for_tests().expect("privileged calls");
             let mut map = ProcessMap::new();
-            collector.sample(None, &mut map, &mut p).expect("sample");
+            collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
             let mut held = busy_child();
             let held_pid = held.id();
             let gone = busy_child();
@@ -626,8 +640,10 @@ mod imp {
             // consumer thread without waiting, and the collector would wait for
             // it a sample longer. Windows delivers buffers at least once a second.
             std::thread::sleep(Duration::from_millis(1100));
-            let cpu = collector.sample(None, &mut map, &mut p).expect("sample");
-            let elevated = crate::collectors::elevation::is_elevated();
+            let cpu = collector
+                .sample(None, &mut map, p.as_mut())
+                .expect("sample");
+            let elevated = p.elevated();
             assert_eq!(cpu.exit_events, elevated);
             // Exited ones only: a running process may have taken over the PID of
             // the child that is gone (other tests start processes too).

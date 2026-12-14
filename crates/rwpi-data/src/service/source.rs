@@ -144,6 +144,32 @@ pub fn with_running_service<T>(
     }
 }
 
+/// With this environment variable set, tests make their privileged calls in
+/// the installed RWPI service ([`privileged_for_tests`]), so the tests that
+/// check what needs administrator rights check the service's paths, from an
+/// unelevated test process.
+pub const TEST_THROUGH_SERVICE_VARIABLE: &str = "RWPI_TEST_THROUGH_SERVICE";
+
+/// Where a test's privileged calls run: the installed service with
+/// [`TEST_THROUGH_SERVICE_VARIABLE`] set (an error if it does not answer, so a
+/// check meant for the service never passes in this process instead), else
+/// this process.
+pub fn privileged_for_tests() -> anyhow::Result<Box<dyn Privileged>> {
+    use anyhow::Context;
+    if std::env::var_os(TEST_THROUGH_SERVICE_VARIABLE).is_none() {
+        return Ok(Box::new(
+            crate::collectors::privileged::Host::new().client(),
+        ));
+    }
+    let service = connect_installed()?.with_context(|| {
+        format!("{TEST_THROUGH_SERVICE_VARIABLE} is set, but the RWPI service does not answer")
+    })?;
+    if service.other_build() {
+        tracing::warn!("the RWPI service is another build: its code is tested, not this one's");
+    }
+    Ok(Box::new(service))
+}
+
 /// What a UI learns from the installed service at startup.
 pub struct InstalledService {
     /// The service runs other code than this UI ([`ServiceClient::other_build`]).

@@ -1585,7 +1585,9 @@ Thread names and start modules are read only for the 20 busiest threads of the
 application shown in the CPU page's detail panel (`AppCpuCollector::sample`'s
 `inspect`, which the view sets; a change samples at once) and cached per thread
 instance. Unelevated, threads of other users' processes cannot be opened, and
-kernel threads (System) show no driver.
+kernel threads (System) show no driver: Windows reports their start addresses
+as 0 to an unelevated process list. Through the service, the service looks
+those addresses up in its own process list (`HostClient::start_addresses`).
 
 The detail panel inspects kernel time: kernel/user split, the activity that makes
 the kernel work for the application (context switches, page faults, I/O
@@ -1921,8 +1923,12 @@ Killing it closes its connection, and with it its handles and subscriptions.
 `rwpi-service install --user <its SID>` through the UAC prompt (`run_elevated`,
 hidden): it stops an installed service, copies `rwpi-service.exe` (from next to
 `rwpi.exe`) to `%ProgramFiles%\RWPI`, creates or updates the service (LocalSystem,
-automatic delayed start, restart after a failure), grants that user start, stop
-and query rights on it, records the user, and starts it. The UI passes its
+automatic delayed start, restart after a failure), records the user, grants
+every recorded user start, stop and query rights on it (not the latest
+only: an unelevated administrator's Administrators group is deny-only, so a
+user left out could no longer start or stop it), and starts it. A user the
+service refuses sees so in Settings › Service (`client::Refused`) and can
+add themselves with Update, with an administrator's approval. The UI passes its
 build (`--build`), and a `rwpi-service.exe` of another build refuses
 (`EXIT_OTHER_BUILD`; an older one rejects the argument), so rebuilding
 `rwpi.exe` alone cannot install a service other than its own. Update is the same;
@@ -2060,12 +2066,29 @@ buffers, client identity), `shm::tests` (read-only sharing, alignment, bounds),
 `service::tests` (calls through the service, the scan growing the section, two
 clients, a user not admitted and a server that is not the service refused),
 `source::tests` (calls carry on in the UI when the service hangs up),
-`privileged::tests` (trace shares). Checked by use: installing and updating
-from Settings, and the installed LocalSystem service serving an unelevated
-UI (pipe, sections, client identity, elevated scans). **Not checked yet**:
-removing from Settings, a UI of a user who is not an administrator, and the
-elevated paths through the service one by one (traces, exits of other users'
-processes, GPU allocations).
+`privileged::tests` (trace shares). Checked by use: installing, updating and
+removing from Settings, and the installed LocalSystem service serving an
+unelevated UI (pipe, sections, client identity, elevated scans). A UI of a
+user who is not an administrator (a temporary local account) was refused
+until that user updated the service from its Settings with an
+administrator's credentials, then served; the installing administrator
+could still stop and start it unelevated.
+
+**The elevated paths through the installed service**: with
+`RWPI_TEST_THROUGH_SERVICE` set, tests make their privileged calls in the
+installed service (`source::privileged_for_tests`; failing if it does not
+answer), so from an unelevated shell
+`RWPI_TEST_THROUGH_SERVICE=1 cargo test -p rwpi-data --lib -- privileged::live app_cpu app_network --include-ignored`
+and `cargo test -p rwpi-data --test gpu_usage` (with the variable too) check them against known
+work: process start and exit events, network traffic, disk I/O, Windows'
+energy estimates, the GPU allocation split, exits of other users' processes
+read through the service's handles (`reads_how_other_users_processes_ended`,
+ignored: waits for one), command lines and thread start modules of service
+hosts and drivers of System's threads, scans and the kernel's page
+database. `privileged::live` also compares with what the unelevated test
+process reaches itself. Measured: 102 of 102 service hosts' command lines
+(8 unelevated), drivers of 40 of 40 kernel threads (0), 20 of 337 processes
+unreadable by a scan (202), and the driver files only LocalSystem can read.
 
 ### Program icon
 
@@ -2278,10 +2301,14 @@ and per-process memory views.
     performance"), large allocations counted as one sum where each takes
     whole pages (`large_allocations_count_in_whole_pages`), and a test that
     took an exited child for gone while endpoint security held it open,
-    then sampled before its exit event arrived. Left: removing from Settings, a UI of a user who is not an
-    administrator, and the elevated paths through the service one by one
-    (traces, exits of other users' processes, GPU allocations, thread
-    drivers).
+    then sampled before its exit event arrived. Removing from Settings, a
+    UI of a user who is not an administrator and every elevated path
+    through the service are checked too (see "Tested" there); they found
+    kernel threads' drivers missing for unelevated UIs and an install
+    taking Start and Stop from earlier users, both fixed.
+  - After Update from the startup prompt, the UI moves to the service at
+    its next privileged call: on Overview there is none, so the toolbar
+    keeps showing "not the service" until a page needs privileged data.
   - Idle, the service holds ~194 MB (the shared `WorkingSetCollector`, never
     dropped) to save ~0.2 s on the next UI's first scan once 10 minutes have
     passed (see "Reuse against the time since the last scan"). Drop it when

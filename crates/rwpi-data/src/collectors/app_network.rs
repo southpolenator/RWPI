@@ -178,8 +178,8 @@ mod imp {
     mod tests {
         use super::*;
         use crate::collectors::app_cpu::AppCpuCollector;
-        use crate::collectors::privileged::Host;
         use crate::model::process_map::ProcessMap;
+        use crate::service::source::privileged_for_tests;
         use std::io::{Read, Write};
         use std::time::Instant;
 
@@ -216,25 +216,24 @@ mod imp {
         /// it checks only that no period is reported.
         #[test]
         fn period_counts_traffic_while_paused_only_when_always() {
-            let host = Host::new();
-            let mut p = host.client();
+            let mut p = privileged_for_tests().expect("privileged calls");
             let mut cpu = AppCpuCollector::new().expect("cpu");
             let mut map = ProcessMap::new();
             let mut net = AppNetworkCollector::new();
-            let reading = cpu.sample(None, &mut map, &mut p).expect("sample");
-            net.sample(&reading, &mut p).expect("network sample");
+            let reading = cpu.sample(None, &mut map, p.as_mut()).expect("sample");
+            net.sample(&reading, p.as_mut()).expect("network sample");
             if !p.elevated() {
-                assert_eq!(net.period(&reading, &mut p), None);
+                assert_eq!(net.period(&reading, p.as_mut()), None);
                 eprintln!("not elevated: no traffic over a period, as expected");
                 return;
             }
             for always in [true, false] {
-                net.set_always(always, &mut p);
-                net.reset_period(&mut p);
-                net.pause(&mut p);
+                net.set_always(always, p.as_mut());
+                net.reset_period(p.as_mut());
+                net.pause(p.as_mut());
                 loopback_traffic();
                 let wanted = if always { BYTES as u64 } else { 0 };
-                let counted = wait_for_counted(&mut cpu, &mut map, &mut net, &mut p, wanted);
+                let counted = wait_for_counted(&mut cpu, &mut map, &mut net, p.as_mut(), wanted);
                 if always {
                     assert!(counted.sent >= BYTES as u64, "{counted:?}");
                     assert!(counted.received >= BYTES as u64, "{counted:?}");
@@ -243,12 +242,13 @@ mod imp {
                 }
                 // Counted while running again, after the pause.
                 loopback_traffic();
-                let counted = wait_for_counted(&mut cpu, &mut map, &mut net, &mut p, BYTES as u64);
+                let counted =
+                    wait_for_counted(&mut cpu, &mut map, &mut net, p.as_mut(), BYTES as u64);
                 assert!(counted.sent >= BYTES as u64, "{counted:?}");
             }
-            net.reset_period(&mut p);
-            let reading = cpu.sample(None, &mut map, &mut p).expect("sample");
-            let period = net.period(&reading, &mut p).expect("period");
+            net.reset_period(p.as_mut());
+            let reading = cpu.sample(None, &mut map, p.as_mut()).expect("sample");
+            let period = net.period(&reading, p.as_mut()).expect("period");
             assert!(own(&period).sent < BYTES as u64, "cleared");
         }
 

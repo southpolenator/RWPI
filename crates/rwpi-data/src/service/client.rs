@@ -35,6 +35,19 @@ impl std::fmt::Display for CallFailed {
 
 impl std::error::Error for CallFailed {}
 
+/// The service refused the connection: it does not serve this user (it serves
+/// the users recorded when it was installed or updated, and administrators).
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the service refused the connection: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// The service is another build of RWPI: it speaks protocol `service` (`None`:
 /// a build from before the handshake told versions, which hangs up), not this
 /// build's. Updating the service from this build fixes it.
@@ -110,7 +123,7 @@ impl ServiceClient {
                 pid,
                 build,
             })),
-            Reply::Refused { reason } => bail!("the service refused the connection: {reason}"),
+            Reply::Refused { reason } => Err(Refused(reason).into()),
             other => bail!("unexpected reply to the handshake: {other:?}"),
         }
     }
