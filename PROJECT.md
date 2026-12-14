@@ -503,7 +503,9 @@ view and collector follows these rules (the current mechanism is described under
   refresh is off for the current power source. Within it, the service may do
   in the background what makes the app faster; what it does for a running UI
   is what the UI would do itself, so it counts as the app's. Measured idle
-  (release, plugged in, normal speed, no client): 0.42 ms/s. Background work
+  (release, plugged in, normal speed, no client): 0.42 ms/s; installed, an
+  hour after its last client: 0.39 ms/s over 2 minutes, with 194 MB private
+  memory, nearly all of it resident (the scanner kept between UIs). Background work
   besides the history: searching the driver files for pool tags once at the
   service's start (~1 s of CPU, `Host::prepare_kernel`), so RAM › Pools and
   Drivers get their first reading without it.
@@ -733,7 +735,8 @@ CrowdStrike's three driver files cannot be read (access denied, error 5);
 elevated and as LocalSystem they can, so with the search in the service
 their tags are searched in them too. Only the three crash-dump copies (no
 file, error 2) are never read. Elevated, the first reading's file steps took
-175 ms and 938 ms. As LocalSystem, in a scheduled task (below-normal
+175 ms and 938 ms (measured again: 354 ms and 1.34 s; later readings 24 ms
+and 36 ms; the page database 1.14 s the first time, 1.32 s after). As LocalSystem, in a scheduled task (below-normal
 priority, throttled: the service opts out of throttling), they took 677 ms
 and 2.4 s.
 Tested: `kernel::imp::tests` (tag search, executable sections, live reading:
@@ -2057,10 +2060,12 @@ buffers, client identity), `shm::tests` (read-only sharing, alignment, bounds),
 `service::tests` (calls through the service, the scan growing the section, two
 clients, a user not admitted and a server that is not the service refused),
 `source::tests` (calls carry on in the UI when the service hangs up),
-`privileged::tests` (trace shares). **Not checked yet**, and needing
-administrator rights: installing, running as a service, the pipe and sections
-between a LocalSystem service and an unelevated UI, and the elevated paths
-through the service (traces, exits of other users' processes, GPU allocations).
+`privileged::tests` (trace shares). Checked by use: installing and updating
+from Settings, and the installed LocalSystem service serving an unelevated
+UI (pipe, sections, client identity, elevated scans). **Not checked yet**:
+removing from Settings, a UI of a user who is not an administrator, and the
+elevated paths through the service one by one (traces, exits of other users'
+processes, GPU allocations).
 
 ### Program icon
 
@@ -2262,16 +2267,28 @@ and per-process memory views.
     system-wide reference (Intel PCM, or the DRAM power rail); try other sources
     (`CacheMisses` 10) and per-core-class correction factors; test on AMD.
 - **RWPI service: what is left** (see "The RWPI service"):
-  - Check, as administrator: installing and removing from Settings; the
-    service under LocalSystem with an unelevated UI (pipe label, the section
-    handed to the client, client identity, the UI's check of the server's
-    process); the elevated paths through it (process, network and disk traces,
-    exits of other users' processes, GPU allocations, thread drivers); and the
-    elevated end-to-end tests (`cargo test` as administrator).
-  - Measure the installed service (release build): CPU and memory with no
-    client, with a UI and its traces, per refresh; and confirm that opting out
-    of power throttling brings its scans to the elevated UI's time (525 ms
-    against 1110 ms here).
+  - Checked: updating from Settings (the service log shows a service of the
+    old protocol refusing the UI, then stopped and replaced), and the
+    installed LocalSystem service serving an unelevated UI of an
+    administrator (client identity, scans with `SeDebugPrivilege`, the
+    driver files searched at start in 1.24 s). The elevated tests, run as
+    administrator: all pass (`cargo test --workspace`, and the three that had
+    failed five times more). They had found the contents' hashes reused
+    when the pages could have been written (removed, see "Scan
+    performance"), large allocations counted as one sum where each takes
+    whole pages (`large_allocations_count_in_whole_pages`), and a test that
+    took an exited child for gone while endpoint security held it open,
+    then sampled before its exit event arrived. Left: removing from Settings, a UI of a user who is not an
+    administrator, and the elevated paths through the service one by one
+    (traces, exits of other users' processes, GPU allocations, thread
+    drivers).
+  - Idle, the service holds ~194 MB (the shared `WorkingSetCollector`, never
+    dropped) to save ~0.2 s on the next UI's first scan once 10 minutes have
+    passed (see "Reuse against the time since the last scan"). Drop it when
+    the last client leaves.
+  - Measure the installed service with a UI (CPU and memory per refresh),
+    and confirm that opting out of power throttling brings its scans to the
+    elevated UI's time (525 ms against 1110 ms here).
   - Limit the service to the privileges it uses
     (`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`: debug, system profile, change
     notify; to be confirmed by running with only those).
