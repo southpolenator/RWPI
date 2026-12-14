@@ -1984,7 +1984,14 @@ why the speeds are the user's to choose.
 **Running.** `rwpi-service --service` runs under the service control manager
 (`run_as_service`); stopping stops every trace session (`Host::shutdown`):
 sessions outlive a process that ends without stopping them. It logs to
-`%ProgramData%\RWPI\service.log`. Idle (no client), it waits for a connection
+`%ProgramData%\RWPI\service.log`. Its token keeps only the privileges it uses
+(`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`, set at install: debug, profile
+single process for the page database, change notify; Windows removes
+LocalSystem's others), which it logs at start. Trace sessions need
+membership of Administrators, which the token keeps, and client identity is
+read at identification level, which needs no impersonation privilege. Every
+privileged path passed through a service restricted so, and its chart
+history was sampled. Idle (no client), it waits for a connection
 and runs no trace. It opts out of power throttling at start
 (`power::run_at_full_speed`): a process without a window gets Eco QoS, and the
 first installed service scanned in 1110 ms where the UI, elevated, took 525 ms.
@@ -2321,9 +2328,6 @@ and per-process memory views.
     through the service are checked too (see "Tested" there); they found
     kernel threads' drivers missing for unelevated UIs and an install
     taking Start and Stop from earlier users, both fixed.
-  - Limit the service to the privileges it uses
-    (`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`: debug, system profile, change
-    notify; to be confirmed by running with only those).
   - Read answers in place (rkyv's archived types) where decoding shows in a
     measurement; today every answer is decoded into the `model` types.
   - Code signing, so the service could tell RWPI's UI from other programs of

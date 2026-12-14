@@ -170,6 +170,10 @@ fn run_service() -> anyhow::Result<()> {
         "serving on {PIPE_NAME} for {:?} and administrators",
         access.users
     );
+    match rwpi_data::collectors::elevation::own_privileges() {
+        Ok(privileges) => tracing::info!("privileges: {}", privileges.join(", ")),
+        Err(e) => tracing::warn!("cannot read the privileges: {e:#}"),
+    }
     let host = Host::new();
     let history = history_keeper(&host);
     prepare(&host, &history);

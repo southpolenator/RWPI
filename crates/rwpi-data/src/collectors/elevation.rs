@@ -41,6 +41,12 @@ pub fn is_elevated() -> bool {
     imp::is_elevated()
 }
 
+/// The names of the privileges in this process's token, enabled or not
+/// (the RWPI service logs them: Windows keeps only those it declares).
+pub fn own_privileges() -> anyhow::Result<Vec<String>> {
+    imp::own_privileges()
+}
+
 /// Starts this executable again, elevated, with `args` and the same working
 /// directory. Shows the UAC prompt, owned by this process's window, and blocks
 /// until it is answered, so call it off the UI thread. While the caller is the
@@ -137,13 +143,15 @@ mod imp {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
+    use windows::core::PWSTR;
     use windows::core::{w, BOOL, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE,
         HWND, LPARAM, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, LookupPrivilegeNameW, TokenElevation, TokenPrivileges,
+        TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
@@ -526,6 +534,59 @@ mod imp {
         queried.is_ok() && elevation.TokenIsElevated != 0
     }
 
+    pub fn own_privileges() -> anyhow::Result<Vec<String>> {
+        let mut token = HANDLE::default();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a valid
+        // out-pointer.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .context("OpenProcessToken")?;
+        let mut len = 0;
+        // SAFETY: asks only for the size.
+        let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut len) };
+        // u64 for TOKEN_PRIVILEGES' alignment.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `token` is open with TOKEN_QUERY; `buf` is writable for `len`
+        // bytes.
+        let queried = unsafe {
+            GetTokenInformation(
+                token,
+                TokenPrivileges,
+                Some(buf.as_mut_ptr().cast()),
+                len,
+                &mut len,
+            )
+        };
+        // SAFETY: `token` was opened above and is not used after this.
+        let _ = unsafe { CloseHandle(token) };
+        queried.context("GetTokenInformation(TokenPrivileges)")?;
+        // SAFETY: the call filled `buf` with a TOKEN_PRIVILEGES whose
+        // PrivilegeCount entries follow in the buffer.
+        let entries = unsafe {
+            let privileges = &*buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+            std::slice::from_raw_parts(
+                privileges.Privileges.as_ptr(),
+                privileges.PrivilegeCount as usize,
+            )
+        };
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut name = [0u16; 64];
+            let mut size = name.len() as u32;
+            // SAFETY: `name` is writable for `size` characters.
+            unsafe {
+                LookupPrivilegeNameW(
+                    PCWSTR::null(),
+                    &entry.Luid,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut size,
+                )
+            }
+            .context("LookupPrivilegeNameW")?;
+            names.push(String::from_utf16_lossy(&name[..size as usize]));
+        }
+        Ok(names)
+    }
+
     pub fn relaunch_elevated(args: Vec<String>) -> anyhow::Result<Relaunch> {
         let exe = std::env::current_exe().context("cannot locate the executable")?;
         let dir = std::env::current_dir().context("cannot read the working directory")?;
@@ -701,6 +762,10 @@ mod imp {
         false
     }
 
+    pub fn own_privileges() -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     pub fn relaunch_elevated(_args: Vec<String>) -> anyhow::Result<Relaunch> {
         anyhow::bail!("elevation is only supported on Windows")
     }
@@ -720,6 +785,17 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every token holds SeChangeNotifyPrivilege, elevated or not.
+    #[cfg(windows)]
+    #[test]
+    fn reads_this_process_s_privileges() {
+        let privileges = own_privileges().expect("privileges");
+        assert!(
+            privileges.iter().any(|p| p == "SeChangeNotifyPrivilege"),
+            "{privileges:?}"
+        );
+    }
 
     #[test]
     fn quotes_only_when_needed() {

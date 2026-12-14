@@ -76,12 +76,13 @@ mod imp {
         SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO,
         SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
         SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DESCRIPTIONW,
-        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-        SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
 
     use super::{install_dir, Status, DESCRIPTION, DISPLAY_NAME, PROGRAM, SERVICE_NAME};
@@ -360,8 +361,43 @@ mod imp {
             )
         }
         .context("cannot set the RWPI service's failure actions")?;
+        // Windows removes every other privilege from the service's token.
+        let mut privileges: Vec<u16> = REQUIRED_PRIVILEGES
+            .iter()
+            .flat_map(|p| p.encode_utf16().chain([0]))
+            .chain([0])
+            .collect();
+        let required = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+            pmszRequiredPrivileges: PWSTR(privileges.as_mut_ptr()),
+        };
+        // SAFETY: as above; `privileges`, a double-NUL-terminated list,
+        // outlives the call.
+        unsafe {
+            ChangeServiceConfig2W(
+                service.0,
+                SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+                Some((&raw const required).cast()),
+            )
+        }
+        .context("cannot limit the RWPI service's privileges")?;
         Ok(())
     }
+
+    /// The privileges the service keeps of LocalSystem's (`configure`):
+    /// - `SeDebugPrivilege`: opening every process (scans, command lines,
+    ///   threads, exits) and the kernel's addresses (drivers, threads);
+    /// - `SeProfileSingleProcessPrivilege`: the physical page database
+    ///   (`SystemSuperfetchInformation`);
+    /// - `SeChangeNotifyPrivilege`: Windows requires it in every list.
+    ///
+    /// Trace sessions need membership of Administrators, which LocalSystem's
+    /// token keeps, not a privilege; client identity is read at
+    /// identification level, which needs no `SeImpersonatePrivilege`.
+    const REQUIRED_PRIVILEGES: &[&str] = &[
+        "SeDebugPrivilege",
+        "SeProfileSingleProcessPrivilege",
+        "SeChangeNotifyPrivilege",
+    ];
 
     /// The service's permissions: every recorded user may start, stop and
     /// query it; the rest is Windows' default for services (SYSTEM and
