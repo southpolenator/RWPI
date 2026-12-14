@@ -175,11 +175,11 @@ pub struct ImagePages {
 )]
 pub struct BigPoolTag {
     pub tag: [u8; 4],
-    /// Bytes of large paged allocations.
+    /// Bytes of large paged allocations, each in whole pages.
     pub paged_allocated: u64,
     /// Of them, bytes in RAM.
     pub paged_resident: u64,
-    /// Bytes of large non-paged allocations (all in RAM).
+    /// Bytes of large non-paged allocations, each in whole pages (all in RAM).
     pub nonpaged_allocated: u64,
 }
 

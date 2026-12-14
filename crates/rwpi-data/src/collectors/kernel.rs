@@ -519,6 +519,36 @@ mod imp {
         (i > 0 && va < list[i - 1].1).then(|| i - 1)
     }
 
+    /// Address ranges (start, end) of allocations, with their tag.
+    type TaggedRanges = Vec<(u64, u64, [u8; 4])>;
+
+    /// Large allocations by tag, and the address ranges of the paged ones whose
+    /// address is known, sorted, to find their pages in the page database.
+    fn big_pool(big: &[BigPoolEntry]) -> (HashMap<[u8; 4], BigPoolTag>, TaggedRanges) {
+        let mut tags: HashMap<[u8; 4], BigPoolTag> = HashMap::new();
+        let mut paged: TaggedRanges = Vec::new();
+        for b in big {
+            let entry = tags.entry(b.tag).or_insert_with(|| BigPoolTag {
+                tag: b.tag,
+                ..Default::default()
+            });
+            // A large allocation takes whole pages: counted so, its pages in RAM
+            // never exceed it.
+            let pages = (b.size as u64).next_multiple_of(PAGE);
+            if b.address & 1 == 1 {
+                entry.nonpaged_allocated += pages;
+            } else {
+                entry.paged_allocated += pages;
+                let address = b.address as u64;
+                if address != 0 {
+                    paged.push((address, address + b.size as u64, b.tag));
+                }
+            }
+        }
+        paged.sort();
+        (tags, paged)
+    }
+
     /// Reads the physical page database: pages by use and list, each driver
     /// image's pages in RAM, each tag's large allocations and their pages in
     /// RAM. Needs administrator rights (`SeProfileSingleProcessPrivilege` for
@@ -544,28 +574,11 @@ mod imp {
         anyhow::ensure!(!images.is_empty(), "driver addresses are hidden");
         images.sort();
         let big: Vec<BigPoolEntry> = records(&query(BIG_POOL_INFORMATION)?);
-        let mut big_tags: HashMap<[u8; 4], BigPoolTag> = HashMap::new();
-        let mut paged_big: Vec<(u64, u64, [u8; 4])> = Vec::new();
-        for b in &big {
-            let entry = big_tags.entry(b.tag).or_insert_with(|| BigPoolTag {
-                tag: b.tag,
-                ..Default::default()
-            });
-            if b.address & 1 == 1 {
-                entry.nonpaged_allocated += b.size as u64;
-            } else {
-                entry.paged_allocated += b.size as u64;
-                let address = b.address as u64;
-                if address != 0 {
-                    paged_big.push((address, address + b.size as u64, b.tag));
-                }
-            }
-        }
+        let (big_tags, paged_big) = big_pool(&big);
         anyhow::ensure!(
             big.is_empty() || !paged_big.is_empty(),
             "large pool allocations' addresses are hidden"
         );
-        paged_big.sort();
 
         let ranges = memory_ranges()?;
         const CHUNK: usize = 64 * 1024;
@@ -863,8 +876,58 @@ mod imp {
             assert!(pages.images.len() > 50);
             assert!(pages.images.iter().any(|i| i.load_order == 0));
             for b in &pages.big_pool {
-                assert!(b.paged_resident <= b.paged_allocated.next_multiple_of(PAGE));
+                assert!(
+                    b.paged_resident <= b.paged_allocated,
+                    "{:?}: {} resident of {} allocated",
+                    String::from_utf8_lossy(&b.tag),
+                    b.paged_resident,
+                    b.paged_allocated
+                );
             }
+        }
+
+        /// Each large allocation counts in whole pages, so a tag's pages in RAM
+        /// never exceed its allocations: two of 5,000 bytes take four pages, not
+        /// the three that their 10,000 bytes rounded once would be. Non-paged
+        /// ones are told by the address's low bit, and paged ones without an
+        /// address (unelevated) have no range to look pages up in.
+        #[test]
+        fn large_allocations_count_in_whole_pages() {
+            let entry = |address: usize, size: usize, tag: &[u8; 4]| BigPoolEntry {
+                address,
+                size,
+                tag: *tag,
+            };
+            let base = 0xffff_9000_0000_0000_usize;
+            let (tags, paged) = big_pool(&[
+                entry(base + 0x10_000, 5_000, b"Two "),
+                entry(base, 5_000, b"Two "),
+                entry(base + 0x20_001, 100, b"NonP"),
+                entry(0, 8_192, b"Hide"),
+            ]);
+            let page = PAGE as usize;
+            assert_eq!(tags[b"Two "].paged_allocated, 4 * PAGE);
+            assert_eq!(tags[b"Two "].nonpaged_allocated, 0);
+            assert_eq!(tags[b"NonP"].nonpaged_allocated, PAGE);
+            assert_eq!(tags[b"NonP"].paged_allocated, 0);
+            assert_eq!(tags[b"Hide"].paged_allocated, 2 * PAGE);
+            // Sorted by address, so `find` can search them; the hidden one and
+            // the non-paged one are not there.
+            assert_eq!(
+                paged,
+                [
+                    (base as u64, (base + 5_000) as u64, *b"Two "),
+                    (
+                        (base + 0x10_000) as u64,
+                        (base + 0x10_000 + 5_000) as u64,
+                        *b"Two "
+                    ),
+                ]
+            );
+            // The second page of each, which holds the last 904 bytes, is found.
+            assert!(find(&paged, (base + page) as u64).is_some());
+            assert!(find(&paged, (base + 0x10_000 + page) as u64).is_some());
+            assert!(find(&paged, (base + 2 * page) as u64).is_none());
         }
 
         /// The cost of each step of a kernel reading in this process: wall
