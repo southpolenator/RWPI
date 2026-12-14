@@ -1569,4 +1569,34 @@ mod live {
             assert!(scan.inaccessible_processes < here.inaccessible_processes);
         }
     }
+
+    /// How long scans take where the calls run, with the UI's settings and
+    /// its refresh (5 s): the service against an elevated UI. Run it in a
+    /// release build, through the service and elevated.
+    #[test]
+    #[ignore = "measurement: six scans 5 s apart"]
+    fn measure_scan_times() {
+        let Some(mut p) = elevated() else { return };
+        let request = ScanRequest {
+            match_contents: true,
+            classify_private: true,
+            ..ScanRequest::default()
+        };
+        let mut times = Vec::new();
+        for i in 0..6 {
+            if i > 0 {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            let started = Instant::now();
+            let scan = p.scan(&request).expect("scan");
+            times.push((scan.scan_duration, started.elapsed()));
+        }
+        for (i, (scan, call)) in times.iter().enumerate() {
+            eprintln!(
+                "scan {i}: {} ms in the scanner, {} ms the call",
+                scan.as_millis(),
+                call.as_millis()
+            );
+        }
+    }
 }

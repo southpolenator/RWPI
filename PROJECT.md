@@ -1993,13 +1993,14 @@ of CPU with Eco QoS against 427–466 ms and 1.2–1.4 s otherwise (efficiency
 cores at low clocks). `rwpi-service` alone serves from a console, for
 development.
 
-**Measured** (release build, unelevated; the elevated service is not measured
-yet), Applications › Summary refreshing every 5 s, ~210 applications, 60 s:
+**Measured** (release build, unelevated UI), Applications › Summary refreshing
+every 5 s, ~210 applications, 60 s:
 
 | | Service CPU | UI CPU | Memory (private) |
 |---|---|---|---|
 | UI alone | – | 255–260 ms/s | UI 133 MB |
 | UI with the service (console mode) | 271–277 ms/s | 20–25 ms/s | UI 78 MB, service 68–72 MB |
+| UI with the installed service (LocalSystem, elevated scans, throttling off) | 218–237 ms/s, 229 on average | 37 ms/s | UI 93–94 MB, service 134–173 MB |
 
 The difference in total is Windows' power throttling of a process without a
 window, not the transfer: the earlier helper, measured with throttling turned
@@ -2007,7 +2008,14 @@ off, used as much CPU as the UI alone (244–247 ms/s with the UI's ~27 ms/s),
 and its scans took ~313 ms instead of ~370 ms. Throttled work runs on efficiency
 cores at lower clocks: more CPU time, probably less energy (not measured).
 The installed service was throttled harder (Eco QoS, twice the scan time; see
-"Running"), so the service now opts out.
+"Running"), so the service now opts out. With it, the installed service
+scans as fast as an elevated process (`privileged::live::measure_scan_times`,
+ignored, release, six scans 5 s apart with the UI's settings): 379–423 ms
+through the service, 381–514 ms elevated in-process (514 ms the first, cold),
+against 1110 ms before it opted out. The service's CPU is read from PDH
+(`\Process(rwpi-service)\% Processor Time`): an unelevated process cannot
+read a LocalSystem process's times. It reads every process (~340 against
+~165 unelevated) and still uses less CPU than the throttled console service.
 
 **Transport and encoding compared** before choosing (release build, unelevated):
 
@@ -2313,9 +2321,6 @@ and per-process memory views.
     through the service are checked too (see "Tested" there); they found
     kernel threads' drivers missing for unelevated UIs and an install
     taking Start and Stop from earlier users, both fixed.
-  - Measure the installed service with a UI (CPU and memory per refresh),
-    and confirm that opting out of power throttling brings its scans to the
-    elevated UI's time (525 ms against 1110 ms here).
   - Limit the service to the privileges it uses
     (`SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`: debug, system profile, change
     notify; to be confirmed by running with only those).
