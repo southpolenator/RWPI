@@ -1881,7 +1881,11 @@ After the hello, the client sends one `Call` at a time over the pipe; the servic
 `Answer` into the client's shared section and announces it with a short reply
 over the pipe (`Answer { len }`, or `Failed`), so a dead peer is noticed at once
 and the section needs no signalling of its own. Answers are decoded into the
-`model` types (reading them in place, without decoding, is possible later).
+`model` types. Reading them in place (rkyv's archived types) was left out on
+purpose: measured with the installed service, a scan call took ~460 ms, of
+which the scan ~390 ms and the attribution ~45 ms, and moving and decoding
+its answer ~0.4–1 ms, under 1 % of a refresh, against rewriting the
+collectors for the archived types.
 
 **Transport.**
 
@@ -2328,7 +2332,5 @@ and per-process memory views.
     through the service are checked too (see "Tested" there); they found
     kernel threads' drivers missing for unelevated UIs and an install
     taking Start and Stop from earlier users, both fixed.
-  - Read answers in place (rkyv's archived types) where decoding shows in a
-    measurement; today every answer is decoded into the `model` types.
   - Code signing, so the service could tell RWPI's UI from other programs of
     the same user.
