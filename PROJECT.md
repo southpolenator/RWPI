@@ -1845,8 +1845,10 @@ transfer always comes on top of the reading, see the measurements below).
 - **`Source`** (`service/source.rs`) is the UI's `Privileged`: the installed
   service if it runs (or starts: its installer may start it), else a `HostClient`
   in the UI's process. If the service goes away, the calls carry on there; after
-  Settings installs or starts it, `SourceHandle::reconnect` has the next call try
-  it. A switch changes `Privileged::generation`, and `TraceUse` and
+  Settings or the startup prompt installs, updates or starts it,
+  `SourceHandle::reconnect` has the next call (a pass is asked for at once)
+  drop any connection it has, which is to the service the installer
+  replaced, and connect again. A switch changes `Privileged::generation`, and `TraceUse` and
   `ExitTracker` start their traces and open their processes again in the new
   place (processes that exited during the switch are not counted). A call the
   service answers as failed (`CallFailed`) is not a switch. `Origin` tells the
@@ -2311,9 +2313,6 @@ and per-process memory views.
     through the service are checked too (see "Tested" there); they found
     kernel threads' drivers missing for unelevated UIs and an install
     taking Start and Stop from earlier users, both fixed.
-  - After Update from the startup prompt, the UI moves to the service at
-    its next privileged call: on Overview there is none, so the toolbar
-    keeps showing "not the service" until a page needs privileged data.
   - Measure the installed service with a UI (CPU and memory per refresh),
     and confirm that opting out of power throttling brings its scans to the
     elevated UI's time (525 ms against 1110 ms here).

@@ -11,7 +11,7 @@ use gpui::{
 use super::settings::{button, Dismissed, ServiceAction};
 use crate::{
     components::widgets::{heading, muted},
-    provider::{DataProvider, OtherBuild},
+    provider::{DataProvider, OtherBuild, ServiceCheck},
     theme,
 };
 
@@ -59,6 +59,7 @@ impl ServiceUpdatePrompt {
                 match result {
                     Ok(Some(_)) => {
                         DataProvider::global(cx).apps.read(cx).reconnect_service();
+                        ServiceCheck::updated(cx);
                         cx.emit(Dismissed);
                     }
                     Ok(None) => this.outcome = Some("Cancelled.".into()),

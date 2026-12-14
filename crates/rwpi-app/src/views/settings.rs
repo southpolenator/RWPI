@@ -21,7 +21,7 @@ use crate::{
         scrollbar::{scroll_y, ScrollState},
         widgets::{heading, muted},
     },
-    provider::{DataProvider, Present},
+    provider::{DataProvider, Present, ServiceCheck},
     settings::{Choice, Settings},
     theme,
 };
@@ -415,6 +415,9 @@ impl SettingsDialog {
             let result = cx.background_spawn(async move { action.run() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
+                if matches!((action, &result), (ServiceAction::Install, Ok(Some(_)))) {
+                    ServiceCheck::updated(cx);
+                }
                 this.outcome = Some(match result {
                     Ok(Some(done)) => done.to_string(),
                     Ok(None) => format!("{label}: cancelled."),

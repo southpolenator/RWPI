@@ -100,12 +100,16 @@ impl SourceHandle {
     }
 }
 
+/// Connects to the service: [`connect_installed`], or a test's.
+type Connector = Box<dyn Fn() -> anyhow::Result<Option<ServiceClient>> + Send>;
+
 /// The calls, in the service or here.
 pub struct Source {
     service: Option<ServiceClient>,
     local: HostClient,
     shared: Arc<Shared>,
     generation: u64,
+    connector: Connector,
 }
 
 /// Connects to the installed service (starting it if it is stopped; its
@@ -206,6 +210,7 @@ impl Source {
             local,
             shared: handle.shared.clone(),
             generation: 0,
+            connector: Box::new(connect_installed),
         };
         source.set_origin(Origin::Local {
             elevated: source.local.elevated(),
@@ -223,7 +228,7 @@ impl Source {
     }
 
     fn connect(&mut self) {
-        match connect_installed() {
+        match (self.connector)() {
             Ok(Some(service)) => {
                 tracing::info!(
                     "per-application data from the RWPI service (process {}, {})",
@@ -258,7 +263,15 @@ impl Source {
         &mut self,
         f: impl Fn(&mut dyn Privileged) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        if self.shared.reconnect.swap(false, Ordering::SeqCst) && self.service.is_none() {
+        if self.shared.reconnect.swap(false, Ordering::SeqCst) {
+            // The service was installed, updated or started: a connection from
+            // before is to the one it replaced (its pipe closed, or about to).
+            if self.service.take().is_some() {
+                self.generation += 1;
+                self.set_origin(Origin::Local {
+                    elevated: self.local.elevated(),
+                });
+            }
             self.connect();
         }
         if let Some(service) = &mut self.service {
@@ -390,6 +403,7 @@ mod tests {
             local: Host::new().client(),
             shared: shared.clone(),
             generation: 1,
+            connector: Box::new(|| Ok(None)),
         };
         let handle = SourceHandle { shared };
         assert!(source.elevated(), "the service's rights");
@@ -403,5 +417,80 @@ mod tests {
         service.join().expect("service thread");
         assert_eq!(source.generation(), 2, "handles and traces start again");
         assert!(matches!(handle.origin(), Origin::Local { .. }));
+    }
+
+    /// After an update the UI may still hold a connection to the service the
+    /// installer replaced: asking to reconnect drops it and connects to the
+    /// new one, rather than being used up by the old connection (which then
+    /// failed, and the calls stayed here).
+    #[test]
+    fn reconnecting_moves_to_the_new_service_from_an_open_connection() {
+        use crate::collectors::pipe::current_user;
+        use crate::service::history::{Background, BackgroundSpeed, HistoryKeeper};
+        use crate::service::server::{serve, Access};
+        let serve_on = |name: String| {
+            let listener = Listener::create(&name).expect("create the pipe");
+            let access = Access {
+                users: vec![current_user().expect("user")],
+                administrators: false,
+            };
+            std::thread::spawn(move || {
+                serve(
+                    listener,
+                    access,
+                    Host::new(),
+                    Arc::new(HistoryKeeper::new()),
+                )
+            });
+            name
+        };
+        let id = std::process::id();
+        let old = serve_on(format!(r"\\.\pipe\RWPI-test-source-old-{id}"));
+        let new = serve_on(format!(r"\\.\pipe\RWPI-test-source-new-{id}"));
+        // The new one is told apart by its background speeds.
+        let high = Background {
+            plugged: BackgroundSpeed::High,
+            battery: BackgroundSpeed::High,
+        };
+        ServiceClient::connect(&new, None)
+            .expect("connect")
+            .expect("served")
+            .set_background(high)
+            .expect("set");
+        let target = Arc::new(Mutex::new(old));
+        let handle = SourceHandle::new();
+        let mut source = Source::start(Host::new().client(), &handle);
+        let connects_to = target.clone();
+        source.connector = Box::new(move || {
+            let name = connects_to.lock().expect("lock").clone();
+            ServiceClient::connect(&name, None)
+        });
+        source.connect();
+        let me = ProcessId {
+            pid: std::process::id(),
+            create_time: 0,
+        };
+        source
+            .open_processes(&[me])
+            .expect("through the old service");
+        let generation = source.generation();
+
+        *target.lock().expect("lock") = new;
+        handle.reconnect();
+        source
+            .open_processes(&[me])
+            .expect("through the new service");
+        assert!(
+            source.generation() > generation,
+            "handles and traces start again"
+        );
+        assert!(matches!(handle.origin(), Origin::Service { .. }));
+        let service = source.service.as_mut().expect("connected");
+        assert_eq!(
+            service.background().expect("speeds"),
+            high,
+            "the new service"
+        );
+        service.set_background(Background::OFF).expect("switch off");
     }
 }

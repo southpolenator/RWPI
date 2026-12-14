@@ -61,6 +61,18 @@ pub struct ServiceCheck {
     pub other_build: Option<OtherBuild>,
 }
 
+impl ServiceCheck {
+    /// The service was just installed or updated from this build: it is this
+    /// build now.
+    pub fn updated(cx: &mut gpui::App) {
+        let check = DataProvider::global(cx).service.clone();
+        check.update(cx, |check, cx| {
+            check.other_build = None;
+            cx.notify();
+        });
+    }
+}
+
 /// How the installed service differs from this build of RWPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtherBuild {
