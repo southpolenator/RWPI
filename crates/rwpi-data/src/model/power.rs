@@ -572,8 +572,9 @@ pub struct EnergyCycle {
     pub records: Vec<EnergyRecord>,
 }
 
-/// E3's energy over every application and component, as average power.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// E3's energy by component, as average power (W): of every application, or
+/// of one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnergyComponents {
     pub cpu: f64,
     pub gpu: f64,
@@ -584,6 +585,40 @@ pub struct EnergyComponents {
     pub npu: f64,
     pub loss: f64,
     pub other: f64,
+}
+
+impl EnergyComponents {
+    /// Every component together.
+    pub fn total(&self) -> f64 {
+        self.cpu
+            + self.gpu
+            + self.display
+            + self.disk
+            + self.network
+            + self.mbb
+            + self.npu
+            + self.loss
+            + self.other
+    }
+
+    /// Mobile broadband, losses and other: what E3 reports beyond the
+    /// components it names on their own.
+    pub fn rest(&self) -> f64 {
+        self.mbb + self.loss + self.other
+    }
+
+    /// Adds `share` of `other`.
+    pub fn add_share(&mut self, other: &EnergyComponents, share: f64) {
+        self.cpu += other.cpu * share;
+        self.gpu += other.gpu * share;
+        self.display += other.display * share;
+        self.disk += other.disk * share;
+        self.network += other.network * share;
+        self.mbb += other.mbb * share;
+        self.npu += other.npu * share;
+        self.loss += other.loss * share;
+        self.other += other.other * share;
+    }
 }
 
 impl EnergyCycle {
@@ -601,6 +636,11 @@ impl EnergyCycle {
         for record in self.records.iter().filter(|r| !r.is_rail()) {
             sum.add(record);
         }
+        self.power_of(&sum)
+    }
+
+    /// `record`'s energy by component, as average power over the interval.
+    pub fn power_of(&self, sum: &EnergyRecord) -> EnergyComponents {
         EnergyComponents {
             cpu: self.watts(sum.cpu),
             gpu: self.watts(sum.gpu),

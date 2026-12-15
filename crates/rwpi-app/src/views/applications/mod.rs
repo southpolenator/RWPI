@@ -1,7 +1,7 @@
 //! Applications: what each application, service, Windows component and kernel
-//! group uses. Seven pages share the table, kind and name filters, expanded
+//! group uses. Eight pages share the table, kind and name filters, expanded
 //! rows and selection: Summary (RAM freed if closed, CPU, network, disk, GPU,
-//! NPU, power), CPU, Memory, Network, Disk, GPU and NPU.
+//! NPU, power), CPU, Memory, Network, Disk, GPU, NPU and Power.
 //!
 //! Layout: a header
 //! with the page tabs and when the data is from, then the filters and the
@@ -11,6 +11,7 @@
 mod cpu;
 mod disk;
 mod disk_period;
+mod energy;
 mod gpu;
 mod gpu_period;
 mod memory;
@@ -113,10 +114,12 @@ pub enum Page {
     Disk,
     Gpu,
     Npu,
+    /// Windows' energy estimate per application, by component (elevated).
+    Power,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::Summary,
         Page::Cpu,
         Page::Memory,
@@ -124,6 +127,7 @@ impl Page {
         Page::Disk,
         Page::Gpu,
         Page::Npu,
+        Page::Power,
     ];
 
     fn label(self) -> &'static str {
@@ -135,7 +139,15 @@ impl Page {
             Page::Disk => "Disk",
             Page::Gpu => "GPU",
             Page::Npu => "NPU",
+            Page::Power => "Power",
         }
+    }
+
+    /// Shows use over time, so follows the Period choice: Memory shows a
+    /// state (the latest scan), Power Windows' latest estimate, which covers
+    /// the minute before it.
+    fn has_period(self) -> bool {
+        !matches!(self, Page::Memory | Page::Power)
     }
 
     /// The pages this machine has: GPU and NPU only with the hardware.
@@ -245,6 +257,15 @@ enum Column {
     DeviceMemory,
     /// NPU running time over a period.
     NpuTime,
+    /// Components of Windows' energy estimate (W).
+    PowerCpu,
+    PowerGpu,
+    PowerDisplay,
+    PowerDisk,
+    PowerNetwork,
+    PowerNpu,
+    /// Mobile broadband, losses and other.
+    PowerOther,
 }
 
 /// Order of the applications table.
@@ -693,6 +714,14 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
             period: since_clear,
             ..Parts::default()
         },
+        // The latest estimate whatever the period, shared out by the CPU
+        // sample's processes and processor time; unelevated there is nothing
+        // to share out.
+        Some(Page::Power) => Parts {
+            cpu: elevated,
+            energy: elevated,
+            ..Parts::default()
+        },
         None => Parts::default(),
     }
 }
@@ -773,7 +802,7 @@ pub struct ApplicationsView {
     mode: SharedMode,
     breakdown: Breakdown,
     /// Per page, in `Page` order.
-    sorts: [Sort; 7],
+    sorts: [Sort; 8],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -911,6 +940,7 @@ impl ApplicationsView {
                 }),
                 Sort::by(Column::Gpu),
                 Sort::by(Column::Npu),
+                Sort::by(Column::Power),
             ],
             period: Period::LastRefresh,
             data,
@@ -1363,7 +1393,7 @@ impl ApplicationsView {
                 d.child(summary::controls(self, compact, cx))
             })
             // One period for every page showing use over time.
-            .when(self.page != Page::Memory, |d| {
+            .when(self.page.has_period(), |d| {
                 d.child(period::controls(self, cx))
             })
             .when(self.page == Page::Memory, |d| {
@@ -1396,6 +1426,7 @@ impl ApplicationsView {
             (Page::Gpu, true) => gpu_period::row(self, i, row, cx),
             (Page::Npu, false) => npu::row(self, i, row, cx),
             (Page::Npu, true) => npu_period::row(self, i, row, cx),
+            (Page::Power, _) => energy::row(self, i, row, cx),
         }
     }
 
@@ -1414,10 +1445,10 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// The shown page shows use since the period started (every page but Memory
-    /// follows the one Period choice).
+    /// The shown page shows use since the period started (every page with a
+    /// period follows the one Period choice).
     fn since_clear(&self) -> bool {
-        self.period == Period::SinceClear && self.page != Page::Memory
+        self.period == Period::SinceClear && self.page.has_period()
     }
 
     /// The table's columns: the frozen name, the page's own and, on pages with
@@ -1614,6 +1645,10 @@ impl Render for ApplicationsView {
             let unavailable = network_period::unavailable(self, cx).into_any_element();
             return root.child(frame.child(notice_body(unavailable)));
         }
+        if self.page == Page::Power && !self.elevated {
+            let unavailable = energy::unavailable(self, cx).into_any_element();
+            return root.child(frame.child(notice_body(unavailable)));
+        }
         let sort = self.sort();
         let selected = self.selected.as_deref();
         let rows = match (self.page, since_clear) {
@@ -1630,6 +1665,7 @@ impl Render for ApplicationsView {
             (Page::Gpu, true) => gpu_period::rows(self, sort, selected),
             (Page::Npu, false) => npu::rows(self, sort, selected),
             (Page::Npu, true) => npu_period::rows(self, sort, selected),
+            (Page::Power, _) => energy::rows(self, sort, selected),
         };
         let Some(Rows { rows, selected }) = rows else {
             return root.child(
@@ -1643,6 +1679,8 @@ impl Render for ApplicationsView {
                         }
                         (Page::Gpu, false) => "Measuring GPU use…",
                         (Page::Npu, false) => "Measuring NPU use…",
+                        (Page::Power, _) if self.cpu.is_some() => energy::WAITING,
+                        (Page::Power, _) => "Measuring processor use…",
                     })
                     .into_any_element(),
                 )),
@@ -1704,6 +1742,11 @@ impl Render for ApplicationsView {
             (Page::Gpu, true) => (gpu_period::status(self), gpu_period::columns(), true),
             (Page::Npu, false) => (npu::status(self), npu::columns(), false),
             (Page::Npu, true) => (npu_period::status(self), npu_period::columns(), false),
+            (Page::Power, _) => (
+                energy::status(self, cx),
+                energy::columns(self.present.npu),
+                true,
+            ),
         };
         let detail = selected.and_then(|key| match (self.page, since_clear) {
             (Page::Summary, false) => summary::detail(self, &key, cx),
@@ -1719,6 +1762,7 @@ impl Render for ApplicationsView {
             (Page::Npu, false) => npu::detail(self, &key),
             (Page::Npu, true) => npu_period::detail(self, &key),
             (Page::Disk, true) => disk_period::detail(self, &key),
+            (Page::Power, _) => energy::detail(self, &key),
         });
 
         let table_columns = self.table_columns(&columns, bar);
@@ -2319,7 +2363,9 @@ mod tests {
                 Page::Cpu,
                 Page::Memory,
                 Page::Network,
-                Page::Disk
+                Page::Disk,
+                // Windows' software estimate, on every machine.
+                Page::Power,
             ]
         );
         assert_eq!(Page::shown(present(true, true)), Page::ALL);
@@ -2451,6 +2497,31 @@ mod tests {
         assert_eq!(device_memory_label(false, true, false), None);
         // A discrete GPU's memory is not RAM.
         assert_eq!(device_memory_label(true, false, false), None);
+    }
+
+    #[test]
+    fn the_power_page_takes_the_latest_estimate_whatever_the_period() {
+        let none = Present {
+            gpu: false,
+            npu: false,
+            bluetooth: false,
+            power: false,
+        };
+        let elevated = Parts {
+            cpu: true,
+            energy: true,
+            ..Parts::default()
+        };
+        for period in [Period::LastRefresh, Period::SinceClear] {
+            assert_eq!(needs(Some(Page::Power), period, true, none), elevated);
+            // Unelevated there is no estimate to share out.
+            assert_eq!(
+                needs(Some(Page::Power), period, false, none),
+                Parts::default()
+            );
+        }
+        assert!(!Page::Power.has_period() && !Page::Memory.has_period());
+        assert!(Page::shown(none).contains(&Page::Power));
     }
 
     #[test]

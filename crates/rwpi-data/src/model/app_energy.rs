@@ -22,16 +22,16 @@
 use std::collections::HashMap;
 
 use crate::model::apps::ProcessInfo;
-use crate::model::power::{EnergyCycle, EnergyRecord};
+use crate::model::power::{EnergyComponents, EnergyCycle};
 use crate::model::process_map::ProcessId;
 
 /// Each process's share of an energy estimate, as average power over the
 /// interval the estimate covers.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppsEnergy {
-    /// Watts per process instance; processes the estimate does not name are
-    /// missing.
-    pub processes: HashMap<ProcessId, f64>,
+    /// Power by component per process instance; processes the estimate does
+    /// not name are missing.
+    pub processes: HashMap<ProcessId, EnergyComponents>,
     /// Watts of the applications no process is known for (exited since, or
     /// interrupts).
     pub unmatched: f64,
@@ -42,13 +42,26 @@ pub struct AppsEnergy {
 }
 
 impl AppsEnergy {
-    /// The power of `processes` together; `None` when the estimate names none
-    /// of them.
-    pub fn of(&self, processes: impl IntoIterator<Item = ProcessId>) -> Option<f64> {
+    /// The power of `processes` together by component; `None` when the
+    /// estimate names none of them.
+    pub fn components_of(
+        &self,
+        processes: impl IntoIterator<Item = ProcessId>,
+    ) -> Option<EnergyComponents> {
         processes
             .into_iter()
             .filter_map(|id| self.processes.get(&id))
-            .fold(None, |sum, watts| Some(sum.unwrap_or(0.) + watts))
+            .fold(None, |sum, c| {
+                let mut sum = sum.unwrap_or_default();
+                sum.add_share(c, 1.);
+                Some(sum)
+            })
+    }
+
+    /// The power of `processes` together; `None` when the estimate names none
+    /// of them.
+    pub fn of(&self, processes: impl IntoIterator<Item = ProcessId>) -> Option<f64> {
+        self.components_of(processes).map(|c| c.total())
     }
 }
 
@@ -117,20 +130,13 @@ pub fn split_energy(
             None => by_name.entry(lower(&p.info.name)).or_default().push(i),
         }
     }
-    let watts = |record: &EnergyRecord| {
-        if cycle.duration_ms == 0 {
-            0.
-        } else {
-            // Millijoules per millisecond.
-            record.total() as f64 / cycle.duration_ms as f64
-        }
-    };
     let mut energy = AppsEnergy {
         duration_ms: cycle.duration_ms,
         ..AppsEnergy::default()
     };
     for record in cycle.records.iter().filter(|r| !r.is_rail()) {
-        let watts = watts(record);
+        let power = cycle.power_of(record);
+        let watts = power.total();
         if watts <= 0. {
             continue;
         }
@@ -172,10 +178,11 @@ pub fn split_energy(
             } else {
                 1. / candidates.len() as f64
             };
-            *energy
+            energy
                 .processes
                 .entry(ProcessId::of(processes[i].info))
-                .or_default() += watts * share;
+                .or_default()
+                .add_share(&power, share);
         }
     }
     energy
@@ -226,6 +233,7 @@ fn narrow_to_service(
 mod tests {
     use super::*;
     use crate::model::apps::Service;
+    use crate::model::power::EnergyRecord;
 
     fn info(pid: u32, name: &str, path: Option<&str>) -> ProcessInfo {
         ProcessInfo {
@@ -338,7 +346,12 @@ mod tests {
             ],
         };
         let energy = split_energy(&cycle, &processes, to_dos);
-        let watts = |info: &ProcessInfo| energy.processes.get(&ProcessId::of(info)).copied();
+        let watts = |info: &ProcessInfo| {
+            energy
+                .processes
+                .get(&ProcessId::of(info))
+                .map(EnergyComponents::total)
+        };
         let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
         assert!(near(watts(&bth), 0.1), "by the service it runs");
         assert!(near(watts(&rpc), 0.2), "by the group on its command line");
@@ -388,7 +401,49 @@ mod tests {
             records: vec![record(r"\Device\HarddiskVolume3\a.exe", 1000)],
         };
         let energy = split_energy(&cycle, &processes, to_dos);
-        assert_eq!(energy.processes[&ProcessId::of(&a)], 0.5);
-        assert_eq!(energy.processes[&ProcessId::of(&b)], 0.5);
+        assert_eq!(energy.processes[&ProcessId::of(&a)].total(), 0.5);
+        assert_eq!(energy.processes[&ProcessId::of(&b)].total(), 0.5);
+    }
+
+    #[test]
+    fn components_are_kept_per_process_and_add_up_per_application() {
+        let a = info(1, "a.exe", Some(r"C:\a.exe"));
+        let b = info(2, "a.exe", Some(r"C:\a.exe"));
+        let processes = [
+            EnergyProcess {
+                info: &a,
+                weight: 3.,
+            },
+            EnergyProcess {
+                info: &b,
+                weight: 1.,
+            },
+        ];
+        let cycle = EnergyCycle {
+            duration_ms: 2000,
+            records: vec![EnergyRecord {
+                app: r"\Device\HarddiskVolume3\a.exe".into(),
+                cpu: 4000,
+                gpu: 800,
+                display: 2000,
+                network: 400,
+                loss: 200,
+                ..EnergyRecord::default()
+            }],
+        };
+        let energy = split_energy(&cycle, &processes, to_dos);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // 2 W of CPU, 0.4 W GPU, 1 W display, 0.2 W network, 0.1 W losses,
+        // shared 3 : 1.
+        let pa = energy.processes[&ProcessId::of(&a)];
+        assert!(near(pa.cpu, 1.5) && near(pa.display, 0.75), "{pa:?}");
+        assert!(near(pa.gpu, 0.3) && near(pa.network, 0.15), "{pa:?}");
+        assert!(near(pa.rest(), 0.075), "{pa:?}");
+        let both = energy
+            .components_of([ProcessId::of(&a), ProcessId::of(&b)])
+            .expect("named");
+        assert!(near(both.cpu, 2.) && near(both.display, 1.), "{both:?}");
+        assert!(near(both.total(), 3.7), "{both:?}");
+        assert!(near(energy.total, 3.7));
     }
 }

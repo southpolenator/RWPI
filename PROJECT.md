@@ -16,7 +16,7 @@ crates/
     build.rs              the build's identity (`RWPI_BUILD`, `protocol::BUILD`): a hash of the code the service runs
     src/model/            platform-independent data model (no Windows calls)
       app_cpu.rs          per-application CPU use from two process-list readings
-      app_energy.rs       Windows' energy estimate per process: E3's application names matched to processes (AppsEnergy, split_energy)
+      app_energy.rs       Windows' energy estimate per process: E3's application names matched to processes, by component (AppsEnergy, split_energy)
       apps.rs             grouping of processes into apps, services, Windows components, kernel
       attribution.rs      fair attribution of shared pages to processes / applications
       bluetooth.rs        Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
@@ -99,7 +99,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu and npu pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -189,8 +189,9 @@ CPU tab's total load are the same readings.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers. The app opens on
   Overview (an elevated restart on the screen it was restarted from). Applications
-  has seven views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
-  network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU and NPU; the other areas
+  has eight views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
+  network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU, NPU
+  and Power (Windows' energy estimate by component, elevated; on every machine: it is software); the other areas
   are single pages. Applications' pages are tabs at the top of the page
   (gpui-component's `TabBar`; those that do not fit go into its menu). RAM's
   pages are the same tabs, drawn by `RootView` above the page
@@ -198,7 +199,8 @@ CPU tab's total load are the same readings.
   drivers box links to Pools and Drivers (`OpenPools`, `OpenDrivers`). Summary, CPU,
   Network, Disk, GPU and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
   place on each; Memory has none (RAM in use is a state, not a use over time, so
-  Summary's RAM column is the latest scan in both). Summary's "Values" switch
+  Summary's RAM column is the latest scan in both), nor has Power (Windows'
+  latest estimate, which covers the minute before it; `Page::has_period`). Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
   the unit in the column header) or as percentages (of the RAM Windows can use,
   `system::usable_memory`, and of all logical processors). No application is
@@ -1284,7 +1286,23 @@ application's processes (started since, or too little to list). Measured on
 the development machine: 213 applications got a figure; of 11.8 W estimated,
 3.8 W matched no running process: interrupts (0.9 W, no process's) and
 programs that had exited (compilers of a build, 2.4 W). Tested:
-`app_energy::tests` (every kind of name, sharing by processor time).
+`app_energy::tests` (every kind of name, sharing by processor time,
+components kept per process).
+
+**Applications › Power** (`views/applications/energy.rs`) lists the
+applications of the CPU sample with the latest estimate's power by component:
+CPU, GPU, display, disk, network, NPU (only with an NPU) and other (mobile
+broadband, losses, other), a bar of them, and in the detail panel the share
+of the whole estimate and the processes. A record shared between processes
+is shared component by component, by processor time as above. It demands the
+CPU sample and `AppPart::Energy` at the Applications refresh, elevated (or
+through the service) only; unelevated the page says what it needs, with the
+restart link. No "Since clear": each estimate covers only the minute before
+it. Seen on the development machine: the editor in front carried the
+display (~0.7–0.8 W); right after a build, most of the estimate (6–8 W of
+9–11 W) was `rustc.exe`, which had exited, so it is in the footer's "of no
+running process", not in a row. Tested: `energy::tests` (columns, sorting),
+`applications::tests::the_power_page_takes_the_latest_estimate_whatever_the_period`.
 
 Rates are computed between readings as for the other charts: over a fresh
 200 ms span the first time or after more than 30 s.
@@ -2201,7 +2219,7 @@ page in Settings can install the matching build.
 
 Implemented: workspace structure, console/logging behaviour, toolbar navigation,
 Overview (every device at a glance, System page), CPU, RAM (System, Pools, Drivers), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
-CPU, Memory, Network, Disk, GPU, NPU) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
+CPU, Memory, Network, Disk, GPU, NPU, Power) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
 and per-process memory views.
 
 ### To do
@@ -2256,7 +2274,8 @@ and per-process memory views.
     `AttributedCycles` grew by ~2.8 G cycles, probably kernel work done for the
     process. Plan: each application's share of the cores' power (PP0) by its
     cycles, weighted per core class and level, with the weights fitted against
-    PP0 over samples; then an Applications › Power page and a Summary column.
+    PP0 over samples, as a measured alternative to Windows' estimate on
+    Applications › Power and Summary's Power column (which E3 now fills).
   - **Rails against load** (probe, AC, desktop in use): idle PKG ~11–14 W, PP0
     ~6–9 W; one busy thread on a P-core +2.5 W PP0, on an E-core or with
     EcoQoS no visible change against background noise; all 8 logical
@@ -2287,8 +2306,8 @@ and per-process memory views.
       same gap. SRUM (`powercfg /srumutil`, elevated) keeps the same per
       application, hourly. Now read by the Power view (see "Power data
       sources") and matched to RWPI's applications for Summary's Power
-      column (see there); left: an Applications › Power page with the
-      components per application.
+      column and Applications › Power, with the components per application
+      (see there).
     - **Intel Innovation Platform Framework** (`ipfsvc`, DTT) has primitives
       `GET_INSTANTANEOUS_POWER`, `GET_PLATFORM_REST_OF_POWER`,
       `GET_BATTERY_STATUS`, `GET_ADAPTER_POWER_RATING`, `GET_RAPL_ENERGY`,

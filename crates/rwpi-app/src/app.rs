@@ -307,6 +307,7 @@ impl Area {
                 Screen::ApplicationsDisk,
                 Screen::ApplicationsGpu,
                 Screen::ApplicationsNpu,
+                Screen::ApplicationsPower,
             ],
         }
     }
@@ -360,6 +361,7 @@ enum Screen {
     ApplicationsDisk,
     ApplicationsGpu,
     ApplicationsNpu,
+    ApplicationsPower,
 }
 
 impl Screen {
@@ -380,7 +382,8 @@ impl Screen {
             | Screen::ApplicationsNetwork
             | Screen::ApplicationsDisk
             | Screen::ApplicationsGpu
-            | Screen::ApplicationsNpu => Area::Applications,
+            | Screen::ApplicationsNpu
+            | Screen::ApplicationsPower => Area::Applications,
         }
     }
 
@@ -394,6 +397,7 @@ impl Screen {
             Screen::ApplicationsDisk => Some(Page::Disk),
             Screen::ApplicationsGpu => Some(Page::Gpu),
             Screen::ApplicationsNpu => Some(Page::Npu),
+            Screen::ApplicationsPower => Some(Page::Power),
             Screen::Overview
             | Screen::Cpu
             | Screen::Memory
@@ -417,10 +421,11 @@ impl Screen {
             Page::Disk => Screen::ApplicationsDisk,
             Page::Gpu => Screen::ApplicationsGpu,
             Page::Npu => Screen::ApplicationsNpu,
+            Page::Power => Screen::ApplicationsPower,
         }
     }
 
-    const ALL: [Screen; 18] = [
+    const ALL: [Screen; 19] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
@@ -439,6 +444,7 @@ impl Screen {
         Screen::ApplicationsDisk,
         Screen::ApplicationsGpu,
         Screen::ApplicationsNpu,
+        Screen::ApplicationsPower,
     ];
 
     /// Identifier on the command line of an elevated restart.
@@ -462,6 +468,7 @@ impl Screen {
             Screen::ApplicationsDisk => "applications-disk",
             Screen::ApplicationsGpu => "applications-gpu",
             Screen::ApplicationsNpu => "applications-npu",
+            Screen::ApplicationsPower => "applications-power",
         }
     }
 
@@ -707,7 +714,8 @@ impl RootView {
             | Screen::ApplicationsNetwork
             | Screen::ApplicationsDisk
             | Screen::ApplicationsGpu
-            | Screen::ApplicationsNpu => self.applications.clone().into_any_element(),
+            | Screen::ApplicationsNpu
+            | Screen::ApplicationsPower => self.applications.clone().into_any_element(),
         }
     }
 
@@ -1015,7 +1023,8 @@ impl RootView {
                 | Screen::ApplicationsNetwork
                 | Screen::ApplicationsDisk
                 | Screen::ApplicationsGpu
-                | Screen::ApplicationsNpu => self.applications.read(cx).min_size(cx),
+                | Screen::ApplicationsNpu
+                | Screen::ApplicationsPower => self.applications.read(cx).min_size(cx),
             })
             .collect()
     }
@@ -1190,7 +1199,8 @@ mod tests {
         // device, not per process.
         assert_eq!(screens, listed(none).1);
 
-        // Energy meters or a battery: the Power tab, no Applications page yet.
+        // Energy meters or a battery: the Power tab. Applications › Power is
+        // Windows' software estimate, on every machine.
         let power_only = Present {
             power: true,
             ..none
