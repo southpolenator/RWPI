@@ -6,8 +6,8 @@
 //! that sends anything but a valid request is disconnected. A client that stops
 //! reading holds up only its own thread.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -21,8 +21,14 @@ use crate::collectors::privileged::{Host, HostClient, Privileged};
 use crate::collectors::service_control;
 use crate::collectors::shm;
 
-/// Clients served at once; more are refused.
-pub const MAX_CLIENTS: usize = 4;
+/// Client processes (UIs) served at once; a further one is refused.
+pub const MAX_CLIENT_PROCESSES: usize = 4;
+/// Connections one client process may hold at once; a further one is
+/// refused. A UI has one for the Applications worker and one for the kernel's
+/// memory while RAM › Pools or Drivers is shown
+/// (`provider::kernel`); raise it when a UI gets another worker with
+/// privileged calls.
+pub const MAX_CONNECTIONS_PER_PROCESS: usize = 2;
 /// A client's first shared section; it grows when an answer does not fit.
 const INITIAL_SECTION: usize = 1 << 20;
 /// A client asks for a memory scan at most this often; sooner requests wait.
@@ -61,22 +67,22 @@ pub fn serve(
     history: Arc<HistoryKeeper>,
 ) -> anyhow::Result<()> {
     let access = Arc::new(access);
-    let active = Arc::new(AtomicUsize::new(0));
+    let admission = Arc::new(Admission::default());
     loop {
         let Some(connection) = listener.accept()? else {
             continue;
         };
-        let (access, host, active, history) = (
+        let (access, host, admission, history) = (
             access.clone(),
             host.clone(),
-            active.clone(),
+            admission.clone(),
             history.clone(),
         );
         let pid = connection.pid;
         let spawned = std::thread::Builder::new()
             .name(format!("client-{pid}"))
             .spawn(
-                move || match serve_client(connection, &access, &host, &active, &history) {
+                move || match serve_client(connection, &access, &host, &admission, &history) {
                     Ok(()) => tracing::info!("client {pid} left"),
                     Err(e) => tracing::warn!("client {pid} dropped: {e:#}"),
                 },
@@ -87,12 +93,61 @@ pub fn serve(
     }
 }
 
-/// Counts a served client while alive.
-struct Active<'a>(&'a AtomicUsize);
+/// The connections served, per client process: at most
+/// [`MAX_CLIENT_PROCESSES`] processes with at most
+/// [`MAX_CONNECTIONS_PER_PROCESS`] connections each.
+#[derive(Default)]
+struct Admission {
+    connections: Mutex<HashMap<u32, usize>>,
+}
 
-impl Drop for Active<'_> {
+impl Admission {
+    /// Admits a connection of process `pid`, counted until the result is
+    /// dropped; why not, if it is refused.
+    fn admit(&self, pid: u32) -> Result<Admitted<'_>, String> {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match connections.get(&pid).copied() {
+            Some(n) if n >= MAX_CONNECTIONS_PER_PROCESS => {
+                return Err(format!(
+                    "process {pid} has {MAX_CONNECTIONS_PER_PROCESS} connections already"
+                ))
+            }
+            None if connections.len() >= MAX_CLIENT_PROCESSES => {
+                return Err(format!(
+                    "{MAX_CLIENT_PROCESSES} client processes are connected already"
+                ))
+            }
+            _ => *connections.entry(pid).or_default() += 1,
+        }
+        Ok(Admitted {
+            admission: self,
+            pid,
+        })
+    }
+}
+
+/// A connection counted in its [`Admission`] while alive.
+struct Admitted<'a> {
+    admission: &'a Admission,
+    pid: u32,
+}
+
+impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut connections = self
+            .admission
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = connections.get_mut(&self.pid) {
+            *n -= 1;
+            if *n == 0 {
+                connections.remove(&self.pid);
+            }
+        }
     }
 }
 
@@ -100,7 +155,7 @@ fn serve_client(
     mut connection: Connection,
     access: &Access,
     host: &Host,
-    active: &AtomicUsize,
+    admission: &Admission,
     history: &HistoryKeeper,
 ) -> anyhow::Result<()> {
     let hello = connection
@@ -123,11 +178,12 @@ fn serve_client(
     if !access.admits(&client) {
         return refuse(format!("user {} may not use the RWPI service", client.user));
     }
-    if active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
-        active.fetch_sub(1, Ordering::SeqCst);
-        return refuse(format!("{MAX_CLIENTS} clients are connected already"));
-    }
-    let _active = Active(active);
+    // The process the pipe reports, not one the client names: a client cannot
+    // spread its connections over other processes' quotas.
+    let _admitted = match admission.admit(client.pid) {
+        Ok(admitted) => admitted,
+        Err(reason) => return refuse(reason),
+    };
     tracing::info!(
         "client {} connected (user {}{})",
         client.pid,
@@ -239,7 +295,10 @@ fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::{gets_command_lines, Access};
+    use super::{
+        gets_command_lines, Access, Admission, Admitted, MAX_CLIENT_PROCESSES,
+        MAX_CONNECTIONS_PER_PROCESS,
+    };
     use crate::collectors::pipe::ClientIdentity;
 
     fn client(administrator: bool, elevated: bool) -> ClientIdentity {
@@ -267,5 +326,38 @@ mod tests {
         assert!(gets_command_lines(&client(true, true), false));
         assert!(!gets_command_lines(&client(true, false), false));
         assert!(gets_command_lines(&client(true, false), true));
+    }
+
+    /// Up to the limit of processes, each with up to its limit of
+    /// connections; a process that left makes room for another.
+    #[test]
+    fn admits_processes_and_connections_up_to_their_limits() {
+        let admission = Admission::default();
+        let pids: Vec<u32> = (1..=MAX_CLIENT_PROCESSES as u32).collect();
+        let mut held: Vec<Vec<Admitted>> = pids
+            .iter()
+            .map(|&pid| {
+                (0..MAX_CONNECTIONS_PER_PROCESS)
+                    .map(|_| admission.admit(pid).expect("within the limits"))
+                    .collect()
+            })
+            .collect();
+        assert!(admission.admit(pids[0]).is_err(), "one connection too many");
+        let newcomer = 100;
+        assert!(admission.admit(newcomer).is_err(), "one process too many");
+
+        held[0].pop();
+        assert!(
+            admission.admit(newcomer).is_err(),
+            "the process is still there"
+        );
+        let again = admission.admit(pids[0]).expect("its connection's place");
+        drop(again);
+        held[0].clear();
+        let _newcomer = admission.admit(newcomer).expect("the process left");
+        assert!(
+            admission.admit(pids[0]).is_err(),
+            "now that one is too many"
+        );
     }
 }

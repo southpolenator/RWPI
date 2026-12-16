@@ -211,6 +211,16 @@ impl Source {
     /// shows where. Connecting may wait for the service to start: call it off
     /// the UI thread.
     pub fn start(local: HostClient, handle: &SourceHandle) -> Self {
+        Self::new(local, handle, true)
+    }
+
+    /// As [`start`](Self::start), but a stopped service stays stopped: for a
+    /// second connection made later, which must not undo Settings' Stop.
+    pub fn join(local: HostClient, handle: &SourceHandle) -> Self {
+        Self::new(local, handle, false)
+    }
+
+    fn new(local: HostClient, handle: &SourceHandle, start: bool) -> Self {
         let mut source = Self {
             service: None,
             local,
@@ -221,7 +231,7 @@ impl Source {
         source.set_origin(Origin::Local {
             elevated: source.local.elevated(),
         });
-        source.connect(true);
+        source.connect(start);
         source
     }
 

@@ -13,7 +13,6 @@ use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::attribution::Attribution;
 use rwpi_data::model::disk::AppsDisk;
 use rwpi_data::model::gpu::{AppsGpu, GpuAllocation};
-use rwpi_data::model::kernel::KernelMemory;
 use rwpi_data::model::network::AppsNetwork;
 use rwpi_data::model::npu::AppsNpu;
 use rwpi_data::model::power::EnergyEstimate;
@@ -77,8 +76,6 @@ pub struct AppsData {
     gpu_memory: Option<Part<Vec<GpuAllocation>>>,
     energy: Option<Part<EnergyEstimate>>,
     apps_energy: Option<Part<AppsEnergy>>,
-    /// The kernel's memory, or why it could not be read.
-    kernel: Option<Part<Result<KernelMemory, String>>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -134,7 +131,6 @@ impl AppsData {
             gpu_memory: None,
             energy: None,
             apps_energy: None,
-            kernel: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -181,9 +177,6 @@ impl AppsData {
         }
         if let Some(apps_energy) = reading.apps_energy {
             self.apps_energy = Some(Part::new(apps_energy, taken, seq));
-        }
-        if let Some(kernel) = reading.kernel {
-            self.kernel = Some(Part::new(kernel, taken, seq));
         }
     }
 
@@ -276,12 +269,6 @@ impl AppsData {
     /// Windows' latest energy estimate shared out between processes.
     pub fn apps_energy(&self) -> Option<&Part<AppsEnergy>> {
         self.apps_energy.as_ref()
-    }
-
-    /// The kernel's memory (RAM › Pools and Drivers), or why it could not be
-    /// read.
-    pub fn kernel(&self) -> Option<&Part<Result<KernelMemory, String>>> {
-        self.kernel.as_ref()
     }
 
     /// The latest pass; parts from later passes than a consumer has seen are new.

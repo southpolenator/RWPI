@@ -58,7 +58,7 @@ impl ServiceUpdatePrompt {
                 this.busy = false;
                 match result {
                     Ok(Some(_)) => {
-                        DataProvider::global(cx).apps.read(cx).reconnect_service();
+                        DataProvider::reconnect_service(cx);
                         ServiceCheck::updated(cx);
                         cx.emit(Dismissed);
                     }

@@ -180,6 +180,36 @@ mod tests {
         );
     }
 
+    /// A process gets its connections up to the limit and no more; one
+    /// closed makes room again.
+    #[test]
+    fn a_process_gets_a_limited_number_of_connections() {
+        use super::server::MAX_CONNECTIONS_PER_PROCESS;
+        let name = start("connections", Access::User(current_user().expect("user")));
+        let connect = || ServiceClient::connect(&name, None);
+        let mut held: Vec<ServiceClient> = (0..MAX_CONNECTIONS_PER_PROCESS)
+            .map(|_| connect().expect("connect").expect("within the limit"))
+            .collect();
+        let refused = connect().err().expect("one too many");
+        assert!(
+            format!("{refused:#}").contains("connections already"),
+            "{refused:#}"
+        );
+        held.pop();
+        // The service notices the closed connection on its own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let again = loop {
+            match connect() {
+                Ok(client) => break client,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                Err(e) => panic!("no room after closing one: {e:#}"),
+            }
+        };
+        assert!(again.is_some());
+    }
+
     #[test]
     fn a_service_of_another_version_is_told_apart() {
         use super::client::OtherVersion;

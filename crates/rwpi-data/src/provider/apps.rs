@@ -28,7 +28,6 @@ use crate::model::app_energy::{split_energy, AppsEnergy, EnergyProcess};
 use crate::model::attribution::Attribution;
 use crate::model::disk::{AppsDisk, DiskPeriod};
 use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
-use crate::model::kernel::KernelMemory;
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
 use crate::model::power::EnergyEstimate;
@@ -67,14 +66,10 @@ pub enum AppPart {
     /// through the service): a trace session that runs while demanded; E3
     /// estimates about once a minute.
     Energy = 8,
-    /// The kernel's memory: pool tags and their owners, drivers and
-    /// (elevated) the physical page database (RAM › Pools and Drivers). Not
-    /// per application; here because it needs `Privileged`.
-    Kernel = 9,
 }
 
 /// Number of [`AppPart`]s: the worker's sources.
-pub const PARTS: usize = 10;
+pub const PARTS: usize = 9;
 
 /// Use over the period, and its start (FILETIME units).
 #[derive(Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -149,8 +144,6 @@ pub struct Reading {
     /// The latest estimate shared out between processes, when a new estimate
     /// or CPU sample arrived while energy is demanded.
     pub apps_energy: Option<AppsEnergy>,
-    /// The kernel's memory, or why it could not be read.
-    pub kernel: Option<Result<KernelMemory, String>>,
     /// The period was started afresh.
     pub reset: bool,
 }
@@ -444,13 +437,6 @@ fn collect(
         }
         _ => None,
     };
-    // Independent of the processes: the drivers and the kernel's pools.
-    let kernel = pass.due.contains(AppPart::Kernel as usize).then(|| {
-        collectors
-            .privileged
-            .kernel_memory()
-            .map_err(|e| format!("{e:#}"))
-    });
     Ok(Reading {
         taken: Instant::now(),
         cpu,
@@ -463,7 +449,6 @@ fn collect(
         gpu_memory,
         energy,
         apps_energy,
-        kernel,
         reset,
     })
 }

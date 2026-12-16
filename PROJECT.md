@@ -71,6 +71,7 @@ crates/
       worker.rs           worker thread, demands, scheduling
       channel.rs          worker → consumer channel (a future, or blocking)
       apps.rs             per-application collection: AppPart, the collectors, one pass (collect), Reading
+      kernel.rs           the kernel's memory (RAM › Pools and Drivers) on a worker and a service connection of its own
     src/service/          the RWPI service (see "The RWPI service")
       protocol.rs         messages (rkyv): requests over the pipe, answers through shared memory
       server.rs           the service's side: clients, access, answers
@@ -91,7 +92,7 @@ crates/
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
-    src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs (on `rwpi_data::provider`'s workers)
+    src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs, kernel.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/restore.rs        window placement / screen handed to an elevated restart
     src/saved_window.rs   where the window was last closed (display, share of its work area, size), in %APPDATA%\RWPI\window.txt
@@ -138,8 +139,9 @@ global, started after `Settings`) holds one entity per kind of data: `CpuData`
 (throughput, full samples with adapter details), `DiskData` (activity, full
 samples with disk descriptions and volumes), `NpuData` (NPU utilization, clock
 and memory, and the NPUs' descriptions), `BluetoothData` (traffic of the radios and
-connected devices, the radios and the Classic device list) and `AppsData` (per-application CPU,
-CPU over the period, the memory scan, sockets and traffic, disk I/O, NPU use). Each owns a worker
+connected devices, the radios and the Classic device list), `AppsData` (per-application CPU,
+CPU over the period, the memory scan, sockets and traffic, disk I/O, NPU use) and
+`KernelData` (the kernel's memory for RAM › Pools and Drivers). Each owns a worker
 thread with its collectors and caches the latest values (and the chart histories),
 so every consumer of a value shares one sample of it: the CPU view's chart and the
 CPU tab's total load are the same readings.
@@ -643,9 +645,14 @@ sampling, ~1 ms rendering.
 
 RAM › Pools (`views/pools.rs`) and RAM › Drivers (`views/drivers.rs`) break
 down the System view's "Kernel & drivers". Both show one reading
-(`model::kernel::KernelMemory`), taken by the Applications worker as
-`AppPart::Kernel` (`views/kernel_feed.rs` holds the demand): when either page
-is first shown and on their refresh buttons, never on a schedule. The whole
+(`model::kernel::KernelMemory`), taken by a worker of its own
+(`provider::kernel`, `KernelData`; `views/kernel_feed.rs` holds the demand):
+when either page is first shown and on their refresh buttons, never on a
+schedule. Its own worker, with its own `Source` (a second connection to the
+service, open only while a page demands the reading), so the page database
+(elevated, ~1.2 s) does not hold up the Applications refreshes: measured
+through the service, calls on the Applications connection took 0.1–0.3 ms
+during a 1 s reading, which they used to wait out. The whole
 reading is `Privileged::kernel_memory`: made where the privileged calls run
 (the RWPI service, else the UI's process) by one `KernelCollector` per
 `Host`, so what it read from driver files serves every UI, and a UI started
@@ -1971,8 +1978,11 @@ collectors for the archived types.
   any values), and `service::tests::damaged_requests_end_only_their_connection`
   sends damaged hellos and requests to a running service, which answers
   those that decode, ends the connections of the others and goes on
-  serving. At most 4 clients; a memory scan at most once a second
-  per client.
+  serving. At most 4 client processes (`MAX_CLIENT_PROCESSES`), each with
+  at most 2 connections (`MAX_CONNECTIONS_PER_PROCESS`: a UI has one, and
+  a second for the kernel's memory while RAM › Pools or Drivers is
+  shown), counted by the process Windows reports for the pipe; a memory
+  scan at most once a second per connection.
 - *Impostors*: while the service is stopped any program could create the pipe
   name, so the UI connects only to the process the service control manager
   reports as the service (`GetNamedPipeServerProcessId`). The console mode
@@ -2231,8 +2241,6 @@ and per-process memory views.
     show their elevated columns and the kernel pages line (page database read
     in 1,280 ms; non-paged pool pages 1.0 GB against Windows' 955 MB, paged
     pool in RAM 1.4 GB of 1.9 GB committed); not compared with RAMMap yet.
-  - The page database read (~1.2 s) blocks the Applications worker while it
-    runs.
   - Show the kernel pages (page tables, kernel stacks, driver locked) in the
     System view, out of Shared & other.
   - The driver images in RAM (elevated, ~60 MB) against the System view's

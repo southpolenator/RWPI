@@ -464,7 +464,7 @@ impl SettingsDialog {
                 this.read_background(cx);
                 // The data moves to or from the service at the next pass,
                 // asked for now.
-                DataProvider::global(cx).apps.read(cx).reconnect_service();
+                DataProvider::reconnect_service(cx);
                 cx.notify();
             });
         })

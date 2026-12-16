@@ -1,5 +1,5 @@
 //! The kernel's memory as RAM › Pools and RAM › Drivers get it: one reading
-//! from the Applications worker (`AppPart::Kernel`), which they share. It is
+//! from the kernel memory worker (`KernelData`), which they share. It is
 //! read when one of them is first shown and on their refresh buttons, never
 //! on a schedule: reading the drivers' files takes a second the first time,
 //! and the physical page database (elevated) a second every time. With it, a
@@ -16,12 +16,12 @@ use rwpi_data::model::memory::MemorySnapshot;
 
 use crate::{
     assets::REFRESH_ICON,
-    provider::{apps::AppPart, worker::Demand, AppsData, DataProvider, MemoryData, Schedule},
+    provider::{worker::Demand, DataProvider, KernelData, MemoryData, Schedule},
     theme,
 };
 
 pub struct KernelFeed {
-    data: Entity<AppsData>,
+    data: Entity<KernelData>,
     ram: Entity<MemoryData>,
     /// Held while the page is shown.
     demand: Option<Demand>,
@@ -38,14 +38,14 @@ pub struct KernelFeed {
 }
 
 impl KernelFeed {
-    /// A feed of `DataProvider`'s Applications data; the view calls
+    /// A feed of `DataProvider`'s kernel memory; the view calls
     /// [`take`](Self::take) when that changes.
     pub fn new<V: 'static>(
         cx: &mut Context<V>,
         on_change: impl Fn(&mut V, &mut Context<V>) + 'static,
     ) -> Self {
         let provider = DataProvider::global(cx);
-        let (data, ram) = (provider.apps.clone(), provider.memory.clone());
+        let (data, ram) = (provider.kernel.clone(), provider.memory.clone());
         let on_change = std::rc::Rc::new(on_change);
         let changed = on_change.clone();
         cx.observe(&data, move |view, _, cx| changed(view, cx))
@@ -70,7 +70,7 @@ impl KernelFeed {
     /// yet.
     pub fn set_active(&mut self, active: bool, cx: &App) {
         if active && self.demand.is_none() {
-            self.demand = Some(self.data.read(cx).demand(AppPart::Kernel, Schedule::Manual));
+            self.demand = Some(self.data.read(cx).demand(Schedule::Manual));
             // A fresh one: the latest may be from whenever the System view
             // was last shown.
             let ram = self.ram.read(cx).demand_snapshots(Schedule::Manual);
@@ -84,7 +84,7 @@ impl KernelFeed {
 
     /// Takes a newer reading than the one shown; whether there was one.
     pub fn take(&mut self, cx: &App) -> bool {
-        let Some(part) = self.data.read(cx).kernel() else {
+        let Some(part) = self.data.read(cx).latest() else {
             return false;
         };
         if part.seq <= self.seen {

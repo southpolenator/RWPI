@@ -3,7 +3,7 @@
 //!
 //! Each kind of data lives in an entity ([`CpuData`], [`MemoryData`],
 //! [`NetworkData`], [`DiskData`], [`GpuData`], [`NpuData`], [`BluetoothData`], [`PowerData`],
-//! [`AppsData`]) that owns a worker thread and the latest values. Consumers hold a
+//! [`AppsData`], [`KernelData`]) that owns a worker thread and the latest values. Consumers hold a
 //! [`Demand`](worker::Demand) for what they show, with the schedule they need; the
 //! worker samples a source as often as its most frequent demand asks, at once when
 //! there is no data yet (lazily), and not at all when nobody demands it. Consumers
@@ -15,6 +15,7 @@ pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;
+pub mod kernel;
 pub mod memory;
 pub mod network;
 pub mod npu;
@@ -34,6 +35,7 @@ pub use bluetooth::BluetoothData;
 pub use cpu::CpuData;
 pub use disk::DiskData;
 pub use gpu::GpuData;
+pub use kernel::KernelData;
 pub use memory::MemoryData;
 pub use network::NetworkData;
 pub use npu::NpuData;
@@ -50,6 +52,7 @@ pub struct DataProvider {
     pub bluetooth: Entity<BluetoothData>,
     pub power: Entity<PowerData>,
     pub apps: Entity<AppsData>,
+    pub kernel: Entity<KernelData>,
     /// What connecting at startup found out about the installed RWPI service.
     pub service: Entity<ServiceCheck>,
 }
@@ -98,6 +101,7 @@ impl DataProvider {
             bluetooth: cx.new(BluetoothData::new),
             power: cx.new(PowerData::new),
             apps: cx.new(AppsData::new),
+            kernel: cx.new(KernelData::new),
             service: cx.new(|_| ServiceCheck::default()),
         };
         let charts = (
@@ -195,6 +199,15 @@ impl DataProvider {
 
     pub fn global(cx: &App) -> &Self {
         cx.global::<Self>()
+    }
+
+    /// The RWPI service was just installed, updated, started or stopped: every
+    /// worker with privileged calls tries it again (a stopped service is not
+    /// started).
+    pub fn reconnect_service(cx: &App) {
+        let provider = Self::global(cx);
+        provider.apps.read(cx).reconnect_service();
+        provider.kernel.read(cx).reconnect_service();
     }
 }
 
