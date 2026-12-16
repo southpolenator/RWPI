@@ -819,6 +819,9 @@ pub struct ApplicationsView {
     refreshing: bool,
     /// Wall-clock time of the latest refresh.
     updated_at: Option<ClockTime>,
+    /// Summary's totals of the listed applications (its totals row, and
+    /// what its cells are shaded against); `None` on the other pages.
+    summary_totals: Option<summary::Totals>,
     /// The shown page's rows, in display order, as the table lists them.
     rows: Vec<TableRow>,
     table: Entity<TableState<AppsTable>>,
@@ -952,6 +955,7 @@ impl ApplicationsView {
             power,
             refreshing: false,
             updated_at: None,
+            summary_totals: None,
             rows: Vec::new(),
             table,
             query: String::new(),
@@ -1491,6 +1495,11 @@ impl ApplicationsView {
         self.table_row(i, row, cx)
     }
 
+    /// The cells of the totals row, on a page that has one.
+    fn totals_cells(&self) -> Option<RowCells> {
+        summary::totals_row(self)
+    }
+
     /// Sorts the shown page's table by `column`, or reverses it when it is
     /// sorted by it already.
     fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
@@ -1826,11 +1835,20 @@ impl Render for ApplicationsView {
             "No application matches the filters."
         };
         let count = rows.len();
+        self.summary_totals = (self.page == Page::Summary && !since_clear)
+            .then(|| summary::totals(self, &rows))
+            .flatten();
+        let totals =
+            self.summary_totals.is_some() && count > 0 && cx.global::<Settings>().totals.is_on();
         self.rows = rows;
         self.table.update(cx, |table, cx| {
-            if table.delegate_mut().set(count, table_columns, sort, empty) {
+            if table
+                .delegate_mut()
+                .set(count, totals, table_columns, sort, empty)
+            {
                 table.refresh(cx);
             }
+            table.set_frozen_rows(usize::from(totals), cx);
         });
 
         let body = div()
@@ -2181,6 +2199,51 @@ fn name_cell() -> Div {
 /// A right-aligned amount filling the table's cell (the column sets the width).
 fn cell(text: impl Into<SharedString>) -> Div {
     crate::components::table::cell(text, true)
+}
+
+/// Shading of the largest figure in a column; the smallest non-zero one gets
+/// `HEAT_MIN`.
+const HEAT_MIN: f64 = 0.07;
+const HEAT_MAX: f64 = 0.45;
+
+/// How strongly a cell of `amount` is shaded, of a column whose largest is
+/// `max`: none for nothing, else from `HEAT_MIN` up to `HEAT_MAX`.
+fn heat(amount: f64, max: f64) -> f64 {
+    if amount <= 0. || max <= 0. {
+        return 0.;
+    }
+    HEAT_MIN + (HEAT_MAX - HEAT_MIN) * (amount / max).min(1.)
+}
+
+/// A figure shaded in `color` by its share of its column's largest, `max`,
+/// so heavy users stand out; nothing shows as a faint "·". Without an
+/// `amount` ("–"), the text as it is.
+fn amount_cell(text: String, amount: Option<f64>, max: f64, color: u32) -> Div {
+    if amount.is_some_and(|a| a <= 0.) {
+        return cell("·").text_color(rgb(theme::text_muted()));
+    }
+    let alpha = heat(amount.unwrap_or(0.), max);
+    let figure = cell(text).px_1().font_weight(gpui::FontWeight::SEMIBOLD);
+    div().size_full().px_1().py(px(5.)).child(if alpha > 0. {
+        figure
+            .rounded(px(4.))
+            .bg(rgba((color << 8) | (alpha * 255.).round() as u32))
+    } else {
+        figure
+    })
+}
+
+/// A figure of the totals row.
+fn total_cell(text: String) -> Div {
+    cell(text)
+        .bg(rgb(theme::chrome()))
+        .text_sm()
+        .text_color(rgb(theme::text_muted()))
+}
+
+/// The totals row's name cell.
+fn total_name_cell(text: String) -> Div {
+    name_cell().bg(rgb(theme::chrome())).text_sm().child(text)
 }
 
 /// The bar column of a row.
@@ -2806,5 +2869,17 @@ mod tests {
         // Equal process counts stay in name order either way.
         assert_eq!(by(Column::Processes, true), ["a", "C", "b"]);
         assert_eq!(by(Column::Processes, false), ["b", "a", "C"]);
+    }
+
+    /// Nothing is unshaded; the largest gets the strongest shade, others in
+    /// proportion, never above it.
+    #[test]
+    fn cells_are_shaded_by_their_share_of_the_largest() {
+        assert_eq!(heat(0., 10.), 0.);
+        assert_eq!(heat(5., 0.), 0.);
+        assert!((heat(10., 10.) - HEAT_MAX).abs() < 1e-9);
+        assert!((heat(5., 10.) - (HEAT_MIN + HEAT_MAX) / 2.).abs() < 1e-9);
+        assert!(heat(1e-9, 10.) >= HEAT_MIN);
+        assert!((heat(20., 10.) - HEAT_MAX).abs() < 1e-9);
     }
 }

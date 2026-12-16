@@ -189,10 +189,12 @@ impl SettingsDialog {
                         .gap_4()
                         .child(self.theme_section(cx))
                         .child(self.toolbar_section(cx))
+                        .child(self.summary_section(cx))
                         .child(self.uncertainty_section(cx)),
                     format!(
                         "Defaults: theme as system; toolbar at the top, icon + short text, usage \
-                         on the next line, meters by usage, no outline; marks on, {}% and {} MiB.",
+                         on the next line, meters by usage, no outline; Summary without totals, \
+                         shaded; marks on, {}% and {} MiB.",
                         marks.fraction * 100.,
                         marks.min_bytes / MIB
                     ),
@@ -667,6 +669,30 @@ impl SettingsDialog {
             .child(muted(
                 "\"As system\" follows Windows' app mode (Settings › Personalization › \
                  Colors) and switches with it.",
+            ))
+    }
+
+    fn summary_section(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Applications › Summary"))
+            .child(row(
+                "Totals row",
+                self.choices(cx, "summary-totals", settings.totals, |s, v| s.totals = v),
+            ))
+            .child(row(
+                "Shading",
+                self.choices(cx, "summary-shading", settings.shading, |s, v| {
+                    s.shading = v
+                }),
+            ))
+            .child(muted(
+                "The totals row adds up what the listed applications use, at the top of \
+                 the table. Shading colours each figure by its share of the column's \
+                 largest, so heavy users stand out.",
             ))
     }
 

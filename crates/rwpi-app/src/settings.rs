@@ -40,6 +40,8 @@ const TOOLBAR_USAGE_KEY: &str = "toolbar_usage";
 const METER_COLOR_KEY: &str = "toolbar_meter_color";
 const OUTLINE_KEY: &str = "toolbar_figure_outline";
 const THEME_KEY: &str = "theme";
+const TOTALS_KEY: &str = "applications_totals";
+const SHADING_KEY: &str = "applications_shading";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -437,6 +439,37 @@ impl Choice for FigureOutline {
     }
 }
 
+/// A setting that is on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Off,
+    On,
+}
+
+impl Switch {
+    pub fn is_on(self) -> bool {
+        self == Self::On
+    }
+}
+
+impl Choice for Switch {
+    const ALL: &'static [Self] = &[Self::Off, Self::On];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::On => "On",
+        }
+    }
+}
+
 /// Which palette the app is drawn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -511,6 +544,10 @@ pub struct Settings {
     pub meter_color: MeterColor,
     pub figure_outline: FigureOutline,
     pub theme: ThemeChoice,
+    /// Applications › Summary's totals row.
+    pub totals: Switch,
+    /// Applications › Summary's figures shaded by their share of the column's largest.
+    pub shading: Switch,
 }
 
 impl Default for Settings {
@@ -541,6 +578,8 @@ impl Default for Settings {
             meter_color: MeterColor::Usage,
             figure_outline: FigureOutline::Off,
             theme: ThemeChoice::System,
+            totals: Switch::Off,
+            shading: Switch::On,
         }
     }
 }
@@ -624,6 +663,8 @@ impl Settings {
                 (METER_COLOR_KEY, _) => parse_into(&mut settings.meter_color, value),
                 (OUTLINE_KEY, _) => parse_into(&mut settings.figure_outline, value),
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
+                (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
+                (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
                 _ => {}
             }
         }
@@ -658,7 +699,9 @@ impl Settings {
              {TOOLBAR_USAGE_KEY} = {}\n\
              {METER_COLOR_KEY} = {}\n\
              {OUTLINE_KEY} = {}\n\
-             {THEME_KEY} = {}\n",
+             {THEME_KEY} = {}\n\
+             {TOTALS_KEY} = {}\n\
+             {SHADING_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -686,6 +729,8 @@ impl Settings {
             self.meter_color.key(),
             self.figure_outline.key(),
             self.theme.key(),
+            self.totals.key(),
+            self.shading.key(),
         )
     }
 }
@@ -738,6 +783,8 @@ mod tests {
             meter_color: MeterColor::Accent,
             figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
+            totals: Switch::On,
+            shading: Switch::Off,
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -782,6 +829,7 @@ mod tests {
         check::<ThemeChoice>();
         check::<MeterColor>();
         check::<FigureOutline>();
+        check::<Switch>();
     }
 
     #[test]

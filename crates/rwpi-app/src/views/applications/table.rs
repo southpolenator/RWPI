@@ -72,6 +72,8 @@ pub(super) struct TableCol {
 pub(super) struct AppsTable {
     view: WeakEntity<ApplicationsView>,
     rows: usize,
+    /// A totals row comes first, frozen under the header (Summary).
+    totals: bool,
     columns: Vec<TableCol>,
     sort: Sort,
     /// Shown when no row is listed.
@@ -86,6 +88,7 @@ impl AppsTable {
         Self {
             view,
             rows: 0,
+            totals: false,
             columns: Vec::new(),
             sort,
             empty: "",
@@ -98,11 +101,13 @@ impl AppsTable {
     pub(super) fn set(
         &mut self,
         rows: usize,
+        totals: bool,
         columns: Vec<TableCol>,
         sort: Sort,
         empty: &'static str,
     ) -> bool {
         self.rows = rows;
+        self.totals = totals;
         self.sort = sort;
         self.empty = empty;
         // Built for rows that may have changed since.
@@ -119,7 +124,7 @@ impl TableDelegate for AppsTable {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows
+        self.rows + usize::from(self.totals)
     }
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
@@ -153,12 +158,19 @@ impl TableDelegate for AppsTable {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let tr = div().id(("row", row_ix));
-        if row_ix >= self.rows {
+        if row_ix >= self.rows_count(cx) {
             return tr;
         }
+        let totals = self.totals && row_ix == 0;
         let row = self
             .view
-            .update(cx, |view, cx| view.row_cells(row_ix, cx))
+            .update(cx, |view, cx| {
+                if totals {
+                    view.totals_cells()
+                } else {
+                    view.row_cells(row_ix - usize::from(self.totals), cx)
+                }
+            })
             .ok()
             .flatten();
         let Some(row) = row else {
@@ -168,13 +180,18 @@ impl TableDelegate for AppsTable {
         self.cells
             .insert(row_ix, row.cells.into_iter().map(Some).collect());
         let view = self.view.clone();
-        tr.when(row.dim, |d| d.opacity(EXITED_OPACITY))
-            .when(row.selected, |d| d.bg(rgb(theme::selected())))
-            .when_some(row.select, |d, key| {
-                d.cursor_pointer().on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |view, cx| view.select(key.clone(), cx));
-                })
+        tr.when(totals, |d| {
+            d.bg(rgb(theme::chrome()))
+                .text_color(rgb(theme::text_muted()))
+                .text_sm()
+        })
+        .when(row.dim, |d| d.opacity(EXITED_OPACITY))
+        .when(row.selected, |d| d.bg(rgb(theme::selected())))
+        .when_some(row.select, |d, key| {
+            d.cursor_pointer().on_click(move |_, _, cx| {
+                let _ = view.update(cx, |view, cx| view.select(key.clone(), cx));
             })
+        })
     }
 
     fn render_td(

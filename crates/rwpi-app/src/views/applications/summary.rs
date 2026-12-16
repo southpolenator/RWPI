@@ -6,11 +6,11 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, Context, Div, FontWeight};
-use rwpi_data::model::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, ProcessCpu};
+use gpui::{div, prelude::*, Context, Div};
+use rwpi_data::model::app_cpu::{format_cores, format_share, AppCpu, AppsCpu, CpuUse, ProcessCpu};
 use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::apps::AppKind;
-use rwpi_data::model::attribution::Noticeable;
+use rwpi_data::model::attribution::{Noticeable, SharedMode};
 use rwpi_data::model::disk::{format_rate, AppsDisk};
 use rwpi_data::model::gpu::AppsGpu;
 use rwpi_data::model::memory::format_bytes;
@@ -21,7 +21,7 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
+    app_header, big_number, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
     ProcessIdentity, RowCells, Rows, ShowPage, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
@@ -47,6 +47,17 @@ const POWER_TOOLTIP: &str = "Windows' own estimate of the power used, averaged o
                              (the energy counters shared out by processor time), display \
                              (charged to the application in front), network and disk. \
                              \"–\": not in that estimate (started since, or too little).";
+
+const RAM_TOOLTIP: &str = "Freed if closed, from the latest memory scan: memory released \
+                           when every process of the application exits (private pages, \
+                           pages no other application uses, and GPU and NPU memory in no \
+                           working set). \"–\": started or exited since the scan. * marks \
+                           values that could be noticeably off because the sharers of some \
+                           shared memory are inferred (thresholds in Settings). For a \
+                           process: memory released if only it exits.";
+
+const NETWORK_TOOLTIP: &str = "Data received and sent per second over the last update, in \
+                               bits per second: TCP and UDP, loopback included.";
 
 pub(super) const CORES_TOOLTIP: &str = "Processor time per second over the last update, in \
                              cores: 1 core is one logical processor busy all the \
@@ -308,16 +319,14 @@ pub(super) fn columns(
     use super::col;
     let mut columns = vec![
         col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Freed, "RAM", COL_RAM).tip(super::memory::FREED_TOOLTIP),
+        col(Column::Freed, "RAM", COL_RAM).tip(RAM_TOOLTIP),
         col(Column::Cpu, units_label(values), COL_CPU).tip(match values {
             Values::Exact => CORES_TOOLTIP,
             Values::Percent => super::cpu::CPU_TOOLTIP,
         }),
     ];
     if traffic {
-        columns.push(
-            col(Column::Network, "Network", COL_NETWORK).tip(super::network::NETWORK_TOOLTIP),
-        );
+        columns.push(col(Column::Network, "Network", COL_NETWORK).tip(NETWORK_TOOLTIP));
     }
     columns.push(disk_column(disk, COL_DISK));
     if gpu {
@@ -373,20 +382,10 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         };
         let period = rwpi_data::model::cpu_period::format_period(cpu.interval);
         lines.push(Note::info(
-            format!(
-                "RAM: freed if closed (\"{UNKNOWN}\": started or exited since the scan). \
-                 CPU: the average over the {period} since the refresh before.{base}"
-            ),
+            format!("CPU: the average over the {period} since the refresh before.{base}"),
             format!("CPU over the {period}"),
         ));
         lines.push(super::cpu::system_line(cpu));
-        if traffic_data(view).is_some() {
-            lines.push(Note::info(
-                "Network: data received and sent per second over the last update, in \
-                 bits per second.",
-                "Network in bits/s",
-            ));
-        }
     }
     if view.elevated {
         lines.push(match view.energy.as_deref() {
@@ -425,77 +424,64 @@ pub(super) fn row(
     cx: &mut Context<ApplicationsView>,
 ) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
+    let source = source(view)?;
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
     let units = Units::of(view, cpu);
-    // Bytes per second as bits per second, whatever the "Values" switch says:
-    // there is no meaningful whole to take a share of.
-    let network = |processes: &[usize]| {
-        traffic_data(view).map(|n| {
-            let t = super::network::use_of(cpu, n, processes).throughput;
-            format_throughput(t.unwrap_or_default().total())
-        })
+    let figures = |ram: Fig, usage: &CpuUse, processes: &[usize]| Figures {
+        ram,
+        cpu: Fig::of(units.cpu(usage.total()), usage.total()),
+        network: source.network.map(|_| {
+            let bytes = source.traffic(processes);
+            Fig::of(format_throughput(bytes), bytes)
+        }),
+        io: {
+            let rate = super::disk::io_rate(cpu, source.disk, usage, processes);
+            Fig::of(format_rate(rate), rate)
+        },
+        gpu: source.gpu.map(|_| {
+            let share = source.gpu_share(processes);
+            Fig::of(format_share(share), share)
+        }),
+        npu: source.npu.map(|n| {
+            let share = n.share(source.npu_busy(processes));
+            Fig::of(format_share(share), share)
+        }),
+        // Windows' estimate, where it can be read; "–" where it names none of
+        // the processes (or has not arrived yet).
+        power: view
+            .elevated
+            .then(|| match power_of(cpu, source.energy, processes) {
+                Some(watts) => Fig::of(format_watts(watts), watts),
+                None => Fig::unknown(),
+            }),
     };
-    // The busiest GPU engine's share, on a machine with a GPU.
-    let gpu = |processes: &[usize]| {
-        view.gpu
-            .as_deref()
-            .map(|g| format_share(super::gpu::share(g, &super::gpu::gpu_of(cpu, g, processes))))
-    };
-    // A share of the NPUs' time, on a machine with an NPU.
-    let npu = |processes: &[usize]| {
-        view.npu
-            .as_deref()
-            .map(|n| format_share(n.share(super::npu::npu_of(cpu, n, processes).busy)))
-    };
-    // Windows' estimate, where it can be read; "–" where it names none of the
-    // processes (or has not arrived yet).
-    let power = |processes: &[usize]| {
-        view.elevated.then(|| {
-            power_of(cpu, view.energy.as_deref(), processes)
-                .map_or_else(|| UNKNOWN.to_string(), format_watts)
-        })
-    };
-    let io = |usage: &rwpi_data::model::app_cpu::CpuUse, processes: &[usize]| {
-        format_rate(super::disk::io_rate(
-            cpu,
-            view.disk.as_deref(),
-            usage,
-            processes,
-        ))
-    };
+    // Without shading, no cell is shaded: nothing to scale against.
+    let scale = view
+        .summary_totals
+        .as_ref()
+        .filter(|_| cx.global::<Settings>().shading.is_on());
     Some(match row {
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
-            let ram = app_ram(memory, app, marks, units);
+            let ram = Fig {
+                text: app_ram(memory, app, marks, units),
+                amount: app_freed(memory, app).map(|b| b as f64),
+            };
             cells(
                 view.app_row(i, app.into(), cx),
-                Figures {
-                    ram,
-                    cpu: units.cpu(app.usage.total()),
-                    network: network(&app.processes),
-                    io: io(&app.usage, &app.processes),
-                    gpu: gpu(&app.processes),
-                    npu: npu(&app.processes),
-                    power: power(&app.processes),
-                },
+                figures(ram, &app.usage, &app.processes),
+                scale,
             )
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
-            cells(
-                row,
-                Figures {
-                    ram: process_ram(memory, p, units),
-                    cpu: units.cpu(p.usage.total()),
-                    network: network(&[process]),
-                    io: io(&p.usage, &[process]),
-                    gpu: gpu(&[process]),
-                    npu: npu(&[process]),
-                    power: power(&[process]),
-                },
-            )
+            let ram = Fig {
+                text: process_ram(memory, p, units),
+                amount: process_freed(memory, p).map(|b| b as f64),
+            };
+            cells(row, figures(ram, &p.usage, &[process]), scale)
         }
         TableRow::Exited { app } => {
             let app = cpu.apps.get(app)?;
@@ -508,19 +494,165 @@ pub(super) fn row(
                 .collect();
             cells(
                 exited_row(i, &images),
-                Figures {
-                    ram: UNKNOWN.into(),
-                    cpu: units.cpu(usage.total()),
-                    network: network(&exited),
-                    io: io(&usage, &exited),
-                    gpu: gpu(&exited),
-                    npu: npu(&exited),
-                    power: power(&exited),
-                },
+                figures(Fig::unknown(), &usage, &exited),
+                scale,
             )
         }
     })
 }
+
+/// The page's data as a [`TableSource`]; `None` before the first CPU sample.
+fn source(view: &ApplicationsView) -> Option<Source<'_>> {
+    Some(Source {
+        cpu: view.cpu.as_ref()?,
+        memory: view.memory.as_ref(),
+        network: traffic_data(view),
+        disk: view.disk.as_deref(),
+        gpu: view.gpu.as_deref(),
+        npu: view.npu.as_deref(),
+        energy: view.energy.as_deref(),
+    })
+}
+
+/// One column's figures over the listed applications: their total, and the
+/// largest, which the cells' shading is relative to.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Span {
+    pub(super) total: f64,
+    pub(super) max: f64,
+}
+
+impl Span {
+    fn add(&mut self, amount: f64) {
+        self.total += amount;
+        self.max = self.max.max(amount);
+    }
+}
+
+/// The listed applications' figures, for the totals row and the shading.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Totals {
+    applications: usize,
+    processes: usize,
+    /// The largest "freed if closed", for the shading; and what the listed
+    /// applications hold with shared pages split fairly, which adds up
+    /// (freed if closed does not: a page two applications share is freed by
+    /// neither). `None` before the first scan.
+    ram: Option<(Span, u64)>,
+    cpu: Span,
+    network: Option<Span>,
+    io: Span,
+    /// The busiest engine of all the listed applications' work together.
+    gpu: Option<(Span, f64)>,
+    npu: Option<Span>,
+    power: Option<Span>,
+}
+
+/// The totals of the applications in `rows`.
+pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Totals> {
+    let source = source(view)?;
+    let cpu = source.cpu;
+    let apps: Vec<&AppCpu> = rows
+        .iter()
+        .filter_map(|row| match *row {
+            TableRow::App(i) => cpu.apps.get(i),
+            _ => None,
+        })
+        .collect();
+    let all: Vec<usize> = apps
+        .iter()
+        .flat_map(|a| a.processes.iter().copied())
+        .collect();
+    let mut t = Totals {
+        applications: apps.len(),
+        processes: all.len(),
+        ram: view.memory.as_ref().map(|_| (Span::default(), 0)),
+        network: source.network.map(|_| Span::default()),
+        gpu: source
+            .gpu
+            .map(|_| (Span::default(), source.gpu_share(&all))),
+        npu: source.npu.map(|_| Span::default()),
+        power: view.elevated.then(Span::default),
+        ..Totals::default()
+    };
+    for app in &apps {
+        if let Some((span, fair)) = &mut t.ram {
+            if let Some(a) = view
+                .memory
+                .as_ref()
+                .filter(|_| !app.exited)
+                .and_then(|m| m.app(&app.key))
+            {
+                span.add(a.freed_if_closed() as f64);
+                *fair += a.total(SharedMode::Fair);
+            }
+        }
+        t.cpu.add(app.usage.total());
+        if let Some(span) = &mut t.network {
+            span.add(source.traffic(&app.processes));
+        }
+        t.io.add(super::disk::io_rate(
+            cpu,
+            source.disk,
+            &app.usage,
+            &app.processes,
+        ));
+        if let Some((span, _)) = &mut t.gpu {
+            span.add(source.gpu_share(&app.processes));
+        }
+        if let (Some(span), Some(n)) = (&mut t.npu, source.npu) {
+            span.add(n.share(source.npu_busy(&app.processes)));
+        }
+        if let Some(span) = &mut t.power {
+            span.add(power_of(cpu, source.energy, &app.processes).unwrap_or(0.));
+        }
+    }
+    Some(t)
+}
+
+/// The totals row, frozen under the header: what the listed applications
+/// use together.
+pub(super) fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
+    let t = view.summary_totals.as_ref()?;
+    let cpu = view.cpu.as_ref()?;
+    let units = Units::of(view, cpu);
+    let total = |text: String| super::total_cell(text);
+    let row = RowCells::new()
+        .child(super::total_name_cell(
+            if view.filter.is_none() && view.query.trim().is_empty() {
+                "All applications".to_string()
+            } else {
+                format!("{} listed applications", t.applications)
+            },
+        ))
+        .child(total(t.processes.to_string()))
+        .child(match t.ram {
+            Some((_, fair)) => total(units.ram(fair))
+                .id("total-ram")
+                .tooltip(crate::components::tooltip::text(RAM_TOTAL_TOOLTIP))
+                .into_any_element(),
+            None => total(UNKNOWN.into()).into_any_element(),
+        })
+        .child(total(units.cpu(t.cpu.total)))
+        .children(t.network.map(|s| total(format_throughput(s.total))))
+        .child(total(format_rate(t.io.total)))
+        .children(t.gpu.map(|(_, all)| {
+            total(format_share(all))
+                .id("total-gpu")
+                .tooltip(crate::components::tooltip::text(GPU_TOTAL_TOOLTIP))
+        }))
+        .children(t.npu.map(|s| total(format_share(s.total))))
+        .children(t.power.map(|s| total(format_watts(s.total))));
+    Some(row)
+}
+
+const RAM_TOTAL_TOOLTIP: &str = "RAM the listed applications hold, shared pages split \
+                                 fairly between them. Their \"freed if closed\" figures \
+                                 do not add up: a page two applications share is freed \
+                                 by neither alone.";
+const GPU_TOTAL_TOOLTIP: &str = "The busiest engine's share for all the listed \
+                                 applications' work together: applications busy on \
+                                 different engines do not add up.";
 
 /// "Freed if closed" from the latest memory scan; "–" when the application is
 /// newer than it, or has exited (an older scan's figure would be stale).
@@ -580,19 +712,68 @@ pub(super) fn ram_of_process(
         )
 }
 
+/// An application's "freed if closed" in bytes, where [`app_ram`] shows one.
+fn app_freed(memory: Option<&MemoryData>, app: &AppCpu) -> Option<u64> {
+    memory
+        .filter(|_| !app.exited)
+        .and_then(|m| m.app(&app.key))
+        .map(|a| a.freed_if_closed())
+}
+
+/// What ending only `p` frees in bytes, where [`process_ram`] shows it.
+fn process_freed(memory: Option<&MemoryData>, p: &ProcessCpu) -> Option<u64> {
+    memory
+        .filter(|_| p.exit.is_none())
+        .and_then(|m| m.process(instance(p)))
+        .map(|p| p.freed_if_ended())
+}
+
+/// A figure of a row: its text and the amount behind it, which shades the
+/// cell; `None` where there is no amount ("–").
+struct Fig {
+    text: String,
+    amount: Option<f64>,
+}
+
+impl Fig {
+    fn of(text: String, amount: f64) -> Self {
+        Self {
+            text,
+            amount: Some(amount),
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            text: UNKNOWN.into(),
+            amount: None,
+        }
+    }
+}
+
 /// A row's figures; the optional columns' are `None` where the column is
 /// not shown.
 struct Figures {
-    ram: String,
-    cpu: String,
-    network: Option<String>,
-    io: String,
-    gpu: Option<String>,
-    npu: Option<String>,
-    power: Option<String>,
+    ram: Fig,
+    cpu: Fig,
+    network: Option<Fig>,
+    io: Fig,
+    gpu: Option<Fig>,
+    npu: Option<Fig>,
+    power: Option<Fig>,
 }
 
-fn cells(row: RowCells, figures: Figures) -> RowCells {
+/// Each column's colour, as in the design: a cell is shaded with it by its
+/// share of the column's largest figure.
+const RAM_COLOR: u32 = theme::SERIES[1];
+const CPU_COLOR: u32 = theme::SERIES[0];
+const NETWORK_COLOR: u32 = theme::SERIES[2];
+const IO_COLOR: u32 = theme::SERIES[3];
+const GPU_COLOR: u32 = theme::SERIES[4];
+const NPU_COLOR: u32 = theme::SERIES[6];
+const POWER_COLOR: u32 = theme::SERIES[5];
+
+fn cells(row: RowCells, figures: Figures, scale: Option<&Totals>) -> RowCells {
     let Figures {
         ram,
         cpu,
@@ -602,13 +783,22 @@ fn cells(row: RowCells, figures: Figures) -> RowCells {
         npu,
         power,
     } = figures;
-    row.child(cell(ram).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(cpu).font_weight(FontWeight::SEMIBOLD))
-        .children(network.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
-        .child(cell(io).font_weight(FontWeight::SEMIBOLD))
-        .children(gpu.map(|g| cell(g).font_weight(FontWeight::SEMIBOLD)))
-        .children(npu.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
-        .children(power.map(|p| cell(p).font_weight(FontWeight::SEMIBOLD)))
+    let max = |span: Option<Span>| span.map_or(0., |s| s.max);
+    let s = scale.cloned().unwrap_or_default();
+    row.child(super::amount_cell(
+        ram.text,
+        ram.amount,
+        max(s.ram.map(|r| r.0)),
+        RAM_COLOR,
+    ))
+    .child(super::amount_cell(
+        cpu.text, cpu.amount, s.cpu.max, CPU_COLOR,
+    ))
+    .children(network.map(|f| super::amount_cell(f.text, f.amount, max(s.network), NETWORK_COLOR)))
+    .child(super::amount_cell(io.text, io.amount, s.io.max, IO_COLOR))
+    .children(gpu.map(|f| super::amount_cell(f.text, f.amount, max(s.gpu.map(|g| g.0)), GPU_COLOR)))
+    .children(npu.map(|f| super::amount_cell(f.text, f.amount, max(s.npu), NPU_COLOR)))
+    .children(power.map(|f| super::amount_cell(f.text, f.amount, max(s.power), POWER_COLOR)))
 }
 
 /// A link to another page, for the selected application.
@@ -731,6 +921,23 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    /// A column's total adds every figure; its largest is what the cells are
+    /// shaded against.
+    #[test]
+    fn a_span_totals_and_keeps_the_largest() {
+        let mut span = Span::default();
+        for amount in [2., 7., 0., 1.] {
+            span.add(amount);
+        }
+        assert_eq!(
+            span,
+            Span {
+                total: 10.,
+                max: 7.
+            }
+        );
+    }
 
     fn units(values: Values, usable_ram: Option<u64>) -> Units {
         Units {

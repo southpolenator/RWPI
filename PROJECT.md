@@ -368,6 +368,18 @@ CPU tab's total load are the same readings.
   scrolls sideways under it); its header sorts as before (`Sort::clicked`).
   Each page still builds a whole row (`RowCells`): the table asks for a row as
   it lays it out, so only rows in view are built, and takes its cells one by one.
+- **Summary's table** (last refresh): a totals row frozen under the header
+  ("All applications", or "N listed applications" with a filter) adds up
+  what the listed applications use (`summary::Totals`): RAM as what they hold
+  with shared pages split fairly, since "freed if closed" does not add up (a
+  page two applications share is freed by neither alone); GPU as the busiest
+  engine of all their work together; the rest as sums. Each figure is shaded
+  in its column's colour by its share of the column's largest (opacity 0.07
+  to 0.45, `heat`), and nothing shows as a faint "·", so heavy users stand
+  out. What a column means is in its header's tooltip ("–" in RAM's), not in
+  the footer. The totals row (off by default: it may repeat what the RAM and
+  CPU views show) and the shading (on) are Settings › Display › Applications ›
+  Summary (`Settings::totals`, `shading`, a `Switch` each); "·" always.
 
 ### Overview
 
