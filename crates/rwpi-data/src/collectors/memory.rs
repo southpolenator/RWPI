@@ -18,7 +18,7 @@ mod imp {
 
     use crate::model::apps::is_kernel_process;
     use crate::model::memory::{
-        CompressionStats, MemoryCounters, MemorySnapshot, MemoryUsage, PageFileUsage,
+        CompressionStats, KernelExtras, MemoryCounters, MemorySnapshot, MemoryUsage, PageFileUsage,
     };
     use anyhow::Context;
     use tracing::debug;
@@ -167,6 +167,7 @@ mod imp {
                     page_file: page_file_usage(page)
                         .inspect_err(|e| debug!("page file usage unavailable: {e:#}"))
                         .ok(),
+                    kernel_extras: kernel_extras(page),
                     page_reads_per_sec: read_double(self.pdh.page_reads),
                     bytes_written_per_sec: read_double(self.pdh.pages_written)
                         .map(|p| p * page as f64),
@@ -210,6 +211,47 @@ mod imp {
         unsafe { GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) }
             .context("GetPerformanceInfo")?;
         Ok(info)
+    }
+
+    /// `SystemPerformanceInformation`: undocumented past its classic 312 bytes.
+    const SYSTEM_PERFORMANCE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(2);
+    /// Offsets of 64-bit page counts that newer Windows appends to it; names
+    /// from System Informer's phnt. Checked against the page database on
+    /// Windows 11 (build 26200, which returns 376 bytes): `MdlPagesAllocated` +
+    /// `ContiguousPagesAllocated` was 663 MB against 650 MB driver locked,
+    /// `PfnDatabaseCommittedPages` 382 MB for 8.2 M pages of 48 bytes.
+    const MDL_PAGES: usize = 344;
+    const PFN_DATABASE_PAGES: usize = 352;
+    const CONTIGUOUS_PAGES: usize = 368;
+
+    /// Driver-locked pages and the page database's size from
+    /// `SystemPerformanceInformation` (~10 µs, unelevated); `None` where
+    /// Windows does not return those fields.
+    fn kernel_extras(page: u64) -> Option<KernelExtras> {
+        // u64 for alignment; Windows returns 376 bytes, larger buffers are fine.
+        let mut buf = [0u64; 128];
+        let mut returned = 0u32;
+        // SAFETY: `buf` is writable for the length given and `returned` is a
+        // valid out-pointer.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PERFORMANCE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut returned,
+            )
+        };
+        if let Err(e) = status.ok() {
+            debug!("SystemPerformanceInformation: {e}");
+            return None;
+        }
+        let pages = |offset: usize| {
+            (offset + 8 <= returned as usize).then(|| buf[offset / 8].saturating_mul(page))
+        };
+        Some(KernelExtras {
+            driver_locked: pages(MDL_PAGES)?.saturating_add(pages(CONTIGUOUS_PAGES)?),
+            page_database: pages(PFN_DATABASE_PAGES)?,
+        })
     }
 
     /// `SystemPageFileInformation`; not named in the public SDK headers.
@@ -366,6 +408,16 @@ mod imp {
             assert!(page_file.size <= c.commit_limit);
             // GPU and NPU memory in RAM, where the machine has hardware adapters.
             assert!(c.graphics.is_none_or(|g| g <= c.total));
+            // The page database has an entry of a few dozen bytes per page.
+            if let Some(extras) = c.kernel_extras {
+                let entries = c.total / 4096;
+                assert!(
+                    (entries * 24..=entries * 64).contains(&extras.page_database),
+                    "{} bytes for {entries} pages",
+                    extras.page_database
+                );
+                assert!(extras.driver_locked < c.total);
+            }
             assert!(snap.processes.iter().any(|p| p.pid == std::process::id()));
             let me = snap
                 .processes

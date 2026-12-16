@@ -580,6 +580,7 @@ No elevation is needed for the system memory view.
 | Per-process private / full working set, private commit; compression store in RAM; kernel processes | `NtQuerySystemInformation(SystemProcessInformation)`; the store is the `Memory Compression` process; kernel processes as in `apps::is_kernel_process` |
 | Compression store contents (data compressed, compressed size) | `NtQuerySystemInformation(SystemStoreInformation)` (class 109), `MemCompressionInfoRequest` version 3; undocumented, layout from System Informer's phnt; works unelevated |
 | Page file size, in use, peak | `NtQuerySystemInformation(SystemPageFileInformation)` (class 18, hand-declared layout) |
+| Driver-locked pages (estimate), the page database's size | `NtQuerySystemInformation(SystemPerformanceInformation)` (class 2), 64-bit fields newer Windows appends after the classic 312 bytes (names from System Informer's phnt; 376 bytes on build 26200): `MdlPagesAllocated` + `ContiguousPagesAllocated`, `PfnDatabaseCommittedPages`; ~10 µs, unelevated; `None` where Windows returns fewer bytes (`KernelExtras`) |
 | GPU and NPU memory in RAM | `D3DKMTQueryStatistics(SEGMENT)` per hardware adapter (DXCore, without software renderers; `graphics::hardware_adapters`): `BytesResident` of aperture segments only. A discrete card's own memory is VRAM, and an integrated GPU's is set aside by the firmware (hardware reserved): neither is RAM Windows uses. ~3 µs for two adapters |
 
 Private commit is memory promised to a process, not page-file use. Windows exposes no
@@ -719,7 +720,29 @@ files (the Wi-Fi driver carries firmware), and a table of tags is data, so:
 **Kernel pages** (Pools page, elevated): page tables, kernel stacks,
 driver-locked pages and system PTE mappings (with the driver images) in RAM,
 which are in no pool and which the System view counts under Shared & other
-(measured: page tables 400 MB, kernel stacks 131 MB, driver locked 696 MB).
+(measured: page tables 400 MB, kernel stacks 131 MB, driver locked 696 MB),
+and pages of uses past the 12 named ones, shown as "Other" (measured: one,
+use 12, ~22 MB active and 3 MB standby, at kernel addresses outside the
+drivers' images; what it is is not known).
+
+**In the System view**, Shared & other's box lists the kernel's part of it
+(`views/memory.rs`, `kernel_in_shared`). Live, with every snapshot:
+driver locked, marked ≈, and the page database's own size, from
+`SystemPerformanceInformation` (see "Memory data sources"). Measured against
+the page database, three readings: MDL + contiguous pages 663 MB against
+650 MB driver locked (in the app: ≈681 against 668 MB), always a little
+above, the difference not explained; the page database 382 MB for 8.2 M
+pages (48 bytes each). It holds none of the GPU's and NPU's memory in RAM
+(3.8 GB of it with 500 MB of MDL pages), so nothing is counted twice. No
+cheap source was found for page tables (class 2's
+`SystemPageTableCommittedPages`, 48 MB, is the system's only, against 342 MB
+in the page database) or kernel stacks (thread count × 24 KB: 129 against
+78 MB, idle threads' stacks being swapped out). So "Read exact figures"
+(never on a schedule, ~1.2 s of CPU) takes one page database reading, the
+same as the Pools page's (`KernelData::request`), and the box shows
+driver locked (first, under its estimate), page tables, kernel stacks and
+other kernel use with the time they were read; unelevated without the
+service it says what it needs.
 
 **Cost**, release build, unelevated (`kernel::imp::tests::measure_kernel_costs`,
 ignored: run it with `--ignored --nocapture`, also elevated and as
@@ -2241,8 +2264,6 @@ and per-process memory views.
     show their elevated columns and the kernel pages line (page database read
     in 1,280 ms; non-paged pool pages 1.0 GB against Windows' 955 MB, paged
     pool in RAM 1.4 GB of 1.9 GB committed); not compared with RAMMap yet.
-  - Show the kernel pages (page tables, kernel stacks, driver locked) in the
-    System view, out of Shared & other.
   - The driver images in RAM (elevated, ~60 MB) against the System view's
     "Drivers" plus "Kernel code" (~67 MB): the ~10 % gap is not explained.
     Measured again: 60.3 MB of `System PTE` pages in module ranges against
@@ -2253,8 +2274,10 @@ and per-process memory views.
     an address, so they cannot be matched to a module from the page database.
   - The page database has a use beyond the 12 named ones (`u1 & 0xF` = 12,
     `u2` at `fffffaa4…`, outside the image area): 22 MB active and 3 MB
-    standby here. `kernel_pages` drops such pages from the uses; name it or
-    count it as other.
+    standby here, now counted as "Other" (Pools, and the System view's
+    other kernel use); not named yet.
+  - Driver locked: class 2's MDL + contiguous pages is 2 % above the page
+    database's figure; find out why.
 - **Trace explorer**: an on-demand, elevated view that records a short ETW kernel
   trace (e.g. 10 s, started by the user, never continuously; `etw.rs`) and explains
   CPU time the Applications view cannot attribute: interrupt and DPC time per

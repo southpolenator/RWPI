@@ -95,6 +95,8 @@ pub const PAGE_USES: [&str; 12] = [
     "Kernel stack",
 ];
 
+/// Index of [`PAGE_USES`]' "Page table".
+pub const USE_PAGE_TABLE: u8 = 3;
 /// Index of [`PAGE_USES`]' "Paged pool".
 pub const USE_PAGED_POOL: u8 = 4;
 /// Index of [`PAGE_USES`]' "Non-paged pool".
@@ -102,6 +104,10 @@ pub const USE_NONPAGED_POOL: u8 = 5;
 /// Index of [`PAGE_USES`]' "System PTE": driver images, kernel stacks of
 /// some threads, mappings the kernel makes.
 pub const USE_SYSTEM_PTE: u8 = 6;
+/// Index of [`PAGE_USES`]' "Driver locked".
+pub const USE_DRIVER_LOCKED: u8 = 10;
+/// Index of [`PAGE_USES`]' "Kernel stack".
+pub const USE_KERNEL_STACK: u8 = 11;
 
 /// Pages of one use, by the list they are on, in bytes.
 #[derive(
@@ -129,6 +135,8 @@ pub struct UsePages {
 }
 
 impl UsePages {
+    /// Its name; uses past [`PAGE_USES`] have none (RAMMap does not list
+    /// them).
     pub fn label(&self) -> &'static str {
         PAGE_USES
             .get(usize::from(self.page_use))
@@ -216,6 +224,17 @@ impl KernelPages {
             .iter()
             .find(|u| u.page_use == page_use)
             .map_or(0, |u| u.active)
+    }
+
+    /// Active bytes of uses past the named ones ([`PAGE_USES`]). Measured:
+    /// one, ~22 MB, its pages at kernel addresses outside the drivers' images;
+    /// what it is is not known.
+    pub fn other_active(&self) -> u64 {
+        self.uses
+            .iter()
+            .filter(|u| usize::from(u.page_use) >= PAGE_USES.len())
+            .map(|u| u.active)
+            .sum()
     }
 
     /// Bytes of driver images in RAM.

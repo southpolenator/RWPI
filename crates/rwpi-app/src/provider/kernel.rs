@@ -1,4 +1,5 @@
-//! The kernel's memory (RAM › Pools and Drivers), from a worker of its own
+//! The kernel's memory (RAM › Pools and Drivers, and the exact figures in the
+//! System view's Shared & other), from a worker of its own
 //! (`rwpi_data::provider::kernel`), so the page database (elevated, ~1.2 s a
 //! reading) never holds up the Applications refreshes. This entity caches the
 //! latest reading.
@@ -6,6 +7,7 @@
 use std::sync::Arc;
 
 use gpui::{Context, Task};
+use rwpi_data::collectors::power::{self, ClockTime};
 use rwpi_data::provider::kernel::{self, Reading, KERNEL};
 use rwpi_data::service::source::SourceHandle;
 
@@ -17,6 +19,8 @@ use super::worker::{Demand, Schedule, Worker};
 pub struct KernelReading {
     pub value: Arc<Reading>,
     pub seq: u64,
+    /// When it arrived.
+    pub read_at: ClockTime,
 }
 
 pub struct KernelData {
@@ -25,6 +29,8 @@ pub struct KernelData {
     /// Applications worker's.
     source: SourceHandle,
     latest: Option<KernelReading>,
+    /// A reading was [`request`](Self::request)ed and has not arrived yet.
+    requested: bool,
     _receive: Task<()>,
 }
 
@@ -41,8 +47,10 @@ impl KernelData {
                         this.latest = Some(KernelReading {
                             value: Arc::new(reading),
                             seq,
+                            read_at: power::local_time(),
                         });
                     }
+                    this.requested = false;
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -54,6 +62,7 @@ impl KernelData {
             worker,
             source,
             latest: None,
+            requested: false,
             _receive: receive,
         }
     }
@@ -61,6 +70,18 @@ impl KernelData {
     /// Asks for readings on `schedule` while the demand is held.
     pub fn demand(&self, schedule: Schedule) -> Demand {
         self.worker.demand(KERNEL, schedule)
+    }
+
+    /// Takes one reading as soon as possible, without a demand.
+    pub fn request(&mut self, cx: &mut Context<Self>) {
+        self.worker.request(KERNEL);
+        self.requested = true;
+        cx.notify();
+    }
+
+    /// A requested reading has not arrived yet.
+    pub fn requested(&self) -> bool {
+        self.requested
     }
 
     /// The latest reading.

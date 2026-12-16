@@ -47,8 +47,8 @@ mod imp {
     use crate::model::drivers::Driver;
     use crate::model::hash::FastHasher;
     use crate::model::kernel::{
-        BigPoolTag, ImagePages, KernelMemory, KernelPages, PoolTag, UsePages, PAGE_USES,
-        USE_PAGED_POOL, USE_SYSTEM_PTE,
+        BigPoolTag, ImagePages, KernelMemory, KernelPages, PoolTag, UsePages, USE_PAGED_POOL,
+        USE_SYSTEM_PTE,
     };
 
     const POOL_TAG_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(22);
@@ -651,7 +651,8 @@ mod imp {
         let uses = by_use
             .iter()
             .enumerate()
-            .filter(|(u, lists)| *u < PAGE_USES.len() && lists.iter().any(|&n| n > 0))
+            // Uses past the named ones too: one holds ~25 MB here.
+            .filter(|(_, lists)| lists.iter().any(|&n| n > 0))
             .map(|(u, lists)| {
                 let all: u64 = lists.iter().sum();
                 let (active, standby, modified) = (

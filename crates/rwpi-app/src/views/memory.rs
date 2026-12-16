@@ -1,5 +1,6 @@
 //! System memory view: where physical RAM goes, grouped into in use, cache and free.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -7,10 +8,13 @@ use gpui::{
     Div, Entity, EventEmitter, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful,
     TextAlign, TextRun, WeakEntity, Window,
 };
-use rwpi_data::collectors::power;
+use rwpi_data::collectors::power::{self, ClockTime};
+use rwpi_data::model::kernel::{USE_DRIVER_LOCKED, USE_KERNEL_STACK, USE_PAGE_TABLE};
 use rwpi_data::model::memory::{
-    format_bytes, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot, MemoryUsePoint,
+    format_bytes, KernelExtras, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot,
+    MemoryUsePoint,
 };
+use rwpi_data::provider::kernel::Reading;
 
 use crate::{
     assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON},
@@ -20,7 +24,7 @@ use crate::{
         tooltip,
         widgets::{heading, kv, muted, panel, swatch},
     },
-    provider::{worker::Demand, DataProvider, MemoryData, Schedule},
+    provider::{worker::Demand, DataProvider, KernelData, MemoryData, Schedule},
     settings::{Settings, UpdateSpeed},
     theme,
 };
@@ -54,6 +58,9 @@ impl EventEmitter<OpenPools> for MemoryView {}
 
 pub struct MemoryView {
     data: Entity<MemoryData>,
+    /// The page database's exact figures for Shared & other, read only when
+    /// asked (shared with RAM › Pools and Drivers).
+    kernel: Entity<KernelData>,
     /// Full snapshots, while the view is shown; the chart's counters are sampled
     /// anyway.
     snapshots: Option<Demand>,
@@ -72,6 +79,8 @@ pub struct MemoryView {
 impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let data = DataProvider::global(cx).memory.clone();
+        let kernel = DataProvider::global(cx).kernel.clone();
+        cx.observe(&kernel, |_, _, cx| cx.notify()).detach();
         cx.observe(&data, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Settings>(|view, cx| {
             if let Some(snapshots) = &view.snapshots {
@@ -84,6 +93,7 @@ impl MemoryView {
         // Hidden until `RootView::show` shows it.
         Self {
             data,
+            kernel,
             snapshots: None,
             scroll: ScrollState::default(),
             legend_expanded: false,
@@ -266,9 +276,16 @@ impl Render for MemoryView {
             Some(snapshot) => {
                 let toggle = legend_toggle(self.legend_expanded, cx);
                 let history = history_panel(self, cx);
+                let kernel = self.kernel.read(cx);
+                let exact = Exact {
+                    latest: kernel.latest().map(|r| (r.value.clone(), r.read_at)),
+                    reading: kernel.requested(),
+                    elevated: DataProvider::global(cx).apps.read(cx).elevated(),
+                };
                 let picker = Picker {
                     view: cx.entity().downgrade(),
                     selected: self.selected,
+                    exact,
                 };
                 render_snapshot(snapshot, history, toggle, self.legend_expanded, &picker)
                     .into_any_element()
@@ -323,13 +340,48 @@ fn render_snapshot(
 }
 
 /// Picks a category from the bar or legend: clicking one shows its box, clicking it
-/// again (or another) hides it.
+/// again (or another) hides it. Also what the boxes link to.
 struct Picker {
     view: WeakEntity<MemoryView>,
     selected: Option<Kind>,
+    exact: Exact,
+}
+
+/// The page database's figures for Shared & other's box.
+struct Exact {
+    /// The latest reading (made here or for RAM › Pools and Drivers), and
+    /// when it was made.
+    latest: Option<(Arc<Reading>, ClockTime)>,
+    /// One was asked for and has not arrived yet.
+    reading: bool,
+    /// One can be made: the privileged calls run elevated (here or in the
+    /// RWPI service).
+    elevated: bool,
 }
 
 impl Picker {
+    /// The link that reads the page database once.
+    fn read_exact(&self) -> Stateful<Div> {
+        let view = self.view.clone();
+        let label = if self.exact.latest.is_some() {
+            "Read again"
+        } else {
+            "Read exact figures"
+        };
+        div()
+            .id("memory-read-exact")
+            .text_sm()
+            .text_color(rgb(theme::accent()))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.kernel.update(cx, |kernel, cx| kernel.request(cx));
+                });
+            })
+            .child(label)
+    }
+
     /// The link to RAM › Pools, which lists the kernel's pools by tag.
     fn open_pools(&self) -> Stateful<Div> {
         let view = self.view.clone();
@@ -938,31 +990,14 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
         })
         .when(cat.kind == Kind::Modified, |d| d.child(modified_details(c)))
         .when(!items.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_10()
-                    .gap_y_1()
-                    .children(items.into_iter().map(|(label, bytes)| {
-                        div()
-                            .w(px(DETAIL_ITEM_WIDTH))
-                            .flex()
-                            .justify_between()
-                            .gap_3()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(theme::text_muted()))
-                                    .child(label),
-                            )
-                            .child(div().flex_none().child(format_bytes(bytes)))
-                    })),
-            )
+            d.child(detail_list(
+                items
+                    .into_iter()
+                    .map(|(label, bytes)| (label, format_bytes(bytes))),
+            ))
+        })
+        .when(cat.kind == Kind::Shared, |d| {
+            d.child(kernel_in_shared(c.kernel_extras, picker))
         })
         .when(cat.kind == Kind::Kernel, |d| {
             d.child(
@@ -973,6 +1008,115 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
                     .child(picker.open_drivers()),
             )
         })
+}
+
+/// Parts of a category's box, label and value, side by side as they fit.
+fn detail_list(items: impl IntoIterator<Item = (String, String)>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x_10()
+        .gap_y_1()
+        .children(items.into_iter().map(|(label, value)| {
+            div()
+                .w(px(DETAIL_ITEM_WIDTH))
+                .flex()
+                .justify_between()
+                .gap_3()
+                .text_sm()
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme::text_muted()))
+                        .child(label),
+                )
+                .child(div().flex_none().child(value))
+        }))
+}
+
+/// The kernel's memory in Shared & other: cheap estimates with every
+/// snapshot, and the page database's exact figures when the user reads them
+/// (about a second of CPU, so never on a schedule).
+fn kernel_in_shared(extras: Option<KernelExtras>, picker: &Picker) -> Div {
+    let exact = &picker.exact;
+    let action = if exact.reading {
+        muted("Reading the page database…").into_any_element()
+    } else if exact.elevated {
+        picker.read_exact().into_any_element()
+    } else {
+        muted("Exact figures need administrator rights or the RWPI service.").into_any_element()
+    };
+    let read = exact.latest.as_ref().map(|(reading, at)| {
+        let figures = match exact_rows(reading) {
+            Ok(rows) => detail_list(
+                rows.into_iter()
+                    .map(|(label, bytes)| (label.to_owned(), format_bytes(bytes))),
+            ),
+            Err(why) => muted(format!("The page database could not be read: {why}")),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(muted(format!(
+                "Exact, from the page database read at {at}:"
+            )))
+            .child(figures)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(heading("Kernel memory in it"))
+        .children(extras.map(|e| detail_list(estimate_rows(e))))
+        .child(muted(if extras.is_some() {
+            "≈ fast estimates, updated live. Exact figures, with page tables and \
+             kernel stacks, come from the page database, which takes about a second \
+             to read."
+        } else {
+            "Page tables, kernel stacks and driver-locked memory come from the page \
+             database, which takes about a second to read."
+        }))
+        .child(div().flex().items_center().gap_4().child(action))
+        .children(read)
+}
+
+/// The live estimates' rows.
+fn estimate_rows(extras: KernelExtras) -> Vec<(String, String)> {
+    vec![
+        (
+            "Driver locked".to_owned(),
+            format!("≈{}", format_bytes(extras.driver_locked)),
+        ),
+        (
+            "Page database".to_owned(),
+            format_bytes(extras.page_database),
+        ),
+    ]
+}
+
+/// The exact rows from a page database reading, or why there are none.
+fn exact_rows(reading: &Reading) -> Result<Vec<(&'static str, u64)>, String> {
+    let memory = reading.as_ref().map_err(Clone::clone)?;
+    let Some(pages) = &memory.pages else {
+        return Err(memory
+            .pages_missing
+            .clone()
+            .unwrap_or_else(|| "not read".into()));
+    };
+    let mut rows = vec![
+        ("Driver locked", pages.active(USE_DRIVER_LOCKED)),
+        ("Page tables", pages.active(USE_PAGE_TABLE)),
+        ("Kernel stacks", pages.active(USE_KERNEL_STACK)),
+    ];
+    let other = pages.other_active();
+    if other > 0 {
+        rows.push(("Other kernel use", other));
+    }
+    Ok(rows)
 }
 
 /// What a category holds, for its box.
@@ -988,9 +1132,9 @@ fn explanation(kind: Kind) -> &'static str {
         Kind::Shared => {
             "Everything in use that no other category accounts for: EXE and DLL images \
              and mapped files shared by processes, page tables, memory locked by \
-             drivers (GPU and NPU memory has its own category where Windows reports \
-             it). Splitting it further needs the page-level scan of the \
-             Applications view."
+             drivers, the page database (GPU and NPU memory has its own category \
+             where Windows reports it). The kernel's part is listed below; splitting \
+             the rest needs the page-level scan of the Applications view."
         }
         Kind::Kernel => {
             "Kernel-mode memory resident in RAM: pools, drivers, kernel code, and the \
@@ -1292,5 +1436,74 @@ mod tests {
         assert!(!shows(&c, Kind::Graphics));
         c.graphics = Some(0);
         assert!(shows(&c, Kind::Graphics));
+    }
+
+    fn reading(pages: Option<rwpi_data::model::kernel::KernelPages>) -> Reading {
+        Ok(rwpi_data::model::kernel::KernelMemory {
+            pages_missing: pages.is_none().then(|| "needs administrator rights".into()),
+            pages,
+            ..Default::default()
+        })
+    }
+
+    /// The page database's rows: page tables, kernel stacks and driver locked,
+    /// and the unnamed uses only when they hold pages.
+    #[test]
+    fn exact_rows_come_from_the_page_database() {
+        use rwpi_data::model::kernel::{KernelPages, UsePages};
+        let uses = |list: &[(u8, u64)]| {
+            list.iter()
+                .map(|&(page_use, active)| UsePages {
+                    page_use,
+                    active,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let pages = KernelPages {
+            uses: uses(&[
+                (USE_PAGE_TABLE, 300),
+                (USE_KERNEL_STACK, 70),
+                (USE_DRIVER_LOCKED, 600),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            exact_rows(&reading(Some(pages.clone()))),
+            Ok(vec![
+                ("Driver locked", 600),
+                ("Page tables", 300),
+                ("Kernel stacks", 70),
+            ])
+        );
+        let with_other = KernelPages {
+            uses: uses(&[(USE_PAGE_TABLE, 300), (12, 20), (13, 2)]),
+            ..pages
+        };
+        assert_eq!(
+            exact_rows(&reading(Some(with_other))).expect("rows").last(),
+            Some(&("Other kernel use", 22))
+        );
+    }
+
+    #[test]
+    fn exact_rows_say_why_there_are_none() {
+        assert_eq!(
+            exact_rows(&reading(None)),
+            Err("needs administrator rights".into())
+        );
+        assert_eq!(exact_rows(&Err("lost".into())), Err("lost".into()));
+    }
+
+    /// The estimates are marked as such; the page database's size is not an
+    /// estimate.
+    #[test]
+    fn estimates_are_marked() {
+        let rows = estimate_rows(KernelExtras {
+            driver_locked: 1 << 30,
+            page_database: 1 << 29,
+        });
+        assert!(rows[0].1.starts_with('≈'), "{rows:?}");
+        assert!(!rows[1].1.starts_with('≈'), "{rows:?}");
     }
 }

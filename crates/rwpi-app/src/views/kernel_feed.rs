@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui::{div, prelude::*, rgb, App, Context, Div, Entity};
 use gpui_component::{button::Button, Icon, Sizable as _};
-use rwpi_data::collectors::power::{self, ClockTime};
+use rwpi_data::collectors::power::ClockTime;
 use rwpi_data::model::kernel::KernelMemory;
 use rwpi_data::model::memory::MemorySnapshot;
 
@@ -92,7 +92,7 @@ impl KernelFeed {
         }
         self.seen = part.seq;
         self.memory = Some(part.value.clone());
-        self.read_at = Some(power::local_time());
+        self.read_at = Some(part.read_at);
         self.refreshing = false;
         true
     }

@@ -52,6 +52,9 @@ pub struct MemoryCounters {
     /// System RAM resident for GPUs' and NPUs' work (their shared segments);
     /// `None` when unknown or there is no hardware adapter.
     pub graphics: Option<u64>,
+    /// Kernel memory outside the pools, part of "Shared & other"; `None` where
+    /// Windows does not report it.
+    pub kernel_extras: Option<KernelExtras>,
     /// Hard-fault read operations per second; `None` until two samples exist.
     pub page_reads_per_sec: Option<f64>,
     /// Bytes of changed pages written to disk per second (page file and mapped
@@ -137,6 +140,31 @@ pub struct CompressionInRam {
     /// RAM the data would take beyond the store's working set if not compressed.
     pub saved: u64,
     pub ratio: f64,
+}
+
+/// Kernel memory outside the pools that Windows counts cheaply, in bytes; both
+/// are in no working set and no other category, so in "Shared & other". The
+/// exact figures are the page database's (`model::kernel::KernelPages`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub struct KernelExtras {
+    /// Pages drivers allocated for MDLs and physically contiguous: about the
+    /// page database's "Driver locked" (measured 663 against 650 MB). Not the
+    /// GPU's and NPU's memory in RAM (3.8 GB of it with 500 MB of MDL pages).
+    pub driver_locked: u64,
+    /// The page database itself: an entry for every physical page.
+    pub page_database: u64,
 }
 
 /// All page files together, in bytes. Zero when the system has no page file.
