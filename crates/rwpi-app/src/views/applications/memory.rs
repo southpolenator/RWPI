@@ -10,10 +10,11 @@ use rwpi_data::model::attribution::{
 };
 use rwpi_data::model::memory::format_bytes;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, legend,
-    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, process_label,
+    process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column,
+    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
 };
 use crate::{
@@ -196,30 +197,37 @@ pub(super) fn controls(
 }
 
 /// Refresh row, scan summary, access notice and bar legend.
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let Some(memory) = &view.memory else {
         return Vec::new();
     };
     let a = &memory.attribution;
     let count = |kind: AppKind| a.apps.iter().filter(|app| app.kind == kind).count();
-    let summary = muted(format!(
-        "{} apps · {} services · {} Windows · {} kernel · {} processes · {} mapped files · \
-         scanned in {} ms ({} unchanged processes reused)",
-        count(AppKind::Application),
-        count(AppKind::Service),
-        count(AppKind::Windows),
-        count(AppKind::Kernel),
-        a.processes.len(),
-        // The collector keeps paths across scans; count those mapped now.
-        a.modules.iter().filter(|m| m.processes > 0).count(),
-        a.scan_duration.as_millis(),
-        a.reused_processes,
-    ));
+    let summary = Note::info(
+        format!(
+            "{} apps · {} services · {} Windows · {} kernel · {} processes · {} mapped \
+             files · scanned in {} ms ({} unchanged processes reused)",
+            count(AppKind::Application),
+            count(AppKind::Service),
+            count(AppKind::Windows),
+            count(AppKind::Kernel),
+            a.processes.len(),
+            // The collector keeps paths across scans; count those mapped now.
+            a.modules.iter().filter(|m| m.processes > 0).count(),
+            a.scan_duration.as_millis(),
+            a.reused_processes,
+        ),
+        format!(
+            "{} processes, scanned in {} ms",
+            a.processes.len(),
+            a.scan_duration.as_millis()
+        ),
+    );
     let mut lines = vec![summary];
     if a.inaccessible_processes > 0 {
         lines.push(view.access_notice(a, cx));
     }
-    lines.push(legend(&segment_styles(
+    lines.push(Note::legend(&segment_styles(
         view.breakdown,
         view.device_memory.is_some(),
     )));

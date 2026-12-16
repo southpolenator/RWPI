@@ -11,11 +11,12 @@ use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::network::{format_throughput, NetworkPeriod, Traffic};
 
 use super::summary_period::traffic_of;
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
-    notice, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, notice,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -147,20 +148,22 @@ pub(super) fn unavailable(view: &ApplicationsView, cx: &mut Context<Applications
     }
 }
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, true));
     if let Some((_, network)) = data(view) {
         let all = network.total();
-        lines.push(muted(format!(
-            "Counted {} received and {} sent over {}. Loopback traffic is included; the \
-             Network view counts only what the adapters carry.",
-            format_bytes(all.received),
-            format_bytes(all.sent),
-            format_period(network.covered),
-        )));
+        let (received, sent) = (format_bytes(all.received), format_bytes(all.sent));
+        lines.push(Note::info(
+            format!(
+                "Counted {received} received and {sent} sent over {}. Loopback traffic is \
+                 included; the Network view counts only what the adapters carry.",
+                format_period(network.covered),
+            ),
+            format!("In {received}, out {sent}"),
+        ));
     }
-    lines.push(legend(&[
+    lines.push(Note::legend(&[
         ("Received", RECEIVED_COLOR),
         ("Sent", SENT_COLOR),
     ]));

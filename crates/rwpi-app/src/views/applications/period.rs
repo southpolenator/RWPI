@@ -18,8 +18,9 @@ use rwpi_data::model::cpu_period::{
 };
 use rwpi_data::model::memory::format_bytes;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, Period, PeriodView, ProcessIdentity, RowCells, Rows, Sort, TableRow,
     TableSource, DETAIL_PROCESSES,
@@ -187,7 +188,7 @@ pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsVie
 
 /// When the period started, how long it is and what it saw; with `network`,
 /// also how much of it traffic was counted. Shared by every page showing it.
-pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
+pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Note> {
     let Some(PeriodView {
         cpu: p,
         since,
@@ -208,22 +209,27 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
     } else {
         "between two refreshes"
     };
-    let mut lines = vec![muted(format!(
-        "Since {since} ({}): {} processes, {started} started and {exited} exited since. \
-         The period starts with the app, or at Clear; processes that started and \
-         exited {unseen} are not counted.",
-        format_period(p.measured),
-        p.processes.len(),
-    ))];
+    let length = format_period(p.measured);
+    let mut lines = vec![Note::info(
+        format!(
+            "Since {since} ({length}): {} processes, {started} started and {exited} \
+             exited since. The period starts with the app, or at Clear; processes that \
+             started and exited {unseen} are not counted.",
+            p.processes.len(),
+        ),
+        format!("Since {since} ({length})"),
+    )];
     if let (true, Some(traffic)) = (network, traffic) {
         let mut text = String::new();
+        let mut short = None;
         // Counted less than the period, beyond the trace's start-up.
         if traffic.covered + COVERAGE_SLACK < p.measured {
+            let covered = format_period(traffic.covered);
             text.push_str(&format!(
-                "Traffic was counted for {} of the period: the trace runs only while \
-                 an Applications page shows it (Settings › Scanning). ",
-                format_period(traffic.covered)
+                "Traffic was counted for {covered} of the period: the trace runs only \
+                 while an Applications page shows it (Settings › Scanning). "
             ));
+            short = Some(format!("Traffic counted for {covered}"));
         }
         let unattributed = traffic.unattributed;
         if !unattributed.is_empty() {
@@ -233,9 +239,10 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
                 format_bytes(unattributed.received),
                 format_bytes(unattributed.sent)
             ));
+            short.get_or_insert_with(|| "Some traffic in no application".to_string());
         }
-        if !text.is_empty() {
-            lines.push(muted(text));
+        if let Some(short) = short {
+            lines.push(Note::info(text, short));
         }
     }
     lines
@@ -244,10 +251,10 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Div> {
 /// Traffic counted for less than the period by more than this is noted.
 const COVERAGE_SLACK: Duration = Duration::from_secs(5);
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(self::lines(view, false));
-    lines.push(legend(&[
+    lines.push(Note::legend(&[
         ("Kernel", KERNEL_COLOR),
         ("User mode", USER_COLOR),
         ("Exited, not split (estimated)", estimated_color()),

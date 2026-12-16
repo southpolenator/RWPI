@@ -20,6 +20,7 @@ use super::summary::{
     disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK, COL_GPU,
     COL_NETWORK, COL_NPU, COL_RAM, UNKNOWN,
 };
+use super::Note;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
@@ -249,18 +250,21 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, network(view).is_some()));
-    lines.push(muted(format!(
-        "RAM: freed if closed, from the latest scan (\"{UNKNOWN}\": exited, or started \
-         since the scan). CPU: the average over the period.{}",
-        if network(view).is_some() {
-            " Data: received and sent since the clear."
-        } else {
-            ""
-        }
-    )));
+    lines.push(Note::info(
+        format!(
+            "RAM: freed if closed, from the latest scan (\"{UNKNOWN}\": exited, or \
+             started since the scan). CPU: the average over the period.{}",
+            if network(view).is_some() {
+                " Data: received and sent since the clear."
+            } else {
+                ""
+            }
+        ),
+        "CPU averaged over the period",
+    ));
     lines.extend(super::summary::network_note(view));
     if let Some(memory) = view
         .memory

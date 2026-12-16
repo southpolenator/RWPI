@@ -14,8 +14,9 @@ use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::disk::{format_rate, AppsDisk, DiskBytes};
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
@@ -188,7 +189,7 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     let Some(cpu) = &view.cpu else {
         return lines;
@@ -200,14 +201,22 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         format_rate(total.read_bytes),
         format_rate(total.write_bytes),
     );
+    let mut short = format!(
+        "File I/O {} read, {} written",
+        format_rate(total.read_bytes),
+        format_rate(total.write_bytes),
+    );
     if let Some(disk) = &view.disk {
         let all: Vec<usize> = (0..cpu.processes.len()).collect();
         let b = disk_of(cpu, disk, &all);
-        line.push_str(&format!(
-            " Disk: {} read, {} written by processes",
+        let (read, written) = (
             format_rate(disk.rate(b.read)),
             format_rate(disk.rate(b.written)),
+        );
+        line.push_str(&format!(
+            " Disk: {read} read, {written} written by processes"
         ));
+        short = format!("Disk {read} read, {written} written");
         if !disk.unattributed.is_empty() {
             line.push_str(&format!(
                 ", {} by processes that exited unseen",
@@ -216,21 +225,27 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         }
         line.push('.');
     }
-    lines.push(muted(line));
+    lines.push(Note::info(line, short));
     if view.disk.is_none() {
         lines.push(if view.elevated {
-            muted("Physical disk I/O per application could not be counted (the event trace did not start; see the log).")
+            let text = "Physical disk I/O per application could not be counted (the event \
+                        trace did not start; see the log).";
+            Note::warning(muted(text), text, "Disk I/O not counted")
         } else {
-            view.restart_notice(
+            view.restart_note(
                 "Windows reports which application reads and writes the disk only to \
                  administrators; file I/O (cache hits included) is shown instead. "
                     .into(),
                 "to see disk I/O per application.",
+                "Disk I/O needs administrator rights",
                 cx,
             )
         });
     }
-    lines.push(legend(&[("Read", READ_COLOR), ("Write", WRITE_COLOR)]));
+    lines.push(Note::legend(&[
+        ("Read", READ_COLOR),
+        ("Write", WRITE_COLOR),
+    ]));
     lines
 }
 

@@ -16,6 +16,7 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::gpu::COL_GPU;
 use super::summary_period::instance;
+use super::Note;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
@@ -137,13 +138,14 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if data(view).is_some() {
-        lines.push(muted(
+        lines.push(Note::info(
             "GPU time: how long each application's work ran on its busiest engine since \
              the clear; Average: that engine's share of the time.",
+            "Busiest engine's time",
         ));
     }
     lines

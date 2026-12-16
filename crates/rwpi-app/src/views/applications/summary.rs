@@ -19,6 +19,7 @@ use rwpi_data::model::npu::AppsNpu;
 use rwpi_data::model::power::format_watts;
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
@@ -344,17 +345,16 @@ pub(super) fn disk_column(disk: bool, width: f32) -> ColumnSpec {
 
 /// Unelevated: that network use per application needs administrator rights
 /// (Windows counts it for no one else).
-pub(super) fn network_note(view: &ApplicationsView) -> Option<Div> {
+pub(super) fn network_note(view: &ApplicationsView) -> Option<Note> {
     (!view.elevated).then(|| {
-        muted(
-            "Network use and power per application need administrator rights: restart \
-             as administrator (the shield in the toolbar), or install the RWPI service \
-             (Settings › Service), to see them here.",
-        )
+        let text = "Network use and power per application need administrator rights: \
+                    restart as administrator (the shield in the toolbar), or install the \
+                    RWPI service (Settings › Service), to see them here.";
+        Note::warning(muted(text), text, "Network and power need admin rights")
     })
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     if let Some(cpu) = &view.cpu {
         let base = match (view.values, view.usable_ram) {
@@ -371,32 +371,41 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             ),
             (Values::Exact, _) => String::new(),
         };
-        lines.push(muted(format!(
-            "RAM: freed if closed (\"{UNKNOWN}\": started or exited since the scan). CPU: \
-             the average over the {} since the refresh before.{base}",
-            rwpi_data::model::cpu_period::format_period(cpu.interval)
-        )));
+        let period = rwpi_data::model::cpu_period::format_period(cpu.interval);
+        lines.push(Note::info(
+            format!(
+                "RAM: freed if closed (\"{UNKNOWN}\": started or exited since the scan). \
+                 CPU: the average over the {period} since the refresh before.{base}"
+            ),
+            format!("CPU over the {period}"),
+        ));
         lines.push(super::cpu::system_line(cpu));
         if traffic_data(view).is_some() {
-            lines.push(muted(
+            lines.push(Note::info(
                 "Network: data received and sent per second over the last update, in \
                  bits per second.",
+                "Network in bits/s",
             ));
         }
     }
     if view.elevated {
-        lines.push(muted(match view.energy.as_deref() {
-            None => "Power: waiting for Windows' energy estimate (it makes one about once a \
-                     minute)."
-                .to_string(),
-            Some(energy) => format!(
-                "Power: Windows' latest energy estimate, over {} s; {} of the {} it \
-                 estimated is of no running process (exited since, or interrupts).",
-                energy.duration_ms / 1000,
-                format_watts(energy.unmatched),
-                format_watts(energy.total)
+        lines.push(match view.energy.as_deref() {
+            None => Note::info(
+                "Power: waiting for Windows' energy estimate (it makes one about once a \
+                 minute).",
+                "Power: waiting for Windows' estimate",
             ),
-        }));
+            Some(energy) => Note::info(
+                format!(
+                    "Power: Windows' latest energy estimate, over {} s; {} of the {} it \
+                     estimated is of no running process (exited since, or interrupts).",
+                    energy.duration_ms / 1000,
+                    format_watts(energy.unmatched),
+                    format_watts(energy.total)
+                ),
+                format!("Power: {} estimated", format_watts(energy.total)),
+            ),
+        });
     }
     lines.extend(super::summary::network_note(view));
     if let Some(memory) = view

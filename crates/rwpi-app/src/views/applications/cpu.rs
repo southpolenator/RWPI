@@ -14,8 +14,9 @@ use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::cpu_period::format_period;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
@@ -129,23 +130,26 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
 }
 
 /// How busy the processors were and how much of it no process was charged for.
-pub(super) fn system_line(cpu: &AppsCpu) -> Div {
+pub(super) fn system_line(cpu: &AppsCpu) -> Note {
     let processes = cpu.processes_total();
     let unattributed = if cpu.exit_events {
         "rounding"
     } else {
         "processes that started and exited between updates, and rounding"
     };
-    muted(format!(
-        "Processors {} busy: processes {} (kernel {}), interrupts {}, DPCs {} (drivers' \
-         work, charged to no process), not attributed {} ({unattributed})",
-        format_share(cpu.system.busy),
-        format_share(processes.total()),
-        format_share(processes.kernel),
-        format_share(cpu.system.interrupt),
-        format_share(cpu.system.dpc),
-        format_share(cpu.system.unattributed),
-    ))
+    Note::info(
+        format!(
+            "Processors {} busy: processes {} (kernel {}), interrupts {}, DPCs {} \
+             (drivers' work, charged to no process), not attributed {} ({unattributed})",
+            format_share(cpu.system.busy),
+            format_share(processes.total()),
+            format_share(processes.kernel),
+            format_share(cpu.system.interrupt),
+            format_share(cpu.system.dpc),
+            format_share(cpu.system.unattributed),
+        ),
+        format!("Processors {} busy", format_share(cpu.system.busy)),
+    )
 }
 
 /// Unattributed processor time worth a notice: more than rounding.
@@ -157,24 +161,25 @@ pub(super) fn unattributed_notice(
     view: &ApplicationsView,
     cpu: &AppsCpu,
     cx: &mut Context<ApplicationsView>,
-) -> Option<Div> {
+) -> Option<Note> {
     (!cpu.exit_events && !view.elevated && cpu.system.unattributed >= NOTICEABLY_UNATTRIBUTED).then(
         || {
-            view.restart_notice(
+            let share = format_share(cpu.system.unattributed);
+            view.restart_note(
                 format!(
-                    "{} of processor time went to no listed process: most likely to \
+                    "{share} of processor time went to no listed process: most likely to \
                      processes that started and exited between two updates, which \
-                     Windows reports only to administrators. ",
-                    format_share(cpu.system.unattributed)
+                     Windows reports only to administrators. "
                 ),
                 "to count them in their applications.",
+                format!("{share} to no listed process"),
                 cx,
             )
         },
     )
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let Some(cpu) = &view.cpu else {
         return Vec::new();
     };
@@ -185,22 +190,25 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         legend_items.push(("Exited, not split (estimated)", estimated_color()));
     }
     let mut lines = vec![
-        muted(format!(
-            "{} apps · {} services · {} Windows · {} kernel · {} processes · {} threads · \
-             {} handles · CPU over the {} since the refresh before",
-            count(AppKind::Application),
-            count(AppKind::Service),
-            count(AppKind::Windows),
-            count(AppKind::Kernel),
-            cpu.processes.iter().filter(|p| p.exit.is_none()).count(),
-            format_count(u64::from(total.threads)),
-            format_count(u64::from(total.handles)),
-            format_period(cpu.interval),
-        )),
+        Note::info(
+            format!(
+                "{} apps · {} services · {} Windows · {} kernel · {} processes · {} \
+                 threads · {} handles · CPU over the {} since the refresh before",
+                count(AppKind::Application),
+                count(AppKind::Service),
+                count(AppKind::Windows),
+                count(AppKind::Kernel),
+                cpu.processes.iter().filter(|p| p.exit.is_none()).count(),
+                format_count(u64::from(total.threads)),
+                format_count(u64::from(total.handles)),
+                format_period(cpu.interval),
+            ),
+            format!("CPU over the {}", format_period(cpu.interval)),
+        ),
         system_line(cpu),
     ];
     lines.extend(unattributed_notice(view, cpu, cx));
-    lines.push(legend(&legend_items));
+    lines.push(Note::legend(&legend_items));
     lines
 }
 

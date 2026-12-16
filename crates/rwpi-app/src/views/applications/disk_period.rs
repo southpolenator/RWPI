@@ -13,8 +13,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::disk::{READ_COLOR, WRITE_COLOR};
 use super::summary_period::instance;
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
@@ -163,42 +164,45 @@ pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if let Some((_, disk)) = data(view) {
         match disk {
             Some(disk) => {
                 let all = disk.total();
-                let mut text = format!(
-                    "Disk I/O counted: {} read and {} written.",
-                    format_bytes(all.read),
-                    format_bytes(all.written)
-                );
+                let (read, written) = (format_bytes(all.read), format_bytes(all.written));
+                let mut text = format!("Disk I/O counted: {read} read and {written} written.");
+                let mut short = format!("Disk {read} read, {written} written");
                 if disk.covered + std::time::Duration::from_secs(5)
                     < data(view).map_or(disk.covered, |(p, _)| p.measured)
                 {
+                    let covered = rwpi_data::model::cpu_period::format_period(disk.covered);
                     text.push_str(&format!(
-                        " It was counted for {} of the period: the trace runs only while \
-                         an Applications page shows it (Settings › Scanning).",
-                        rwpi_data::model::cpu_period::format_period(disk.covered)
+                        " It was counted for {covered} of the period: the trace runs only \
+                         while an Applications page shows it (Settings › Scanning)."
                     ));
+                    short.push_str(&format!(", counted for {covered}"));
                 }
-                lines.push(muted(text));
+                lines.push(Note::info(text, short));
             }
             None if !view.elevated => lines.push(
-                view.restart_notice(
+                view.restart_note(
                     "Disk I/O per application is counted by a kernel event trace, which \
                  Windows lets only administrators start; file I/O is shown instead. "
                         .into(),
                     "to count disk I/O.",
+                    "Disk I/O needs administrator rights",
                     cx,
                 ),
             ),
             None => {}
         }
     }
-    lines.push(legend(&[("Read", READ_COLOR), ("Write", WRITE_COLOR)]));
+    lines.push(Note::legend(&[
+        ("Read", READ_COLOR),
+        ("Write", WRITE_COLOR),
+    ]));
     lines
 }
 

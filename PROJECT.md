@@ -100,7 +100,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -353,8 +353,13 @@ CPU tab's total load are the same readings.
   right Summary's Values, Memory's Shared pages and Bars, and the Period with
   Clear (always buttons: it changes what the figures mean); the table, which
   takes the height left (and the detail panel beside it); a footer with what
-  the figures cover (notices, legends), one line each, cut short unless
-  expanded with its chevron. The page measures its own width (`Fit`): from
+  the figures cover, warnings and legends (`notes.rs`, `Note`): one line of
+  their short forms, each in full in its tooltip ("ⓘ Processors 24% busy" on
+  the left, warning chips, which open the footer, and the legend on the
+  right; the explanations give way first when the line is too narrow), or
+  every note in full with its chevron. Measured at 175 %, 900 px tall: the
+  footer was ~5 lines and left ~4 table rows; now one line, ~19 rows. The
+  page measures its own width (`Fit`): from
   1100 px the options are button groups, below that buttons opening a menu each
   (`choice`), below 700 px the filter is narrower and the chip and refresh time
   short (in full in the chip's tooltip).

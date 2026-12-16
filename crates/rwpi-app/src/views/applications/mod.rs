@@ -17,6 +17,7 @@ mod gpu_period;
 mod memory;
 mod network;
 mod network_period;
+mod notes;
 mod npu;
 mod npu_period;
 mod period;
@@ -71,6 +72,7 @@ use crate::{
 };
 
 use memory::Breakdown;
+use notes::{Note, NoteKind};
 use summary::Values;
 use table::{AppsTable, RowCells, TableCol};
 
@@ -1130,18 +1132,20 @@ impl ApplicationsView {
 
     /// Explains unreadable processes and what would make them readable; when not
     /// elevated, offers the elevated restart as a link.
-    fn access_notice(&self, a: &Attribution, cx: &mut Context<Self>) -> Div {
+    fn access_notice(&self, a: &Attribution, cx: &mut Context<Self>) -> Note {
         let unreadable = format!(
             "{} of {} processes could not be read",
             a.inaccessible_processes,
             a.processes.len()
         );
+        let short = format!("{} processes unreadable", a.inaccessible_processes);
         let effect = "only their private memory is known, so shared and total figures \
                       marked \"≥\" are lower bounds (\"–\": unknown).";
         if self.elevated {
-            return notice(format!("{unreadable} (protected processes); {effect}"));
+            let text = format!("{unreadable} (protected processes); {effect}");
+            return Note::warning(notice(text.clone()), text, short);
         }
-        self.restart_notice(
+        self.restart_note(
             format!(
                 "{unreadable} (other users' processes, services, protected processes); \
                  {effect} Windows also hides from non-administrators how many processes \
@@ -1149,8 +1153,21 @@ impl ApplicationsView {
                  estimated (*). "
             ),
             "to read most processes and get exact share counts.",
+            short,
             cx,
         )
+    }
+
+    /// A warning note ending in the restart link followed by `after`.
+    fn restart_note(
+        &self,
+        text: String,
+        after: &str,
+        short: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Note {
+        let full = format!("{text}{RESTART_LINK} {after}");
+        Note::warning(self.restart_notice(text, after, cx), full, short)
     }
 
     /// A notice ending in the restart link followed by `after`.
@@ -1265,10 +1282,61 @@ impl ApplicationsView {
             )
     }
 
-    /// What the figures cover, notices and legends, under the table: one line
-    /// each, so the table keeps its height in a narrow page, or in full.
-    fn footer(&self, status: Vec<Div>, cx: &mut Context<Self>) -> Div {
+    /// What the figures cover, notices and legends, under the table: in full,
+    /// or one line of their short forms (each in full in its tooltip), so the
+    /// table keeps its height.
+    fn footer(&self, notes: Vec<Note>, cx: &mut Context<Self>) -> Div {
         let open = self.footer_open;
+        let content = if open {
+            div()
+                .flex_col()
+                .gap_1()
+                .children(notes.into_iter().map(|note| note.full))
+        } else {
+            let (mut infos, mut warnings, mut legends) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, note) in notes.into_iter().enumerate() {
+                match note.kind {
+                    NoteKind::Info => infos.push(
+                        div()
+                            .id(("footer-note", i))
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(format!("ⓘ {}", note.short))
+                            .tooltip(tooltip::text(note.text)),
+                    ),
+                    NoteKind::Warning => warnings.push(
+                        div()
+                            .id(("footer-note", i))
+                            // Warnings matter more than the explanations,
+                            // which give way first.
+                            .flex_none()
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .bg(rgb(theme::chrome()))
+                            .cursor_pointer()
+                            .child(format!("⚠ {}", note.short))
+                            .tooltip(tooltip::text(note.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.footer_open = true;
+                                cx.notify();
+                            })),
+                    ),
+                    NoteKind::Legend => legends.push(note.full.flex_none().flex_nowrap()),
+                }
+            }
+            div()
+                .items_center()
+                .gap_4()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(rgb(theme::text_muted()))
+                .children(infos)
+                .child(div().flex_1())
+                .children(warnings)
+                .children(legends)
+        };
         div()
             .flex_none()
             .flex()
@@ -1278,21 +1346,7 @@ impl ApplicationsView {
             .py_2()
             .border_t_1()
             .border_color(rgb(theme::border()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(status.into_iter().map(|line| {
-                        if open {
-                            line
-                        } else {
-                            line.flex_nowrap().truncate()
-                        }
-                    })),
-            )
+            .child(content.flex().flex_1().min_w(px(0.)))
             .child(
                 Button::new("footer-toggle")
                     .ghost()
@@ -1303,7 +1357,7 @@ impl ApplicationsView {
                         CHEVRON_UP_ICON
                     }))
                     .tooltip(if open {
-                        "One line per note"
+                        "One line of short notes"
                     } else {
                         "Show the notes in full"
                     })

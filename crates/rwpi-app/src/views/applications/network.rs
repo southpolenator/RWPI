@@ -18,8 +18,9 @@ use rwpi_data::model::network::{
 };
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
@@ -169,7 +170,7 @@ pub(super) fn columns(traffic: bool) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     let (Some(cpu), Some(network)) = (&view.cpu, &view.network) else {
         return lines;
@@ -190,7 +191,12 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             format_count(network.orphaned.into())
         ));
     }
-    lines.push(muted(summary));
+    let short = format!(
+        "{} TCP connections · {} UDP endpoints",
+        format_count(counts.connections.into()),
+        format_count(counts.udp.into()),
+    );
+    lines.push(Note::info(summary, short));
     match total.throughput {
         Some(t) => {
             let mut line = format!(
@@ -206,23 +212,33 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
                     format_throughput(unseen)
                 ));
             }
-            line.push_str(". Loopback traffic is included; the Network view counts only what the adapters carry.");
-            lines.push(muted(line));
-            lines.push(legend(&[
+            line.push_str(
+                ". Loopback traffic is included; the Network view counts only what the \
+                 adapters carry.",
+            );
+            let short = format!(
+                "In {}, out {}",
+                format_throughput(t.received),
+                format_throughput(t.sent),
+            );
+            lines.push(Note::info(line, short));
+            lines.push(Note::legend(&[
                 ("Received", RECEIVED_COLOR),
                 ("Sent", SENT_COLOR),
             ]));
         }
-        None if view.elevated => lines.push(muted(
-            "Traffic per application could not be measured (the event trace did not \
-             start; see the log).",
-        )),
+        None if view.elevated => {
+            let text = "Traffic per application could not be measured (the event trace did \
+                        not start; see the log).";
+            lines.push(Note::warning(muted(text), text, "Traffic not measured"));
+        }
         None => lines.push(
-            view.restart_notice(
+            view.restart_note(
                 "Windows reports how much each application sends and receives only to \
              administrators, so only sockets are shown. "
                     .into(),
                 "to see traffic per application.",
+                "Traffic needs administrator rights",
                 cx,
             ),
         ),

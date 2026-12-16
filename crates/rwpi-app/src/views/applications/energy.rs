@@ -16,11 +16,12 @@ use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::power::{format_watts, EnergyComponents};
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
-    notice, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, notice,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, muted};
 use crate::theme;
@@ -195,7 +196,7 @@ pub(super) fn unavailable(view: &ApplicationsView, cx: &mut Context<Applications
 pub(super) const WAITING: &str = "Waiting for Windows' energy estimate (it makes one about \
                                   once a minute)…";
 
-pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
     let Some((_, energy)) = data(view) else {
         return lines;
@@ -227,13 +228,19 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             format_watts(unknown)
         ));
     }
-    lines.push(muted(line));
-    lines.push(muted(
+    let short = format!(
+        "{} estimated, {} of no running process",
+        format_watts(energy.total),
+        format_watts(energy.unmatched),
+    );
+    lines.push(Note::info(line, short));
+    lines.push(Note::info(
         "CPU and GPU are the energy counters' figures shared out by processor and GPU \
          time; display, disk and network are Windows' models, the display charged to the \
          application in front.",
+        "Display, disk and network are modelled",
     ));
-    lines.push(legend(&PARTS));
+    lines.push(Note::legend(&PARTS));
     lines
 }
 

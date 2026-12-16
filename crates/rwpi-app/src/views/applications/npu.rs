@@ -12,6 +12,7 @@ use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::npu::{format_busy, AppsNpu, NpuProcess};
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
@@ -125,7 +126,7 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     let Some((_, npu)) = data(view) else {
         return lines;
@@ -146,7 +147,12 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
             format_busy(npu.unattributed.busy)
         ));
     }
-    lines.push(muted(line));
+    let short = format!(
+        "NPU busy {}, {} of memory",
+        format_share(npu.share(total.busy)),
+        format_bytes(total.memory)
+    );
+    lines.push(Note::info(line, short));
     lines
 }
 

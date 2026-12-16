@@ -15,6 +15,7 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::npu::COL_NPU;
 use super::summary_period::instance;
+use super::Note;
 use super::{
     app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
     table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
@@ -111,7 +112,7 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, false));
     if let Some((period, npu)) = data(view) {
@@ -127,7 +128,8 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
                 format_busy(npu.unattributed)
             ));
         }
-        lines.push(muted(text));
+        let short = format!("NPU time {}", format_busy(total));
+        lines.push(Note::info(text, short));
     }
     lines
 }

@@ -23,8 +23,9 @@ use rwpi_data::model::gpu::{
 use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::process_map::ProcessId;
 
+use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row, legend,
+    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
     process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
     Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
@@ -247,32 +248,45 @@ pub(super) fn columns(discrete: bool, traced: bool) -> Vec<ColumnSpec> {
     columns
 }
 
-pub(super) fn status(view: &ApplicationsView) -> Vec<Div> {
+pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     let Some((_, gpu)) = data(view) else {
         return lines;
     };
-    let memory = match &view.gpu_memory {
-        Some(m) => format!(
-            "GPU memory: from the graphics kernel's list of allocations and their users; \
-             an allocation several processes use is split between them, so Memory adds \
-             up to what the GPU holds in RAM ({}).",
-            format_bytes(m.total_resident)
+    let period = format_period(gpu.interval);
+    lines.push(Note::info(
+        format!(
+            "GPU: each application's busiest engine over the {period} since the refresh \
+             before, as Task Manager shows it; the bar shows on which kinds of engines \
+             its work ran."
         ),
-        None if view.elevated => "GPU memory: listing the GPU's allocations…".into(),
-        None => "GPU memory is as Windows reports it per process: a surface several \
-                 processes use (a window's contents, for one) counts in each of them, so \
-                 the column adds up to more than the GPU holds. Restart as administrator \
-                 to have it split between them."
-            .into(),
-    };
-    lines.push(muted(format!(
-        "GPU: each application's busiest engine over the {} since the refresh before, \
-         as Task Manager shows it; the bar shows on which kinds of engines its work ran. \
-         {memory}",
-        format_period(gpu.interval),
-    )));
-    lines.push(legend(&GROUPS));
+        format!("Busiest engine over the {period}"),
+    ));
+    lines.push(match &view.gpu_memory {
+        Some(m) => {
+            let total = format_bytes(m.total_resident);
+            Note::info(
+                format!(
+                    "GPU memory: from the graphics kernel's list of allocations and their \
+                     users; an allocation several processes use is split between them, \
+                     so Memory adds up to what the GPU holds in RAM ({total})."
+                ),
+                format!("Memory split by use, {total}"),
+            )
+        }
+        None if view.elevated => Note::info(
+            "GPU memory: listing the GPU's allocations…",
+            "Listing GPU memory…",
+        ),
+        None => Note::info(
+            "GPU memory is as Windows reports it per process: a surface several processes \
+             use (a window's contents, for one) counts in each of them, so the column adds \
+             up to more than the GPU holds. Restart as administrator to have it split \
+             between them.",
+            "GPU memory overlaps between processes",
+        ),
+    });
+    lines.push(Note::legend(&GROUPS));
     lines
 }
 
