@@ -6,6 +6,8 @@
 #
 # Usage (Windows PowerShell 5.1 or later):  powershell -File make-icon.ps1
 
+param([string]$MsixAssets)
+
 Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
@@ -90,6 +92,14 @@ function Get-PngBytes($bmp) {
     $ms = New-Object System.IO.MemoryStream
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $ms.ToArray()
+}
+
+if ($MsixAssets) {
+    foreach ($size in 44, 50, 150) {
+        $path = Join-Path $MsixAssets "Logo$size.png"
+        [System.IO.File]::WriteAllBytes($path, (Get-PngBytes (Render-Icon $size)))
+    }
+    return
 }
 
 # 32-bit BGRA DIB as stored in an ICO: header with doubled height, bottom-up pixel rows,

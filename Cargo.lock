@@ -5368,7 +5368,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rwpi-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "rwpi-data"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5398,10 +5398,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "rwpi-service"
-version = "0.1.0"
+name = "rwpi-msix"
+version = "1.0.0"
 dependencies = [
  "anyhow",
+]
+
+[[package]]
+name = "rwpi-service"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "embed-resource",
  "rwpi-data",
  "tracing",
  "tracing-subscriber",

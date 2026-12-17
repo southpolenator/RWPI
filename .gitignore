@@ -1,2 +1,6 @@
 /target
 /.zed
+
+# Local Partner Center identity and generated installers
+msix-store.json
+*.msix

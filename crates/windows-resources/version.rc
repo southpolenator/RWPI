@@ -1,0 +1,25 @@
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION RWPI_VERSION_PARTS
+PRODUCTVERSION RWPI_VERSION_PARTS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", RWPI_DESCRIPTION
+            VALUE "FileVersion", RWPI_VERSION
+            VALUE "InternalName", RWPI_NAME
+            VALUE "OriginalFilename", RWPI_FILENAME
+            VALUE "ProductName", "Rust Windows Performance Insights"
+            VALUE "ProductVersion", RWPI_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -9,6 +9,7 @@ Windows performance monitoring app written in Rust, with a GPUI front end.
 | `rwpi-data` | The data library: data model and computations (`model`), Windows data sources (`collectors`), worker threads (`provider`), the RWPI service's protocol (`service`) |
 | `rwpi-service` | The RWPI service: makes the calls that need administrator rights for the UI |
 | `rwpi-app` | GPUI application: window, views, reusable components, theme |
+| `rwpi-msix` | Windows installer build target (`cargo msix`) |
 
 Data flow: `collectors` (worker threads) -> (channel) -> data provider cache -> `app` views
 and widgets, which demand what they show; see [PROJECT.md](PROJECT.md), "Data provider".
@@ -45,12 +46,82 @@ The first build takes several minutes to compile GPUI. To launch RWPI again,
 open `target\release\rwpi.exe`. The app runs without administrator rights or
 the optional service. Use the release build for performance measurements.
 
+To check the version, right-click `rwpi.exe` or `rwpi-service.exe` in File
+Explorer and choose **Properties › Details**. Both **File version** and
+**Product version** come from the workspace version in `Cargo.toml`.
+
 **Getting `E0658` for `drop_guard`?** The pinned `gpui-pre` 0.3.16 uses
 [`std::mem::DropGuard`](https://doc.rust-lang.org/stable/std/mem/struct.DropGuard.html),
 which became stable in Rust 1.100.0. If `rustc -Vv` still shows an older
 compiler after the update, check `rustup show` for an override. You can select
 the updated toolchain for just this command with
 `cargo +stable run --release --locked -p rwpi-app`.
+
+### Build the MSIX installer
+
+Run this from the repository root with the Windows SDK's packaging tools installed.
+
+```powershell
+cargo msix
+```
+
+The target builds both release executables for x64 and uses `MakeAppx.exe` to
+create `target\msix\RWPI_1.0.0.0_x64_unsigned.msix` for workspace version
+`1.0.0`. The package requires Windows 10 version 2004 or later, or Windows 11.
+The first build uses a separate Cargo output directory and can take several minutes.
+
+#### Microsoft Store submission
+
+Each checkout used for publishing needs the three [Partner Center identity fields](https://learn.microsoft.com/en-us/windows/apps/publish/view-app-identity-details)
+in `tools\msix\msix-store.json`. Git ignores this file. To create it once in a
+fresh checkout, run the following from the repository root and paste each value
+when prompted.
+
+```powershell
+@{
+    Name = Read-Host 'Package/Identity/Name'
+    Publisher = Read-Host 'Package/Identity/Publisher (including CN=)'
+    PublisherDisplayName = Read-Host 'Package/Properties/PublisherDisplayName'
+} | ConvertTo-Json | Out-File -LiteralPath 'tools\msix\msix-store.json' -Encoding utf8 -NoClobber
+```
+
+Build the Store package from the repository root.
+
+```powershell
+cargo msix --store
+```
+
+For version 1.0.0, upload `target\msix\RWPI_1.0.0.0_x64_store.msix`.
+The package contains the Store identity in its manifest.
+[Microsoft signs the Store package](https://learn.microsoft.com/en-us/windows/apps/publish/store-readiness-checklist).
+For the restricted capability review, explain that `runFullTrust` runs the Win32
+performance monitor and `allowElevation` supports user-requested UAC prompts for
+administrator restart and management of the optional RWPI service.
+
+#### Local installation
+
+**Windows requires a trusted signature for normal installation.** To sign during
+the build, use the thumbprint of a code-signing certificate with a private key
+in the current user's Personal certificate store. Replace the example value.
+
+```powershell
+$env:RWPI_MSIX_CERT_SHA1 = 'your 40-character certificate thumbprint'
+cargo msix
+```
+
+The target uses the certificate subject as the package publisher and signs with
+the SDK's [SignTool](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool).
+Open `target\msix\RWPI_1.0.0.0_x64.msix` on a machine that trusts the certificate.
+The unsigned package uses `CN=RWPI` for signing separately.
+
+For updates, keep the same publisher and bump `[workspace.package].version` in
+the root `Cargo.toml`. Run `cargo build --workspace` to refresh `Cargo.lock`,
+then `cargo msix`. For example, `1.0.1` produces MSIX version `1.0.1.0`.
+If you installed the earlier `0.1.0` test package, it already used `1.0.1.0`.
+Windows treats `1.0.0.0` as a downgrade from that test package.
+
+Launch **Windows Performance Insights** from Start. The service remains optional. If you install it
+from Settings, remove it from Settings before uninstalling RWPI to remove both.
 
 ### The RWPI service: elevated data without running the UI as administrator
 
