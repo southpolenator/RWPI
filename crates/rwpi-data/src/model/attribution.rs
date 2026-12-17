@@ -219,12 +219,14 @@ pub struct MemoryUse {
     pub share_estimated: Shared,
     /// RAM held for GPU and NPU work (from the graphics kernel: NPUs' counters, or
     /// elevated, the fair share of resident allocations of integrated GPUs and
-    /// NPUs, whose memory is RAM). Part of it is in the working sets as shared
-    /// memory without a file; the rest is held for the device only and is in no
-    /// working set.
+    /// NPUs, whose memory is RAM). Part of it is in the working sets, mapped as
+    /// shared memory without a file or as a file (the Intel NPU driver runs a
+    /// compiled model from its cache file, mapped into the process); the rest is
+    /// held for the device only and is in no working set.
     pub device: u64,
     /// The part of `device` estimated to be in no working set: per process, `device`
-    /// less its shared memory without a file, which may hold the rest. A lower
+    /// less its mapped pages (data files and shared memory without a file), which
+    /// may hold the rest. A lower
     /// bound; counted in totals and "freed if closed", which the scan alone would
     /// miss.
     pub device_unmapped: u64,
@@ -486,9 +488,10 @@ pub struct Attribution {
 impl Attribution {
     /// Adds the RAM each process holds for GPU and NPU work (`by_pid`, read right
     /// after the scan; every scanned process is running, so a PID names it). The
-    /// device memory a process has mapped is among its shared memory without a
-    /// file, so
-    /// at most that much is already counted; the rest is in no working set and is
+    /// device memory a process has mapped is among its mapped pages
+    /// ([`PageKind::Mapped`]: shared memory without a file, or a file the driver
+    /// mapped), so at most that much is already counted; the rest is in no
+    /// working set and is
     /// added to its totals and what closing it frees (see
     /// [`MemoryUse::device_unmapped`]). Replaces figures added before.
     pub fn add_device_memory(&mut self, by_pid: &HashMap<u32, u64>) {
@@ -496,7 +499,7 @@ impl Attribution {
             let device = by_pid.get(&p.pid).copied().unwrap_or(0);
             // Nothing of an unreadable process's shared memory is counted.
             let maybe_mapped = if p.accessible {
-                device.min(p.anonymous)
+                device.min(p.usage.shared[PageKind::Mapped.index()].full)
             } else {
                 0
             };
@@ -1232,6 +1235,33 @@ mod tests {
         assert_eq!(other.usage.device_unmapped, 5 * PAGE);
         assert_eq!(other.usage.device_uncertain, 0);
         assert_eq!(other.freed_if_closed(), 9 * PAGE);
+    }
+
+    #[test]
+    fn device_memory_mapped_from_a_file_is_not_counted_twice() {
+        // The Intel NPU driver runs a compiled model from its cache file, mapped
+        // into the process: the NPU's memory is those file pages (measured with
+        // tests/npu_memory.rs). Here 20 pages of a mapped file and 30 of NPU
+        // memory: at most 20 are already counted.
+        let model: Vec<SharedFilePage> = (0..20)
+            .map(|page| SharedFilePage {
+                page: FilePage { file: 1, page },
+                kind: PageKind::Mapped,
+            })
+            .collect();
+        let mut code_pages = vec![code(0, 0)];
+        code_pages.extend(model);
+        let mut a = attribute(&scan(vec![proc(1, "ai.exe", 2, code_pages)]));
+        let before = app(&a, "ai.exe").freed_if_closed();
+        assert_eq!(before, 23 * PAGE);
+        a.add_device_memory(&[(1, 30 * PAGE)].into());
+
+        let ai = app(&a, "ai.exe");
+        assert_eq!(ai.usage.device_unmapped, 10 * PAGE);
+        assert_eq!(ai.usage.device_uncertain, 20 * PAGE);
+        assert_eq!(ai.freed_if_closed(), before + 10 * PAGE);
+        // Code pages cannot hold device memory.
+        assert_eq!(ai.usage.sharing_uncertainty(), 20 * PAGE);
     }
 
     #[test]

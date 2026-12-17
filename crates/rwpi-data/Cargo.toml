@@ -62,6 +62,10 @@ harness = false
 name = "gpu_usage"
 harness = false
 
+[[test]]
+name = "npu_memory"
+harness = false
+
 [dev-dependencies]
 # Encodings compared in examples/wire_cost.rs; not in the app or the service.
 postcard.workspace = true
@@ -69,11 +73,13 @@ bincode.workspace = true
 rmp-serde.workspace = true
 serde_json.workspace = true
 
-# Direct3D for the GPU test's helper processes only; not in the app.
+# Direct3D for the GPU test's helper processes, and loading OpenVINO for the
+# NPU test's; not in the app.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
 ] }

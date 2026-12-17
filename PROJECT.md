@@ -88,6 +88,7 @@ crates/
     examples/kernel_memory_probe.rs  experiment: pool tags and their owners, big pool, and (elevated) the physical page database
     tests/freed_if_closed.rs      end to end: "freed if closed" of helper process trees with known memory
     tests/gpu_usage.rs            end to end: GPU memory and time of helper processes with known use, and (elevated) the split of shared allocations
+    tests/npu_memory.rs           end to end (NPU and OpenVINO): a model run on the NPU counted once in "freed if closed", which closing gives back
   rwpi-service/         the RWPI service, binary `rwpi-service` (service, console, install, uninstall)
   rwpi-app/             GPUI application, binary `rwpi`
     src/main.rs           entry point; GUI subsystem, console attach, logging init
@@ -1155,15 +1156,17 @@ startup.
 **GPU and NPU memory in Applications › Memory.** NPU memory is RAM (DXCore
 reports no dedicated memory for the Intel NPU here), and so is an integrated
 GPU's. The working-set scan sees only the part
-mapped into the owning processes, as shared memory without a file; the rest is
-held for the device only and is in no working set. After each scan, elevated,
+mapped into the owning processes, as shared memory without a file or as a file
+the driver mapped; the rest is held for the device only and is in no working
+set. After each scan, elevated,
 the allocation snapshot gives each process's fair share of resident allocations
 of integrated GPUs and NPUs (a discrete card's memory is not RAM); unelevated,
 `graphics::DeviceMemory` reads each process's NPU memory (PDH `GPU Process
 Memory(*luid_<npu>*)\Shared Usage`, ~26 µs; GPUs' counters overlap, so none for
 GPUs). `Attribution::add_device_memory` adds, per process, that memory less its
-file-less shared memory (which may hold the rest) to its totals and "freed if
-closed" (`MemoryUse::device_unmapped`).
+mapped pages (`PageKind::Mapped`: data files and file-less shared memory, which
+may hold the rest) to its totals and "freed if closed"
+(`MemoryUse::device_unmapped`).
 That is a lower bound, never a double count; the part that may or may not be
 mapped (`device_uncertain`) joins the "*" uncertainty. An unreadable process's
 shared memory is not counted at all, so all of its device memory is added. The
@@ -1171,13 +1174,31 @@ page has a column labelled for what it counts ("GPU & NPU" elevated, "NPU"
 unelevated, none without either) and a "GPU & NPU, in no working set" bar
 segment.
 
-Measured on the development machine (`WorkloadsSessionHost`, Windows' AI
-features): elevated, the scan saw 1.4 GB shared within the app, mostly mapped
-model files (`phi_36_lora.data` 870 MB, compiled OpenVINO blobs), not NPU
-buffers; the process with 1.8 GB of NPU memory had 18.5 MB of file-less shared
-memory, so ≥ 1.78 GB was in no working set, while smaller processes' NPU memory
-matched their file-less shared memory (mapped). "Freed if closed" went from 1.4 to
-3.2 GB (unelevated from ≥ 53 MB to ≥ 2.1 GB).
+**Mapped files hold NPU memory.** Until this was found, only file-less shared
+memory was taken off, and a model counted twice. `tests/npu_memory.rs` runs a
+model (one 128 MiB FP16 matrix multiplication, its result checked) on the NPU
+with OpenVINO, as Windows' AI features do, in helpers that read the weights
+through a mapping (OpenVINO's default), release the model once compiled, or
+read it into memory (`ENABLE_MMAP` off). The Intel NPU driver (32.0.100.5540)
+caches the compiled model in a file
+(`%LOCALAPPDATA%\Intel\NPU\…`, 128.6 MiB), maps it into the process and runs
+the NPU from those pages: the NPU's 147 MiB for the process was 128.6 MiB of
+that file and 18.6 MiB of file-less shared memory. Before the fix each helper
+showed 3× the model over an idle one (model file, cache file, and the cache
+file again as NPU memory: "freed" 390 MiB) where closing it gave back
+274–314 MiB; with it 2×, and RWPI's figure was at most what closing gave back,
+within the reading's noise (unelevated: 262–272 MiB said, 238–443 MiB given
+back; elevated, through the service: 289 MiB said, 280–294 MiB given back). Closing gives back more than said, also an
+idle helper (40–90 MiB more): memory in no working set (the process's kernel
+memory, the driver's for its context) and what other programs did meanwhile,
+so the test checks only that RWPI never says more. The earlier
+measurement of `WorkloadsSessionHost` (Windows' AI features, OpenVINO blobs
+mapped: 1.8 GB of NPU memory against 18.5 MB of file-less shared memory,
+"freed if closed" 1.4 → 3.2 GB) counted its compiled models twice the same way;
+it has not been measured again. The test needs an NPU and OpenVINO
+(`RWPI_OPENVINO_DIR`, the folder with `openvino_c.dll`; `INTEL_OPENVINO_DIR`;
+or the `PATH`), else it is skipped; it deletes what the driver cached for its
+models.
 
 GPU memory is not added the same way: PDH's per-process figures for a GPU count
 shared surfaces (window contents) in every process that opened them, so they do
