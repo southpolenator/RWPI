@@ -10,6 +10,7 @@
 //! full samples (their names) and, for the selected entry only, the CPU's full
 //! samples (process counts) or memory snapshots (commit, pools).
 
+use crate::i18n as tr;
 use std::time::Duration;
 
 use gpui::{
@@ -99,14 +100,14 @@ pub enum Target {
 impl Target {
     fn label(self) -> &'static str {
         match self {
-            Target::Cpu => "Open the CPU view",
-            Target::Memory => "Open the RAM view",
-            Target::Disk => "Open the Disk view",
-            Target::Network => "Open the Network view",
-            Target::Gpu => "Open the GPU view",
-            Target::Npu => "Open the NPU view",
-            Target::Bluetooth => "Open the Bluetooth view",
-            Target::Power => "Open the Power view",
+            Target::Cpu => tr::open_the_cpu_view(),
+            Target::Memory => tr::open_the_ram_view(),
+            Target::Disk => tr::open_the_disk_view(),
+            Target::Network => tr::open_the_network_view(),
+            Target::Gpu => tr::open_the_gpu_view(),
+            Target::Npu => tr::open_the_npu_view(),
+            Target::Bluetooth => tr::open_the_bluetooth_view(),
+            Target::Power => tr::open_the_power_view(),
         }
     }
 }
@@ -371,7 +372,7 @@ impl Render for OverviewView {
                 Some(page) => render_page(page, self.chart_bounds.clone(), cx),
                 None => div()
                     .text_color(rgb(theme::text_muted()))
-                    .child("Collecting data…")
+                    .child(tr::collecting_data())
                     .into_any_element(),
             },
         };
@@ -494,7 +495,7 @@ fn traffic_chart(runs: Vec<Vec<StackedPoint<2>>>, size: Size) -> Chart {
         runs,
         colors: [Some(NETWORK_COLOR), Some(NETWORK_SENT_COLOR)],
         max,
-        label: "Throughput",
+        label: tr::throughput(),
         top: format_bits(max as f64),
     }
 }
@@ -508,11 +509,7 @@ fn traffic_values(t: Throughput) -> [u64; 2] {
 
 /// "S: 72.0 Kbps R: 56.0 Kbps", as Task Manager.
 fn traffic_line(t: Throughput) -> String {
-    format!(
-        "S: {}  R: {}",
-        format_bits(t.sent * 8.),
-        format_bits(t.received * 8.)
-    )
+    tr::send_receive(format_bits(t.sent * 8.), format_bits(t.received * 8.))
 }
 
 fn cpu_chart(size: Size, cx: &App) -> Chart {
@@ -520,7 +517,7 @@ fn cpu_chart(size: Size, cx: &App) -> Chart {
     let runs = runs(&history, size.span(), |p| {
         Some([hundredths(p.total.usage.into()), 0])
     });
-    percent_chart(runs, CPU_COLOR, "% Utilization")
+    percent_chart(runs, CPU_COLOR, tr::percent_utilization())
 }
 
 fn memory_chart(size: Size, cx: &App) -> Chart {
@@ -534,7 +531,7 @@ fn memory_chart(size: Size, cx: &App) -> Chart {
         runs,
         colors: [Some(MEMORY_COLOR), None],
         max: usable,
-        label: "Memory in use",
+        label: tr::memory_in_use(),
         top: format_bytes(usable),
     }
 }
@@ -544,7 +541,7 @@ fn disk_chart(number: u32, size: Size, cx: &App) -> Chart {
     let runs = runs(&history, size.span(), |p| {
         Some([hundredths(p.usage.disk(number)?.active.into()), 0])
     });
-    percent_chart(runs, DISK_COLOR, "Active time")
+    percent_chart(runs, DISK_COLOR, tr::active_time())
 }
 
 fn network_chart(luid: u64, size: Size, cx: &App) -> Chart {
@@ -560,7 +557,7 @@ fn gpu_chart(id: u64, size: Size, cx: &App) -> Chart {
     let runs = runs(&history, size.span(), |p| {
         Some([hundredths(p.usage.gpu(id)?.busiest().into()), 0])
     });
-    percent_chart(runs, GPU_COLOR, "Busiest engine")
+    percent_chart(runs, GPU_COLOR, tr::busiest_engine())
 }
 
 fn npu_chart(id: u64, size: Size, cx: &App) -> Chart {
@@ -568,7 +565,7 @@ fn npu_chart(id: u64, size: Size, cx: &App) -> Chart {
     let runs = runs(&history, size.span(), |p| {
         Some([hundredths(p.usage.npu(id)?.utilization.into()), 0])
     });
-    percent_chart(runs, NPU_COLOR, "% Utilization")
+    percent_chart(runs, NPU_COLOR, tr::percent_utilization())
 }
 
 fn bluetooth_chart(size: Size, cx: &App) -> Chart {
@@ -601,9 +598,9 @@ fn power_chart(size: Size, cx: &App) -> Chart {
         colors: [Some(POWER_COLOR), None],
         max: hundredths(scale),
         label: if meters {
-            "Processor & memory power"
+            tr::processor_memory_power()
         } else {
-            "Battery discharge"
+            tr::battery_discharge()
         },
         top: format_watts(scale),
     }
@@ -621,11 +618,14 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
         .cloned()
         .collect();
     if !view.restart.is_empty() {
-        lines.push("Restart pending".into());
+        lines.push(tr::restart_pending().into());
     }
     entries.push(Entry {
         item: Item::System,
-        title: system.edition.clone().unwrap_or_else(|| "System".into()),
+        title: system
+            .edition
+            .clone()
+            .unwrap_or_else(|| tr::system().into()),
         lines,
         chart: None,
         color: theme::accent(),
@@ -658,7 +658,7 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
     });
     entries.push(Entry {
         item: Item::Memory,
-        title: "Memory".into(),
+        title: tr::memory().into(),
         lines: memory_line.into_iter().collect(),
         chart: Some(memory_chart(Size::Spark, cx)),
         color: MEMORY_COLOR,
@@ -679,7 +679,7 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
         lines.push(percent(u.active.into()));
         entries.push(Entry {
             item: Item::Disk(u.number),
-            title: info.map_or_else(|| format!("Disk {}", u.number), |i| i.name()),
+            title: info.map_or_else(|| tr::disk_index(u.number), |i| i.name()),
             lines,
             chart: Some(disk_chart(u.number, Size::Spark, cx)),
             color: DISK_COLOR,
@@ -704,7 +704,7 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
         lines.push(traffic_line(u.throughput));
         entries.push(Entry {
             item: Item::Network(u.luid),
-            title: info.map_or_else(|| "Network adapter".into(), |i| i.name.clone()),
+            title: info.map_or_else(|| tr::network_adapter().into(), |i| i.name.clone()),
             lines,
             chart: Some(network_chart(u.luid, Size::Spark, cx)),
             color: NETWORK_COLOR,
@@ -750,9 +750,9 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
         let mut lines = Vec::new();
         if let Some(usage) = bluetooth.usage() {
             lines.push(match usage.devices.len() {
-                0 => "No device connected".to_string(),
-                1 => "1 device connected".to_string(),
-                n => format!("{n} devices connected"),
+                0 => tr::no_device_connected().to_string(),
+                1 => tr::one_device_connected().to_string(),
+                n => tr::devices_connected(n),
             });
             lines.push(traffic_line(usage.total()));
         }
@@ -773,21 +773,21 @@ fn entries(view: &OverviewView, cx: &App) -> Vec<Entry> {
         if let Some(b) = battery {
             let level = b.level().map(|l| percent(l * 100.));
             lines.push(match level {
-                Some(level) => format!("{level}  {}", b.state()),
-                None => b.state().to_string(),
+                Some(level) => format!("{level}  {}", tr::battery_state(b)),
+                None => tr::battery_state(b).to_string(),
             });
         }
         if let Some(watts) = usage.and_then(|u| u.total()) {
-            lines.push(format!("Processor & memory {}", format_watts(watts)));
+            lines.push(tr::processor_memory_value(format_watts(watts)));
         } else if let Some(draw) = usage.and_then(|u| u.battery_draw()).filter(|d| *d > 0.) {
-            lines.push(format!("Drawing {}", format_watts(draw)));
+            lines.push(tr::drawing(format_watts(draw)));
         }
         entries.push(Entry {
             item: Item::Power,
             title: if battery.is_some() {
-                "Battery"
+                tr::battery()
             } else {
-                "Power"
+                tr::power()
             }
             .into(),
             lines,
@@ -890,34 +890,37 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
         Item::Cpu => {
             let data = provider.cpu.read(cx);
             let latest = data.history().points().last()?.clone();
-            let mut stats = vec![("Utilization", percent(latest.total.usage.into()))];
-            stats.extend(latest.mhz.map(|mhz| ("Speed", format_mhz(mhz))));
+            let mut stats = vec![(tr::utilization(), percent(latest.total.usage.into()))];
+            stats.extend(latest.mhz.map(|mhz| (tr::speed(), format_mhz(mhz))));
             let sample = data.sample();
             if let Some(s) = &sample {
-                stats.push(("Processes", format_count(s.processes.into())));
-                stats.push(("Threads", format_count(s.threads.into())));
-                stats.push(("Handles", format_count(s.handles.into())));
-                stats.push(("Up time", format_uptime(s.uptime)));
+                stats.push((tr::processes(), format_count(s.processes.into())));
+                stats.push((tr::threads(), format_count(s.threads.into())));
+                stats.push((tr::handles(), format_count(s.handles.into())));
+                stats.push((tr::up_time(), format_uptime(s.uptime)));
             }
             let mut facts = Vec::new();
             if let Some(base) = sample.as_ref().and_then(|s| s.base_mhz) {
-                facts.push(("Base speed".into(), format_mhz(base)));
+                facts.push((tr::base_speed().into(), format_mhz(base)));
             }
             if let Some(info) = &view.cpu_info {
-                facts.push(("Sockets".into(), info.sockets.len().to_string()));
-                facts.push(("Cores".into(), info.cores.len().to_string()));
+                facts.push((tr::sockets().into(), info.sockets.len().to_string()));
+                facts.push((tr::cores().into(), info.cores.len().to_string()));
                 facts.push((
-                    "Logical processors".into(),
+                    tr::logical_processors().into(),
                     info.logical_processors().to_string(),
                 ));
                 for group in info.cache_groups() {
-                    facts.push((format!("{} cache", group.name()), format_bytes(group.total)));
+                    facts.push((
+                        tr::cache_level(tr::cache_name(&group)),
+                        format_bytes(group.total),
+                    ));
                 }
             }
             if let Some(on) = view.system.virtualization {
                 facts.push((
-                    "Virtualization".into(),
-                    if on { "Enabled" } else { "Disabled" }.into(),
+                    tr::virtualization().into(),
+                    if on { tr::enabled() } else { tr::disabled() }.into(),
                 ));
             }
             Some(Page {
@@ -938,40 +941,40 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let u = data.usage()?;
             let usable = u.in_use + u.cache + u.free;
             let mut stats = vec![
-                ("In use", format_bytes(u.in_use)),
-                ("Available", format_bytes(u.cache + u.free)),
-                ("Cached", format_bytes(u.cache)),
+                (tr::in_use(), format_bytes(u.in_use)),
+                (tr::available(), format_bytes(u.cache + u.free)),
+                (tr::cached(), format_bytes(u.cache)),
             ];
             let mut facts = Vec::new();
             if let Some(snapshot) = data.snapshot() {
                 let c = &snapshot.counters;
                 stats.push((
-                    "Committed",
+                    tr::committed(),
                     format!(
                         "{} / {}",
                         format_bytes(c.commit_total),
                         format_bytes(c.commit_limit)
                     ),
                 ));
-                stats.push(("Paged pool", format_bytes(c.pool_paged_resident)));
-                stats.push(("Non-paged pool", format_bytes(c.pool_nonpaged)));
+                stats.push((tr::paged_pool(), format_bytes(c.pool_paged_resident)));
+                stats.push((tr::non_paged_pool(), format_bytes(c.pool_nonpaged)));
                 if c.compression_enabled {
                     facts.push((
-                        "Compressed (in RAM)".into(),
+                        tr::compressed_in_ram().into(),
                         format_bytes(c.compression_store),
                     ));
                 }
             }
             if let Some(installed) = u.hardware_reserved.checked_add(usable) {
-                facts.insert(0, ("Installed".into(), format_bytes(installed)));
+                facts.insert(0, (tr::installed().into(), format_bytes(installed)));
             }
-            facts.push(("Usable by Windows".into(), format_bytes(usable)));
+            facts.push((tr::usable_by_windows().into(), format_bytes(usable)));
             facts.push((
-                "Hardware reserved".into(),
+                tr::hardware_reserved().into(),
                 format_bytes(u.hardware_reserved),
             ));
             Some(Page {
-                title: "Memory".into(),
+                title: tr::memory().into(),
                 name: Some(format_bytes(usable + u.hardware_reserved)),
                 chart: Some(memory_chart(size, cx)),
                 stats,
@@ -989,19 +992,19 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
                     .find_map(|(i, _)| i.as_ref().filter(|i| i.number == number))
             });
             let stats = vec![
-                ("Active time", percent(u.active.into())),
-                ("Average response time", format_response(u.response)),
-                ("Read speed", format_rate(u.read)),
-                ("Write speed", format_rate(u.write)),
+                (tr::active_time(), percent(u.active.into())),
+                (tr::average_response_time(), format_response(u.response)),
+                (tr::read_speed(), format_rate(u.read)),
+                (tr::write_speed(), format_rate(u.write)),
             ];
             let mut facts = Vec::new();
             if let Some(info) = info {
-                facts.push(("Capacity".into(), format_bytes(info.size)));
+                facts.push((tr::capacity().into(), format_bytes(info.size)));
                 if let Some(kind) = disk_kind(info) {
-                    facts.push(("Type".into(), kind));
+                    facts.push((tr::device_type().into(), kind));
                 }
                 if info.removable {
-                    facts.push(("Removable".into(), "Yes".into()));
+                    facts.push((tr::removable().into(), tr::yes().into()));
                 }
                 for v in &info.volumes {
                     let name = match v.label.as_str() {
@@ -1010,12 +1013,12 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
                     };
                     facts.push((
                         name,
-                        format!("{} free of {}", format_bytes(v.free), format_bytes(v.size)),
+                        tr::free_of(format_bytes(v.free), format_bytes(v.size)),
                     ));
                 }
             }
             Some(Page {
-                title: info.map_or_else(|| format!("Disk {number}"), |i| i.name()),
+                title: info.map_or_else(|| tr::disk_number(number), |i| i.name()),
                 name: info.map(|i| i.model.clone()),
                 chart: Some(disk_chart(number, size, cx)),
                 stats,
@@ -1036,32 +1039,33 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
                 .as_ref()
                 .and_then(|s| s.adapters.iter().find(|a| a.info.luid == luid));
             let stats = vec![
-                ("Send", format_bits(t.sent * 8.)),
-                ("Receive", format_bits(t.received * 8.)),
+                (tr::send(), format_bits(t.sent * 8.)),
+                (tr::receive(), format_bits(t.received * 8.)),
             ];
             let mut facts = Vec::new();
             if let Some(a) = adapter {
                 if let Some(kind) = a.info.kind {
-                    facts.push(("Connection type".into(), kind.label().into()));
+                    facts.push((tr::connection_type().into(), tr::adapter_kind(kind).into()));
                 }
                 let speed = a.info.receive_link.max(a.info.transmit_link);
                 if speed > 0 {
-                    facts.push(("Link speed".into(), format_bits(speed as f64)));
+                    facts.push((tr::link_speed().into(), format_bits(speed as f64)));
                 }
                 if let Some(addresses) = &a.addresses {
                     for ip in &addresses.ipv4 {
-                        facts.push(("IPv4 address".into(), ip.to_string()));
+                        facts.push((tr::ipv4_address().into(), ip.to_string()));
                     }
                     for ip in &addresses.ipv6 {
-                        facts.push(("IPv6 address".into(), ip.to_string()));
+                        facts.push((tr::ipv6_address().into(), ip.to_string()));
                     }
                     if let Some(suffix) = &addresses.dns_suffix {
-                        facts.push(("DNS suffix".into(), suffix.clone()));
+                        facts.push((tr::dns_suffix().into(), suffix.clone()));
                     }
                 }
             }
             Some(Page {
-                title: adapter.map_or_else(|| "Network adapter".into(), |a| a.info.name.clone()),
+                title: adapter
+                    .map_or_else(|| tr::network_adapter().into(), |a| a.info.name.clone()),
                 name: adapter.map(|a| a.info.description.clone()),
                 chart: Some(network_chart(luid, size, cx)),
                 stats,
@@ -1074,38 +1078,38 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let gpus = data.gpus();
             let (index, info) = gpus.iter().enumerate().find(|(_, g)| g.id == id)?;
             let u = data.usage()?.gpu(id)?;
-            let mut stats = vec![("Utilization", percent(u.busiest().into()))];
+            let mut stats = vec![(tr::utilization(), percent(u.busiest().into()))];
             if let Some((engine, _)) = u.busiest_engine() {
-                if let Some(name) = info.engine_names().get(engine) {
-                    stats.push(("Busiest engine", name.clone()));
+                if let Some(name) = tr::engine_names(info).get(engine) {
+                    stats.push((tr::busiest_engine(), name.clone()));
                 }
             }
             if !info.integrated {
-                stats.push(("Dedicated memory", format_bytes(u.dedicated)));
+                stats.push((tr::dedicated_memory(), format_bytes(u.dedicated)));
             }
-            stats.push(("Shared memory", format_bytes(u.shared)));
+            stats.push((tr::shared_memory(), format_bytes(u.shared)));
             if let Some(t) = u.sensors.temperature {
-                stats.push(("Temperature", format_temperature(t)));
+                stats.push((tr::temperature(), format_temperature(t)));
             }
             let mut facts = vec![(
-                "Type".into(),
+                tr::device_type().into(),
                 if info.integrated {
-                    "Integrated"
+                    tr::integrated()
                 } else {
-                    "Discrete"
+                    tr::discrete()
                 }
                 .into(),
             )];
             if !info.integrated {
                 facts.push((
-                    "Dedicated memory".into(),
+                    tr::dedicated_memory().into(),
                     format_bytes(info.dedicated_memory),
                 ));
             }
-            facts.push(("Shared memory".into(), format_bytes(info.shared_memory)));
-            facts.push(("Engines".into(), info.engines.len().to_string()));
+            facts.push((tr::shared_memory().into(), format_bytes(info.shared_memory)));
+            facts.push((tr::engines().into(), info.engines.len().to_string()));
             if let Some(driver) = &info.driver_version {
-                facts.push(("Driver version".into(), driver.clone()));
+                facts.push((tr::driver_version().into(), driver.clone()));
             }
             Some(Page {
                 title: format!("GPU {index}"),
@@ -1122,23 +1126,26 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let (index, info) = npus.iter().enumerate().find(|(_, n)| n.id == id)?;
             let u = data.usage()?.npu(id)?;
             let mut stats = vec![
-                ("Utilization", percent(u.utilization.into())),
-                ("Memory", format_bytes(u.memory())),
+                (tr::utilization(), percent(u.utilization.into())),
+                (tr::memory(), format_bytes(u.memory())),
             ];
-            stats.extend(u.frequency.map(|hz| ("Clock speed", format_frequency(hz))));
-            let mut facts = vec![("Engines".into(), info.engines.to_string())];
+            stats.extend(
+                u.frequency
+                    .map(|hz| (tr::clock_speed(), format_frequency(hz))),
+            );
+            let mut facts = vec![(tr::engines().into(), info.engines.to_string())];
             if let Some(hz) = info.max_frequency {
-                facts.push(("Max clock speed".into(), format_frequency(hz)));
+                facts.push((tr::max_clock_speed().into(), format_frequency(hz)));
             }
-            facts.push(("Shared memory".into(), format_bytes(info.shared_memory)));
+            facts.push((tr::shared_memory().into(), format_bytes(info.shared_memory)));
             if info.dedicated_memory > 0 {
                 facts.push((
-                    "Dedicated memory".into(),
+                    tr::dedicated_memory().into(),
                     format_bytes(info.dedicated_memory),
                 ));
             }
             if let Some(driver) = &info.driver_version {
-                facts.push(("Driver version".into(), driver.clone()));
+                facts.push((tr::driver_version().into(), driver.clone()));
             }
             Some(Page {
                 title: format!("NPU {index}"),
@@ -1154,9 +1161,9 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let usage = data.usage()?;
             let t = usage.total();
             let stats = vec![
-                ("Send", format_bits(t.sent * 8.)),
-                ("Receive", format_bits(t.received * 8.)),
-                ("Connected devices", usage.devices.len().to_string()),
+                (tr::send(), format_bits(t.sent * 8.)),
+                (tr::receive(), format_bits(t.received * 8.)),
+                (tr::connected_devices(), usage.devices.len().to_string()),
             ];
             let mut facts: Vec<(String, String)> = usage
                 .devices
@@ -1166,7 +1173,7 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let radios = data.radios();
             if let Some(radio) = radios.first() {
                 if let Some(version) = radio.lmp_version {
-                    facts.push(("Radio version".into(), bluetooth_version(version)));
+                    facts.push((tr::radio_version().into(), bluetooth_version(version)));
                 }
             }
             Some(Page {
@@ -1174,7 +1181,7 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
                 name: radios
                     .first()
                     .and_then(|r| r.manufacturer)
-                    .map(|m| format!("{m} radio")),
+                    .map(tr::radio_model),
                 chart: Some(bluetooth_chart(size, cx)),
                 stats,
                 facts,
@@ -1186,30 +1193,30 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             let usage = data.usage()?;
             let mut stats = Vec::new();
             if let Some(watts) = usage.total() {
-                stats.push(("Processor & memory", format_watts(watts)));
+                stats.push((tr::processor_memory(), format_watts(watts)));
             }
             let batteries = data.batteries();
             let battery = usage.batteries.first();
             if let Some(b) = battery {
-                stats.extend(b.level().map(|l| ("Charge", percent(l * 100.))));
-                stats.push(("State", b.state().to_string()));
+                stats.extend(b.level().map(|l| (tr::charge(), percent(l * 100.))));
+                stats.push((tr::state(), tr::battery_state(b).to_string()));
                 if let Some(left) = b.time_to_empty() {
-                    stats.push(("Time left", format_time_left(left)));
+                    stats.push((tr::time_left(), format_time_left(left)));
                 } else if let Some(full) = b.time_to_full() {
-                    stats.push(("Time to full", format_time_left(full)));
+                    stats.push((tr::time_to_full(), format_time_left(full)));
                 }
                 if let Some(rate) = b.rate.filter(|r| *r != 0.) {
-                    stats.push(("Rate", format_watts(rate.abs())));
+                    stats.push((tr::rate(), format_watts(rate.abs())));
                 }
             }
             let mut facts = Vec::new();
             if let Some(info) = batteries.first() {
                 if let Some(health) = info.health() {
-                    facts.push(("Battery health".into(), percent(health * 100.)));
+                    facts.push((tr::battery_health().into(), percent(health * 100.)));
                 }
-                facts.push(("Chemistry".into(), info.chemistry_name()));
+                facts.push((tr::chemistry().into(), info.chemistry_name()));
                 if let Some(cycles) = info.cycles {
-                    facts.push(("Charge cycles".into(), cycles.to_string()));
+                    facts.push((tr::charge_cycles().into(), cycles.to_string()));
                 }
             }
             for zone in &usage.thermal {
@@ -1217,9 +1224,9 @@ fn device_page(view: &OverviewView, item: Item, cx: &App) -> Option<Page> {
             }
             Some(Page {
                 title: if battery.is_some() {
-                    "Battery"
+                    tr::battery()
                 } else {
-                    "Power"
+                    tr::power()
                 }
                 .into(),
                 name: batteries.first().map(|b| b.name.clone()),
@@ -1349,32 +1356,41 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
     );
     let windows = panel()
         .child(heading("Windows"))
-        .children(fact("Edition", s.edition.clone()))
-        .children(fact("Version", s.display_version.clone()))
-        .children(fact("OS build", s.os_build()))
-        .children(fact("Installed", date(s.installed)))
-        .children(fact("Computer name", s.computer_name.clone()))
+        .children(fact(tr::edition(), s.edition.clone()))
+        .children(fact(tr::version(), s.display_version.clone()))
+        .children(fact(tr::os_build(), s.os_build()))
+        .children(fact(tr::installed(), date(s.installed)))
+        .children(fact(tr::computer_name(), s.computer_name.clone()))
         .children(fact(
-            "Started",
+            tr::started(),
             system::local_date_time(boot).map(|t| t.to_string()),
         ))
-        .child(detail("Up time", format_uptime(uptime)));
+        .child(detail(tr::up_time(), format_uptime(uptime)));
 
     let updates = &view.updates;
     let restart = if view.restart.is_empty() {
-        detail("Restart", "Not needed")
+        detail(tr::restart(), tr::not_needed())
     } else {
-        let reasons: Vec<&str> = view.restart.iter().map(|r| r.label()).collect();
+        let reasons: Vec<&str> = view
+            .restart
+            .iter()
+            .map(|r| match r {
+                rwpi_data::model::system::RestartReason::ComponentServicing => {
+                    tr::component_changes()
+                }
+                _ => r.label(),
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
             .gap_0p5()
-            .child(detail("Restart", "Pending"))
+            .child(detail(tr::restart(), tr::pending()))
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::warning()))
-                    .child(format!("Needed by {}", reasons.join(" and "))),
+                    .child(tr::needed_by(reasons.join(tr::and()))),
             )
     };
     let last = match (&updates.status.last_installed, updates.reading_history) {
@@ -1382,21 +1398,23 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
             Some(date) => format!("{date} · {}", u.title),
             None => u.title.clone(),
         }),
-        (None, true) => Some("Reading…".into()),
+        (None, true) => Some(tr::reading().into()),
         (None, false) => None,
     };
     let pending: AnyElement = if updates.searching {
-        muted("Searching… (takes about 10 s)").into_any_element()
+        muted(tr::searching_takes_about_10_s()).into_any_element()
     } else if let Some(error) = &updates.error {
         div()
             .text_sm()
             .text_color(rgb(theme::bad()))
-            .child(format!("Search failed: {error}"))
+            .child(tr::search_failed_error(error))
             .into_any_element()
     } else {
         match &updates.status.pending {
-            None => muted("Not searched yet").into_any_element(),
-            Some(titles) if titles.is_empty() => div().text_sm().child("None").into_any_element(),
+            None => muted(tr::not_searched_yet()).into_any_element(),
+            Some(titles) if titles.is_empty() => {
+                div().text_sm().child(tr::none()).into_any_element()
+            }
             Some(titles) => div()
                 .flex()
                 .flex_col()
@@ -1423,7 +1441,7 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
         .when(updates.searching, |d| {
             d.text_color(rgb(theme::text_muted()))
         })
-        .child("Check");
+        .child(tr::check());
     let windows_update = panel()
         .child(heading("Windows Update"))
         .child(restart)
@@ -1436,7 +1454,7 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
                 .child(
                     div()
                         .text_color(rgb(theme::text_muted()))
-                        .child("Last installed"),
+                        .child(tr::last_installed()),
                 )
                 .child(last)
         }))
@@ -1454,14 +1472,12 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
                             div()
                                 .text_sm()
                                 .text_color(rgb(theme::text_muted()))
-                                .child("Updates not installed yet"),
+                                .child(tr::updates_not_installed_yet()),
                         )
                         .child(check),
                 )
                 .child(pending)
-                .child(muted(
-                    "As Windows Update's last scan found them; nothing is searched online.",
-                )),
+                .child(muted(tr::update_scan_note())),
         );
 
     let provider = DataProvider::global(cx);
@@ -1497,26 +1513,38 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
     let yes_no =
         |on: Option<bool>, yes: &str, no: &str| on.map(|on| if on { yes } else { no }.to_string());
     let device = panel()
-        .child(heading("Device"))
-        .children(fact("Manufacturer", s.manufacturer.clone()))
-        .children(fact("Model", s.family.clone()))
-        .children(fact("Product number", s.product.clone()))
+        .child(heading(tr::device()))
+        .children(fact(tr::manufacturer(), s.manufacturer.clone()))
+        .children(fact(tr::model(), s.family.clone()))
+        .children(fact(tr::product_number(), s.product.clone()))
         .children(fact(
-            "Processor",
+            tr::processor(),
             view.cpu_info
                 .as_ref()
                 .and_then(|i| i.name())
                 .map(str::to_string),
         ))
-        .children(fact("Installed RAM", installed_ram))
-        .children(gpus.into_iter().map(|g| detail("Graphics", g)))
+        .children(fact(tr::installed_ram(), installed_ram))
+        .children(gpus.into_iter().map(|g| detail(tr::graphics(), g)))
         .children(npus.into_iter().map(|n| detail("NPU", n)))
         .children(fact("BIOS", bios))
-        .children(fact("Firmware", s.firmware.map(|f| f.label().to_string())))
-        .children(fact("Secure Boot", yes_no(s.secure_boot, "On", "Off")))
         .children(fact(
-            "Virtualization",
-            yes_no(s.virtualization, "Enabled", "Disabled"),
+            tr::firmware(),
+            s.firmware.map(|f| {
+                match f {
+                    rwpi_data::model::system::Firmware::Bios => tr::legacy_bios(),
+                    _ => f.label(),
+                }
+                .to_string()
+            }),
+        ))
+        .children(fact(
+            tr::secure_boot(),
+            yes_no(s.secure_boot, tr::on(), tr::off()),
+        ))
+        .children(fact(
+            tr::virtualization(),
+            yes_no(s.virtualization, tr::enabled(), tr::disabled()),
         ));
 
     div()
@@ -1524,7 +1552,7 @@ fn system_page(view: &OverviewView, cx: &mut Context<OverviewView>) -> AnyElemen
         .flex_col()
         .gap_4()
         .child(header(
-            s.edition.clone().unwrap_or_else(|| "System".into()),
+            s.edition.clone().unwrap_or_else(|| tr::system().into()),
             s.model(),
         ))
         .child(

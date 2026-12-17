@@ -5,6 +5,7 @@
 //! issued it; what the kernel writes back from the cache on its own goes to
 //! System.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, px, Context, Div, FontWeight};
@@ -31,14 +32,6 @@ pub(super) const COL_RATE: f32 = 96.;
 /// As in the Disk view.
 pub(super) const READ_COLOR: u32 = theme::SERIES[2];
 pub(super) const WRITE_COLOR: u32 = theme::SERIES[3];
-
-pub(super) const DISK_TOOLTIP: &str = "Physical disk reads and writes per second over \
-                                       the last update, charged to the process that \
-                                       issued them; the kernel's own write-back of \
-                                       cached data goes to System.";
-pub(super) const FILE_TOOLTIP: &str = "Bytes moved per second by read and write \
-                                       operations: files (cache hits included), pipes \
-                                       and devices. Not all of it reaches a disk.";
 
 /// The process instance a CPU row describes.
 fn instance(p: &ProcessCpu) -> ProcessId {
@@ -173,18 +166,18 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 
 pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     use super::col;
-    let mut columns = vec![col(Column::Processes, "Proc.", super::COL_PROCESSES)];
+    let mut columns = vec![col(Column::Processes, tr::proc(), super::COL_PROCESSES)];
     if view.disk.is_some() {
         columns.extend([
-            col(Column::Disk, "Disk", COL_RATE).tip(DISK_TOOLTIP),
-            col(Column::DiskRead, "Disk read", COL_RATE),
-            col(Column::DiskWrite, "Disk write", COL_RATE),
+            col(Column::Disk, tr::disk(), COL_RATE).tip(tr::disk_tip()),
+            col(Column::DiskRead, tr::disk_read(), COL_RATE),
+            col(Column::DiskWrite, tr::disk_write(), COL_RATE),
         ]);
     }
     columns.extend([
-        col(Column::FileIo, "File I/O", COL_RATE).tip(FILE_TOOLTIP),
-        col(Column::FileRead, "File read", COL_RATE),
-        col(Column::FileWrite, "File write", COL_RATE),
+        col(Column::FileIo, tr::file_i_o(), COL_RATE).tip(tr::file_tip()),
+        col(Column::FileRead, tr::file_read(), COL_RATE),
+        col(Column::FileWrite, tr::file_write(), COL_RATE),
     ]);
     columns
 }
@@ -195,14 +188,12 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         return lines;
     };
     let total = cpu.processes_total();
-    let mut line = format!(
-        "File I/O over the {} since the refresh before: {} read, {} written.",
+    let mut line = tr::file_io_interval(
         format_period(cpu.interval),
         format_rate(total.read_bytes),
         format_rate(total.write_bytes),
     );
-    let mut short = format!(
-        "File I/O {} read, {} written",
+    let mut short = tr::file_io_totals(
         format_rate(total.read_bytes),
         format_rate(total.write_bytes),
     );
@@ -213,38 +204,32 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             format_rate(disk.rate(b.read)),
             format_rate(disk.rate(b.written)),
         );
-        line.push_str(&format!(
-            " Disk: {read} read, {written} written by processes"
-        ));
-        short = format!("Disk {read} read, {written} written");
+        line.push_str(&tr::disk_details_suffix(&read, &written));
+        short = tr::disk_totals(&read, &written);
         if !disk.unattributed.is_empty() {
-            line.push_str(&format!(
-                ", {} by processes that exited unseen",
-                format_rate(disk.rate(disk.unattributed.total()))
-            ));
+            line.push_str(&tr::by_processes_that_exited_unseen(format_rate(
+                disk.rate(disk.unattributed.total()),
+            )));
         }
         line.push('.');
     }
     lines.push(Note::info(line, short));
     if view.disk.is_none() {
         lines.push(if view.elevated {
-            let text = "Physical disk I/O per application could not be counted (the event \
-                        trace did not start; see the log).";
-            Note::warning(muted(text), text, "Disk I/O not counted")
+            let text = tr::disk_unavailable();
+            Note::warning(muted(text), text, tr::disk_i_o_not_counted())
         } else {
             view.restart_note(
-                "Windows reports which application reads and writes the disk only to \
-                 administrators; file I/O (cache hits included) is shown instead. "
-                    .into(),
-                "to see disk I/O per application.",
-                "Disk I/O needs administrator rights",
+                tr::disk_admin_note().into(),
+                tr::show_app_disk(),
+                tr::disk_needs_admin(),
                 cx,
             )
         });
     }
     lines.push(Note::legend(&[
-        ("Read", READ_COLOR),
-        ("Write", WRITE_COLOR),
+        (tr::read(), READ_COLOR),
+        (tr::write(), WRITE_COLOR),
     ]));
     lines
 }
@@ -357,7 +342,6 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
         })
         .collect();
     let (read, write) = r.shown();
-    let what = if r.disk.is_some() { "Disk" } else { "File" };
     let rate = |label: &'static str, color: u32, amount: f64| {
         (label, Part { color, amount }, format_rate(amount))
     };
@@ -374,79 +358,70 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 big_numbers()
                     .child(big_number(
                         if r.disk.is_some() {
-                            "Disk read"
+                            tr::disk_read()
                         } else {
-                            "File read"
+                            tr::file_read()
                         },
                         format_rate(read),
                     ))
                     .child(big_number(
                         if r.disk.is_some() {
-                            "Disk write"
+                            tr::disk_write()
                         } else {
-                            "File write"
+                            tr::file_write()
                         },
                         format_rate(write),
                     )),
             )
             .child(heading(if r.disk.is_some() {
-                "Physical disk: read and write"
+                tr::physical_disk_read_and_write()
             } else {
-                "File I/O: read and write"
+                tr::file_io_read_write()
             }))
             .child(breakdown_detail(
                 &[
-                    rate("Read", READ_COLOR, read),
-                    rate("Write", WRITE_COLOR, write),
+                    rate(tr::read(), READ_COLOR, read),
+                    rate(tr::write(), WRITE_COLOR, write),
                 ],
                 read + write,
             ))
             .when(r.disk.is_some(), |d| {
                 d.child(kv(
-                    "File I/O",
-                    format!(
-                        "{} read, {} written",
-                        format_rate(r.file.0),
-                        format_rate(r.file.1)
-                    ),
+                    tr::file_i_o(),
+                    tr::read_written(format_rate(r.file.0), format_rate(r.file.1)),
                 ))
-                .child(muted(
-                    "File I/O counts every read and write operation, cache hits \
-                     included; disk I/O only what reached a physical disk from this \
-                     application's processes.",
-                ))
+                .child(muted(tr::file_io_note()))
             })
             .child(kv(
-                "Operations / s",
-                format!(
-                    "{} reads, {} writes",
+                tr::operations_s(),
+                tr::reads_writes(
                     rwpi_data::model::app_cpu::format_rate(app.usage.reads),
-                    rwpi_data::model::app_cpu::format_rate(app.usage.writes)
+                    rwpi_data::model::app_cpu::format_rate(app.usage.writes),
                 ),
             ))
-            .child(heading("Processes"))
+            .child(heading(tr::processes()))
             .child(small_header(
-                "Process",
+                tr::process(),
                 [
-                    if what == "Disk" { "Disk read" } else { "Read" },
-                    if what == "Disk" {
-                        "Disk write"
+                    if r.disk.is_some() {
+                        tr::disk_read()
                     } else {
-                        "Write"
+                        tr::read()
                     },
-                    "File I/O",
+                    if r.disk.is_some() {
+                        tr::disk_write()
+                    } else {
+                        tr::write()
+                    },
+                    tr::file_i_o(),
                 ],
             ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
             .when(app.kind == AppKind::Kernel, |d| {
-                d.child(muted(
-                    "System also writes back what other applications wrote to the \
-                     file cache, and pages memory in and out: that disk I/O is charged \
-                     here.",
-                ))
+                d.child(muted(tr::system_writes_note()))
             }),
     )
 }

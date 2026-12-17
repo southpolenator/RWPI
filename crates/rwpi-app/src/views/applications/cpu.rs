@@ -2,6 +2,7 @@
 //! it (context switches, page faults, I/O); the detail panel inspects an
 //! application's kernel time down to its busiest threads.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, px, Context, Div, FontWeight};
@@ -37,21 +38,6 @@ const COL_TIME: f32 = 88.;
 /// As in the CPU view.
 const KERNEL_COLOR: u32 = theme::SERIES[1];
 const USER_COLOR: u32 = theme::SERIES[0];
-
-pub(super) const CPU_TOOLTIP: &str = "Share of all logical processors' time over the last \
-                                      update, user mode and kernel together; a thread \
-                                      busy all the time on 8 logical processors is 12.5%.";
-const KERNEL_TOOLTIP: &str = "The part of CPU spent in the kernel on the application's \
-                              behalf: system calls (I/O, waits), page faults, context \
-                              switches. Select an application to see what drives it.";
-const SWITCHES_TOOLTIP: &str = "Context switches per second: how often its threads were \
-                                switched in, after a wait, I/O or preemption. Each one \
-                                costs kernel time.";
-const FAULTS_TOOLTIP: &str = "Page faults per second, soft and hard: the kernel mapping \
-                              memory in. Hard faults read from disk.";
-const IO_TOOLTIP: &str = "I/O operations per second: reads, writes and other I/O (device \
-                          and file controls). Each is a system call.";
-const TIME_TOOLTIP: &str = "Processor time used since the processes started.";
 
 /// The CPU sample as a table.
 pub(super) struct Source<'a> {
@@ -117,15 +103,15 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Cpu, "CPU", COL_SHARE).tip(CPU_TOOLTIP),
-        col(Column::Kernel, "Kernel", COL_SHARE).tip(KERNEL_TOOLTIP),
-        col(Column::Threads, "Threads", COL_COUNT),
-        col(Column::Handles, "Handles", COL_COUNT),
-        col(Column::Switches, "Switches/s", COL_RATE).tip(SWITCHES_TOOLTIP),
-        col(Column::Faults, "Faults/s", COL_RATE).tip(FAULTS_TOOLTIP),
-        col(Column::Io, "I/O/s", COL_COUNT).tip(IO_TOOLTIP),
-        col(Column::CpuTime, "CPU time", COL_TIME).tip(TIME_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Cpu, "CPU", COL_SHARE).tip(tr::cpu_tip()),
+        col(Column::Kernel, tr::kernel(), COL_SHARE).tip(tr::kernel_time_tip()),
+        col(Column::Threads, tr::threads(), COL_COUNT),
+        col(Column::Handles, tr::handles(), COL_COUNT),
+        col(Column::Switches, tr::switches_s(), COL_RATE).tip(tr::switches_tip()),
+        col(Column::Faults, tr::faults_s(), COL_RATE).tip(tr::faults_tip()),
+        col(Column::Io, "I/O/s", COL_COUNT).tip(tr::io_tip()),
+        col(Column::CpuTime, tr::cpu_time(), COL_TIME).tip(tr::processor_time_tip()),
     ]
 }
 
@@ -133,14 +119,13 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
 pub(super) fn system_line(cpu: &AppsCpu) -> Note {
     let processes = cpu.processes_total();
     let unattributed = if cpu.exit_events {
-        "rounding"
+        tr::rounding()
     } else {
-        "processes that started and exited between updates, and rounding"
+        tr::unseen_processes()
     };
     Note::info(
-        format!(
-            "Processors {} busy: processes {} (kernel {}), interrupts {}, DPCs {} \
-             (drivers' work, charged to no process), not attributed {} ({unattributed})",
+        tr::cpu_breakdown(
+            unattributed,
             format_share(cpu.system.busy),
             format_share(processes.total()),
             format_share(processes.kernel),
@@ -148,7 +133,7 @@ pub(super) fn system_line(cpu: &AppsCpu) -> Note {
             format_share(cpu.system.dpc),
             format_share(cpu.system.unattributed),
         ),
-        format!("Processors {} busy", format_share(cpu.system.busy)),
+        tr::processors_busy(format_share(cpu.system.busy)),
     )
 }
 
@@ -166,13 +151,9 @@ pub(super) fn unattributed_notice(
         || {
             let share = format_share(cpu.system.unattributed);
             view.restart_note(
-                format!(
-                    "{share} of processor time went to no listed process: most likely to \
-                     processes that started and exited between two updates, which \
-                     Windows reports only to administrators. "
-                ),
-                "to count them in their applications.",
-                format!("{share} to no listed process"),
+                tr::unattributed_cpu(&share),
+                tr::count_apps(),
+                tr::unattributed_share(&share),
                 cx,
             )
         },
@@ -185,15 +166,13 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     };
     let count = |kind: AppKind| cpu.apps.iter().filter(|app| app.kind == kind).count();
     let total = cpu.processes_total();
-    let mut legend_items = vec![("Kernel", KERNEL_COLOR), ("User mode", USER_COLOR)];
+    let mut legend_items = vec![(tr::kernel(), KERNEL_COLOR), (tr::user_mode(), USER_COLOR)];
     if cpu.exit_events {
-        legend_items.push(("Exited, not split (estimated)", estimated_color()));
+        legend_items.push((tr::exited_not_split_estimated(), estimated_color()));
     }
     let mut lines = vec![
         Note::info(
-            format!(
-                "{} apps · {} services · {} Windows · {} kernel · {} processes · {} \
-                 threads · {} handles · CPU over the {} since the refresh before",
+            tr::cpu_counts((
                 count(AppKind::Application),
                 count(AppKind::Service),
                 count(AppKind::Windows),
@@ -202,8 +181,8 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
                 format_count(u64::from(total.threads)),
                 format_count(u64::from(total.handles)),
                 format_period(cpu.interval),
-            ),
-            format!("CPU over the {}", format_period(cpu.interval)),
+            )),
+            tr::cpu_interval(format_period(cpu.interval)),
         ),
         system_line(cpu),
     ];
@@ -284,15 +263,12 @@ fn exited_note(cpu: &AppsCpu, app: &AppCpu) -> Option<Div> {
     }
     let estimated = exited.iter().filter(|e| e.estimated).count();
     let mut text = match exited.len() {
-        1 => "1 process exited in the last 10 seconds".to_string(),
-        n => format!("{n} processes exited in the last 10 seconds"),
+        1 => tr::one_recent_exit().to_string(),
+        n => tr::recent_exits(n),
     };
-    text.push_str("; their processor time until they exited is included.");
+    text.push_str(tr::exit_time_note());
     if estimated > 0 {
-        text.push_str(&format!(
-            " {estimated} of them were gone before they could be opened: their time is \
-             estimated from cycles and not split into kernel and user mode."
-        ));
+        text.push_str(&tr::estimated_exits(estimated));
     }
     Some(muted(text))
 }
@@ -315,25 +291,23 @@ fn thread_label(t: &ThreadCpu) -> String {
     match (&t.name, &t.start) {
         (Some(name), _) => name.clone(),
         (None, Some(start)) => start.clone(),
-        (None, None) => format!("Thread {}", t.tid),
+        (None, None) => tr::thread(t.tid),
     }
 }
 
 fn thread_tooltip(p: &ProcessCpu, t: &ThreadCpu) -> String {
-    format!(
-        "{} · PID {} · TID {}\nName: {}\nStarts in: {}\nState: {}\nPriority: {}\n\
-         User {}, kernel {}, {} context switches/s",
-        p.name,
+    tr::thread_tip((
+        &p.name,
         p.pid,
         t.tid,
-        t.name.as_deref().unwrap_or("none"),
-        t.start.as_deref().unwrap_or("unknown"),
+        t.name.as_deref().unwrap_or(tr::none_lower()),
+        t.start.as_deref().unwrap_or(tr::unknown_lower()),
         thread_state(t.state, t.wait_reason),
         t.priority,
         format_share(t.user),
         format_share(t.kernel),
         format_rate(t.context_switches),
-    )
+    ))
 }
 
 pub(super) fn detail(
@@ -387,27 +361,19 @@ pub(super) fn detail(
             ))
     });
 
-    let kernel_part = usage.kernel_part().map_or_else(
-        || "–".into(),
-        |part| format!("{:.0}% of its CPU", part * 100.),
-    );
+    let kernel_part = usage
+        .kernel_part()
+        .map_or_else(|| "–".into(), |part| tr::thread_share(part * 100.));
     let share = |label: &'static str, color: u32, amount: f64| {
         (label, Part { color, amount }, format_share(amount))
     };
     let thread_note: Option<Div> = match (view.elevated, app.kind) {
-        (false, AppKind::Kernel) => Some(
-            view.restart_notice(
-                "Kernel threads start in a driver, which Windows names only to \
-             administrators. "
-                    .into(),
-                "to see which drivers' threads run.",
-                cx,
-            ),
-        ),
-        (false, _) if unresolved => Some(muted(
-            "Threads of other users' and protected processes cannot be opened, so \
-             their names and start modules are unknown without administrator rights.",
+        (false, AppKind::Kernel) => Some(view.restart_notice(
+            tr::kernel_threads_note().into(),
+            tr::show_driver_threads(),
+            cx,
         )),
+        (false, _) if unresolved => Some(muted(tr::protected_threads_note())),
         _ => None,
     };
     Some(
@@ -422,18 +388,18 @@ pub(super) fn detail(
             .child(
                 big_numbers()
                     .child(big_number("CPU", format_share(usage.total())))
-                    .child(big_number("Kernel", format_share(usage.kernel)))
-                    .child(big_number("CPU time", format_cpu_time(usage.cpu_time))),
+                    .child(big_number(tr::kernel(), format_share(usage.kernel)))
+                    .child(big_number(tr::cpu_time(), format_cpu_time(usage.cpu_time))),
             )
-            .child(heading("Kernel and user mode"))
+            .child(heading(tr::kernel_and_user_mode()))
             .child(breakdown_detail(
                 &[
-                    Some(share("Kernel", KERNEL_COLOR, usage.kernel)),
-                    Some(share("User mode", USER_COLOR, usage.user)),
+                    Some(share(tr::kernel(), KERNEL_COLOR, usage.kernel)),
+                    Some(share(tr::user_mode(), USER_COLOR, usage.user)),
                     // Only processes known just from their exit event have it.
                     (usage.estimated > 0.).then(|| {
                         share(
-                            "Exited, not split (estimated)",
+                            tr::exited_not_split_estimated(),
                             estimated_color(),
                             usage.estimated,
                         )
@@ -444,55 +410,48 @@ pub(super) fn detail(
                 .collect::<Vec<_>>(),
                 usage.total(),
             ))
-            .child(muted(format!("Kernel: {kernel_part}.")))
+            .child(muted(tr::kernel_part(&kernel_part)))
             .children(exited_note(cpu, app))
-            .child(heading("What the kernel does for it"))
+            .child(heading(tr::kernel_work()))
             .child(kv(
-                "Context switches/s",
+                tr::context_switches_s(),
                 format_rate(usage.context_switches),
             ))
             .child(kv(
-                "Page faults/s",
-                format!(
-                    "{} ({} hard)",
+                tr::page_faults_s(),
+                tr::hard(
                     format_rate(usage.page_faults),
-                    format_rate(usage.hard_faults)
+                    format_rate(usage.hard_faults),
                 ),
             ))
-            .child(kv("I/O operations/s", format_rate(usage.io())))
-            .child(muted(format!(
-                "Reads {}, writes {}, other {} (device and file controls) per second.",
+            .child(kv(tr::i_o_operations_s(), format_rate(usage.io())))
+            .child(muted(tr::io_breakdown(
                 format_rate(usage.reads),
                 format_rate(usage.writes),
                 format_rate(usage.other_io),
             )))
-            .child(kv("Threads", format_count(u64::from(usage.threads))))
-            .child(kv("Handles", format_count(u64::from(usage.handles))))
-            .child(muted(
-                "Kernel time is Windows working for the application: system calls \
-                 (file and network I/O, waiting on and waking other threads), page \
-                 faults and the context switches they cause. Rates well above similar \
-                 applications' point to the cause; the threads below show where. \
-                 Interrupts and DPCs are drivers' work, charged to no process (see the \
-                 summary above the table).",
+            .child(kv(tr::threads(), format_count(u64::from(usage.threads))))
+            .child(kv(tr::handles(), format_count(u64::from(usage.handles))))
+            .child(muted(tr::kernel_time_note()))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                ["CPU", tr::kernel(), tr::switch_s()],
             ))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["CPU", "Kernel", "Switch/s"]))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(heading("Busiest threads"))
-            .child(small_header("Thread · TID", ["CPU", "Kernel", "Switch/s"]))
+            .child(heading(tr::busiest_threads()))
+            .child(small_header(
+                tr::thread_tid(),
+                ["CPU", tr::kernel(), tr::switch_s()],
+            ))
             .children(thread_rows)
             .when(threads.is_empty(), |d| {
-                d.child(muted("No thread ran during the last update."))
+                d.child(muted(tr::no_active_threads()))
             })
-            .child(muted(
-                "Named by the program, else by the module the thread started in. \
-                 Hover for its state; a thread waiting on page-ins, locks or I/O \
-                 shows why it spends time in the kernel.",
-            ))
+            .child(muted(tr::thread_names_note()))
             .children(thread_note),
     )
 }

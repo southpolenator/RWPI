@@ -14,6 +14,12 @@ if (-not $makeAppx) { throw 'Install the Windows SDK with MakeAppx.exe.' }
 
 [xml]$manifest = Get-Content -LiteralPath "$PSScriptRoot\AppxManifest.xml" -Raw -Encoding UTF8
 $manifest.Package.Identity.SetAttribute('Version', $Version)
+$languages = Get-Content -LiteralPath "$PSScriptRoot\..\..\crates\rwpi-app\locales\languages.txt" -Encoding UTF8
+foreach ($line in $languages) {
+    $resource = $manifest.CreateElement('Resource', $manifest.DocumentElement.NamespaceURI)
+    $resource.SetAttribute('Language', $line.Split(' ')[0])
+    [void]$manifest.Package.Resources.AppendChild($resource)
+}
 $name = "RWPI_${Version}_x64"
 $thumbprint = $null
 if ($Store) {

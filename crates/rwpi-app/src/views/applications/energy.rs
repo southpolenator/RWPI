@@ -6,6 +6,7 @@
 //! RWPI service): Windows lets only administrators start the trace that
 //! receives the estimates.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Instant;
 
@@ -33,35 +34,20 @@ const COL_PART: f32 = 76.;
 /// little for E3 to list.
 const NOT_ESTIMATED: &str = "–";
 
-const POWER_TOOLTIP: &str = "Windows' estimate of the application's power, every \
-                             component together, averaged over the minute or so its \
-                             latest estimate covers.";
-const CPU_TOOLTIP: &str = "The processor cores' power (the energy counters' PP0 rail) \
-                           shared out by processor time.";
-const GPU_TOOLTIP: &str = "The graphics power (the energy counters' PP1 rail) shared out \
-                           by GPU time.";
-const DISPLAY_TOOLTIP: &str = "A model of the display's power from its brightness and \
-                               size, charged to the application in front.";
-const DISK_TOOLTIP: &str = "A model of the storage's power from the application's disk \
-                            I/O.";
-const NETWORK_TOOLTIP: &str = "A model of the network adapters' power from the \
-                               application's traffic.";
-const NPU_TOOLTIP: &str = "The NPU's power charged to the application.";
-const REST_TOOLTIP: &str = "Mobile broadband, power delivery losses and other energy E3 \
-                            charges to the application.";
-
 /// The components the page lists, with their colours (bars and legend).
-const PARTS: [(&str, u32); 7] = [
-    ("CPU", theme::SERIES[0]),
-    ("GPU", theme::SERIES[6]),
-    ("Display", theme::SERIES[2]),
-    ("Disk", theme::SERIES[3]),
-    ("Network", theme::SERIES[1]),
-    ("NPU", theme::SERIES[5]),
-    ("Other", theme::SERIES[4]),
-];
+fn components() -> [(&'static str, u32); 7] {
+    [
+        ("CPU", theme::SERIES[0]),
+        ("GPU", theme::SERIES[6]),
+        (tr::display(), theme::SERIES[2]),
+        (tr::disk(), theme::SERIES[3]),
+        (tr::network(), theme::SERIES[1]),
+        ("NPU", theme::SERIES[5]),
+        (tr::other(), theme::SERIES[4]),
+    ]
+}
 
-/// `c`'s components in [`PARTS`] order.
+/// `c`'s components in [`components()`] order.
 fn amounts(c: &EnergyComponents) -> [f64; 7] {
     [c.cpu, c.gpu, c.display, c.disk, c.network, c.npu, c.rest()]
 }
@@ -165,36 +151,25 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns(npu: bool) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Power, "Power", COL_POWER).tip(POWER_TOOLTIP),
-        col(Column::PowerCpu, "CPU", COL_PART).tip(CPU_TOOLTIP),
-        col(Column::PowerGpu, "GPU", COL_PART).tip(GPU_TOOLTIP),
-        col(Column::PowerDisplay, "Display", COL_PART).tip(DISPLAY_TOOLTIP),
-        col(Column::PowerDisk, "Disk", COL_PART).tip(DISK_TOOLTIP),
-        col(Column::PowerNetwork, "Network", COL_PART).tip(NETWORK_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Power, tr::power(), COL_POWER).tip(tr::power_tip()),
+        col(Column::PowerCpu, "CPU", COL_PART).tip(tr::power_cpu_tip()),
+        col(Column::PowerGpu, "GPU", COL_PART).tip(tr::power_gpu_tip()),
+        col(Column::PowerDisplay, tr::display(), COL_PART).tip(tr::power_display_tip()),
+        col(Column::PowerDisk, tr::disk(), COL_PART).tip(tr::power_disk_tip()),
+        col(Column::PowerNetwork, tr::network(), COL_PART).tip(tr::power_network_tip()),
     ];
     if npu {
-        columns.push(col(Column::PowerNpu, "NPU", COL_PART).tip(NPU_TOOLTIP));
+        columns.push(col(Column::PowerNpu, "NPU", COL_PART).tip(tr::power_npu_tip()));
     }
-    columns.push(col(Column::PowerOther, "Other", COL_PART).tip(REST_TOOLTIP));
+    columns.push(col(Column::PowerOther, tr::other(), COL_PART).tip(tr::power_other_tip()));
     columns
 }
 
 /// Unelevated: what the page needs, with the restart link.
 pub(super) fn unavailable(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
-    view.restart_notice(
-        "Windows estimates each application's power (the Energy Estimation Engine) and \
-         reports it through an event trace, which Windows lets only administrators \
-         start. Install the RWPI service (Settings › Service), or "
-            .into(),
-        "to see it.",
-        cx,
-    )
+    view.restart_notice(tr::energy_admin_note().into(), tr::to_see_it(), cx)
 }
-
-/// Shown while no estimate has arrived yet.
-pub(super) const WAITING: &str = "Waiting for Windows' energy estimate (it makes one about \
-                                  once a minute)…";
 
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let mut lines = Vec::new();
@@ -206,41 +181,27 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         .energy()
         .map(|part| {
             let ago = Instant::now().saturating_duration_since(part.taken);
-            format!(", received {}", power::local_time().earlier_by(ago))
+            tr::received_at(power::local_time().earlier_by(ago))
         })
         .unwrap_or_default();
     let unknown = data
         .energy()
         .and_then(|part| part.value.unknown)
         .and_then(|u| u.watts());
-    let mut line = format!(
-        "Windows' latest energy estimate, over {} s{arrived}: {} in all, of which {} is \
-         of no running process (exited since, or interrupts). An estimate naming \
-         several processes of one program is shared out by their processor time; \
-         \"{NOT_ESTIMATED}\": not in the estimate (started since, or too little).",
+    let mut line = tr::latest_estimate(
+        &arrived,
+        NOT_ESTIMATED,
         energy.duration_ms / 1000,
         format_watts(energy.total),
         format_watts(energy.unmatched),
     );
     if let Some(unknown) = unknown {
-        line.push_str(&format!(
-            " Windows could not attribute a further {} (reported now and then on battery).",
-            format_watts(unknown)
-        ));
+        line.push_str(&tr::unattributed_energy(format_watts(unknown)));
     }
-    let short = format!(
-        "{} estimated, {} of no running process",
-        format_watts(energy.total),
-        format_watts(energy.unmatched),
-    );
+    let short = tr::estimated_total(format_watts(energy.total), format_watts(energy.unmatched));
     lines.push(Note::info(line, short));
-    lines.push(Note::info(
-        "CPU and GPU are the energy counters' figures shared out by processor and GPU \
-         time; display, disk and network are Windows' models, the display charged to the \
-         application in front.",
-        "Display, disk and network are modelled",
-    ));
-    lines.push(Note::legend(&PARTS));
+    lines.push(Note::info(tr::energy_counters_note(), tr::modelled_power()));
+    lines.push(Note::legend(&components()));
     lines
 }
 
@@ -250,7 +211,7 @@ fn watts(c: Option<&EnergyComponents>, f: impl Fn(&EnergyComponents) -> f64) -> 
 }
 
 fn parts(c: &EnergyComponents) -> Vec<Part> {
-    PARTS
+    components()
         .iter()
         .zip(amounts(c))
         .map(|(&(_, color), amount)| Part { color, amount })
@@ -339,7 +300,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
     let kinds: Vec<(&'static str, Part, String)> = c
         .as_ref()
         .map(|c| {
-            PARTS
+            components()
                 .iter()
                 .zip(parts(c))
                 .filter(|(_, part)| part.amount > 0.)
@@ -360,32 +321,27 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             .child(
                 big_numbers()
                     .child(big_number(
-                        "Power",
+                        tr::power(),
                         watts(c.as_ref(), EnergyComponents::total),
                     ))
-                    .children(share.map(|s| big_number("Of the estimate", s))),
+                    .children(share.map(|s| big_number(tr::of_the_estimate(), s))),
             )
-            .when(c.is_none(), |d| {
-                d.child(notice(
-                    "Windows' latest estimate names none of this application's processes: \
-                     they started since, or used too little for it to list them.",
-                ))
-            })
+            .when(c.is_none(), |d| d.child(notice(tr::no_estimate())))
             .when(!kinds.is_empty(), |d| {
-                d.child(heading("By component"))
+                d.child(heading(tr::by_component()))
                     .child(breakdown_detail(&kinds, total))
             })
             .when(c.is_some_and(|c| c.display > 0.), |d| {
-                d.child(muted(
-                    "Display: Windows charges the display's power to the application in \
-                     front while it is.",
-                ))
+                d.child(muted(tr::display_note()))
             })
-            .child(heading("Processes"))
-            .child(small_header("Process", ["Power", "CPU", "Display"]))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::power(), "CPU", tr::display()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

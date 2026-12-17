@@ -3,6 +3,7 @@
 //! that opens a menu of them; an on/off option as a switch. Every view's options
 //! use it, so they look alike (and change look together, with the theme).
 
+use crate::i18n as tr;
 use std::rc::Rc;
 
 use gpui::{
@@ -29,10 +30,13 @@ pub fn buttons<V: 'static, T: Copy + PartialEq + 'static>(
     cx: &mut Context<V>,
     pick: impl Fn(&mut V, T, &mut Context<V>) + 'static,
 ) -> AnyElement {
-    let options: Vec<(T, SharedString)> = options
+    let mut options: Vec<(T, SharedString)> = options
         .into_iter()
         .map(|(value, label)| (value, label.into()))
         .collect();
+    if tr::rtl() {
+        options.reverse();
+    }
     let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
     let pick: Pick<V, T> = Rc::new(pick);
     ButtonGroup::new(id)
@@ -80,6 +84,7 @@ pub fn menu<V: 'static, T: Copy + PartialEq + 'static>(
         .label(format!("{label}: {chosen}"))
         .dropdown_caret(true)
         .dropdown_menu(move |menu, _, _| {
+            let menu = menu.scrollable(options.len() > 10);
             options.iter().fold(menu, |menu, (value, text)| {
                 let (value, view, pick) = (*value, view.clone(), pick.clone());
                 menu.item(
@@ -105,7 +110,7 @@ pub fn switch<V: 'static>(
     Switch::new(id)
         .checked(on)
         .small()
-        .label(if on { "On" } else { "Off" })
+        .label(if on { tr::on() } else { tr::off() })
         .on_change(move |&on, _, cx| {
             let _ = view.update(cx, |this, cx| pick(this, on, cx));
         })

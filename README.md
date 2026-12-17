@@ -57,6 +57,20 @@ compiler after the update, check `rustup show` for an override. You can select
 the updated toolchain for just this command with
 `cargo +stable run --release --locked -p rwpi-app`.
 
+### Choose a language
+
+RWPI follows your Windows display language preferences and falls back to
+English. The standalone app and MSIX include the same [39 language
+options](crates/rwpi-app/locales/languages.txt), including both Chinese
+scripts, both Serbian scripts, and Portuguese for Brazil and Portugal.
+
+Open **Settings › Appearance › Language** and type a native name, an
+English name or a language code such as `pt-BR` to filter the list. The interface
+updates immediately and keeps your current view and filters. Choose
+**Follow Windows** to restore automatic selection. In Arabic, Hebrew and
+Persian, the horizontal toolbar and Settings read from right to left.
+Charts and data tables keep their usual order.
+
 ### Build the MSIX installer
 
 Run this from the repository root with the Windows SDK's packaging tools installed.
@@ -93,6 +107,10 @@ cargo msix --store
 
 For version 1.0.0, upload `target\msix\RWPI_1.0.0.0_x64_store.msix`.
 The package contains the Store identity in its manifest.
+One package includes all the UI languages. After upload, check **Languages
+supported by your packages** in Partner Center. Add the localized descriptions
+and screenshots separately in [Store listings](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/add-and-edit-store-listing-info).
+The package language declarations do not translate the listing.
 [Microsoft signs the Store package](https://learn.microsoft.com/en-us/windows/apps/publish/store-readiness-checklist).
 For the restricted capability review, explain that `runFullTrust` runs the Win32
 performance monitor and `allowElevation` supports user-requested UAC prompts for

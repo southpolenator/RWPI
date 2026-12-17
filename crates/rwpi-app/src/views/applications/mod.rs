@@ -25,6 +25,7 @@ mod summary;
 mod summary_period;
 mod table;
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -112,9 +113,6 @@ const NARROW_WIDTH: f32 = 700.;
 const MIN_WIDTH: f32 = 520.;
 const MIN_HEIGHT: f32 = 320.;
 
-/// Text of the link in the access notice that restarts the app elevated.
-const RESTART_LINK: &str = "Restart as administrator";
-
 /// A page of the Applications view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -144,14 +142,14 @@ impl Page {
 
     fn label(self) -> &'static str {
         match self {
-            Page::Summary => "Summary",
+            Page::Summary => tr::summary(),
             Page::Cpu => "CPU",
-            Page::Memory => "Memory",
-            Page::Network => "Network",
-            Page::Disk => "Disk",
+            Page::Memory => tr::memory(),
+            Page::Network => tr::network(),
+            Page::Disk => tr::disk(),
             Page::Gpu => "GPU",
             Page::Npu => "NPU",
-            Page::Power => "Power",
+            Page::Power => tr::power(),
         }
     }
 
@@ -633,7 +631,7 @@ fn gpu_engines(gpus: &[GpuInfo]) -> Vec<(String, EngineKind)> {
     gpus.iter()
         .enumerate()
         .flat_map(|(g, gpu)| {
-            gpu.engine_names()
+            tr::engine_names(gpu)
                 .into_iter()
                 .zip(gpu.engines.iter().map(|e| e.kind))
                 .map(move |(name, kind)| {
@@ -884,7 +882,8 @@ impl ApplicationsView {
                 cx,
             ))
         });
-        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
+        let query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter_by_name()));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 view.query = input.read(cx).value().to_string();
@@ -990,6 +989,14 @@ impl ApplicationsView {
                 .ok(),
             _power_watch: power_watch,
         }
+    }
+
+    pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gpu_engines = gpu_engines(&DataProvider::global(cx).gpu.read(cx).gpus());
+        self.query_input.update(cx, |input, cx| {
+            input.set_placeholder(tr::filter_by_name(), window, cx);
+        });
+        cx.notify();
     }
 
     /// Takes in the parts of the provider's data that are newer than those shown.
@@ -1175,26 +1182,16 @@ impl ApplicationsView {
     /// Explains unreadable processes and what would make them readable; when not
     /// elevated, offers the elevated restart as a link.
     fn access_notice(&self, a: &Attribution, cx: &mut Context<Self>) -> Note {
-        let unreadable = format!(
-            "{} of {} processes could not be read",
-            a.inaccessible_processes,
-            a.processes.len()
-        );
-        let short = format!("{} processes unreadable", a.inaccessible_processes);
-        let effect = "only their private memory is known, so shared and total figures \
-                      marked \"≥\" are lower bounds (\"–\": unknown).";
+        let unreadable = tr::unreadable_count(a.inaccessible_processes, a.processes.len());
+        let short = tr::processes_unreadable(a.inaccessible_processes);
+        let effect = tr::unreadable_effect();
         if self.elevated {
-            let text = format!("{unreadable} (protected processes); {effect}");
+            let text = tr::protected_processes(&unreadable, effect);
             return Note::warning(notice(text.clone()), text, short);
         }
         self.restart_note(
-            format!(
-                "{unreadable} (other users' processes, services, protected processes); \
-                 {effect} Windows also hides from non-administrators how many processes \
-                 share memory without a file, so those sharers and fair shares are \
-                 estimated (*). "
-            ),
-            "to read most processes and get exact share counts.",
+            tr::other_users_processes(&unreadable, effect),
+            tr::read_more_processes(),
             short,
             cx,
         )
@@ -1208,15 +1205,15 @@ impl ApplicationsView {
         short: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Note {
-        let full = format!("{text}{RESTART_LINK} {after}");
+        let full = format!("{text}{} {after}", tr::restart_as_administrator());
         Note::warning(self.restart_notice(text, after, cx), full, short)
     }
 
     /// A notice ending in the restart link followed by `after`.
     fn restart_notice(&self, text: String, after: &str, cx: &mut Context<Self>) -> Div {
         let link_start = text.len();
-        let text = format!("{text}{RESTART_LINK} {after}");
-        let link = link_start..link_start + RESTART_LINK.len();
+        let text = format!("{text}{} {after}", tr::restart_as_administrator());
+        let link = link_start..link_start + tr::restart_as_administrator().len();
         let accent = rgb(theme::accent()).into();
         let styled = StyledText::new(text).with_highlights([(
             link.clone(),
@@ -1248,34 +1245,22 @@ impl ApplicationsView {
         let (schedule, full) = match settings.applications_schedule(self.power) {
             Schedule::Every(interval) if interval.as_secs() >= 60 => {
                 let minutes = interval.as_secs() / 60;
-                (
-                    format!("every {minutes} min"),
-                    format!("Refreshes every {minutes} min (Settings)."),
-                )
+                (tr::every_minutes(minutes), tr::refresh_minutes(minutes))
             }
             Schedule::Every(interval) => {
                 let seconds = interval.as_secs();
-                (
-                    format!("every {seconds} s"),
-                    format!("Refreshes every {seconds} s (Settings)."),
-                )
+                (tr::every_seconds(seconds), tr::refresh_seconds(seconds))
             }
-            Schedule::Manual if battery => (
-                "manual".into(),
-                "On battery: refreshes only when asked (Settings).".into(),
-            ),
-            Schedule::Manual => (
-                "manual".into(),
-                "Refreshes only when asked (Settings).".into(),
-            ),
+            Schedule::Manual if battery => ("manual".into(), tr::battery_manual_refresh().into()),
+            Schedule::Manual => ("manual".into(), tr::manual_refresh().into()),
         };
         let chip = match (battery, fit) {
             (true, Fit::Narrow) | (false, _) => schedule,
-            (true, _) => format!("On battery · {schedule}"),
+            (true, _) => tr::on_battery_schedule(&schedule),
         };
         let updated = self.updated_at.map(|t| match fit {
             Fit::Narrow => t.to_string(),
-            _ => format!("Updated {t}"),
+            _ => tr::updated_at(t),
         });
         div()
             .flex_none()
@@ -1312,9 +1297,9 @@ impl ApplicationsView {
                     .loading(self.refreshing)
                     .loading_icon(Icon::empty().path(REFRESH_ICON))
                     .tooltip(if self.refreshing {
-                        "Refreshing…"
+                        tr::refreshing()
                     } else {
-                        "Refresh now"
+                        tr::refresh_now()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.refreshing {
@@ -1399,9 +1384,9 @@ impl ApplicationsView {
                         CHEVRON_UP_ICON
                     }))
                     .tooltip(if open {
-                        "One line of short notes"
+                        tr::one_line_of_short_notes()
                     } else {
-                        "Show the notes in full"
+                        tr::show_the_notes_in_full()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.footer_open = !this.footer_open;
@@ -1425,7 +1410,7 @@ impl ApplicationsView {
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme::border())))
-            .tooltip(tooltip::text("Close"))
+            .tooltip(tooltip::text(tr::close()))
             .on_click(cx.listener(|this, _, _, cx| this.unselect(cx)))
             .child(
                 svg()
@@ -1463,13 +1448,13 @@ impl ApplicationsView {
             )
             .child(choice(
                 "show",
-                "Show",
+                tr::show(),
                 &[
-                    (None, "All"),
-                    (Some(AppKind::Application), "Apps"),
-                    (Some(AppKind::Service), "Services"),
+                    (None, tr::all()),
+                    (Some(AppKind::Application), tr::applications_short()),
+                    (Some(AppKind::Service), tr::services()),
                     (Some(AppKind::Windows), "Windows"),
-                    (Some(AppKind::Kernel), "Kernel"),
+                    (Some(AppKind::Kernel), tr::kernel()),
                 ],
                 self.filter,
                 compact,
@@ -1561,7 +1546,7 @@ impl ApplicationsView {
         let mut cols = Vec::with_capacity(columns.len() + 2);
         cols.push(TableCol {
             key: "name".into(),
-            label: "Name",
+            label: tr::name(),
             width: name,
             tooltip: None,
             sort: Some(Column::Name),
@@ -1699,7 +1684,12 @@ fn choice<T: Copy + PartialEq + 'static>(
     pick: fn(&mut ApplicationsView, T, &mut Context<ApplicationsView>),
 ) -> Div {
     let options = options.iter().copied();
-    let control = div().flex_none().flex().items_center().gap_2();
+    let control = div()
+        .flex_none()
+        .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
+        .items_center()
+        .gap_2();
     if compact {
         control.child(choice::menu(id, label, options, current, cx, pick))
     } else {
@@ -1802,16 +1792,18 @@ impl Render for ApplicationsView {
             return root.child(
                 frame.child(notice_body(
                     muted(match (self.page, since_clear) {
-                        (Page::Memory, _) => "Scanning the working sets of all processes…",
-                        (_, true) => "Measuring use since the start…",
-                        (Page::Network, false) => "Listing every process's connections…",
+                        (Page::Memory, _) => tr::scanning_working_sets(),
+                        (_, true) => tr::measuring_use_since_the_start(),
+                        (Page::Network, false) => tr::listing_connections(),
                         (Page::Summary | Page::Cpu | Page::Disk, false) => {
-                            "Measuring processor use…"
+                            tr::measuring_processor_use()
                         }
-                        (Page::Gpu, false) => "Measuring GPU use…",
-                        (Page::Npu, false) => "Measuring NPU use…",
-                        (Page::Power, _) if self.cpu.is_some() => energy::WAITING,
-                        (Page::Power, _) => "Measuring processor use…",
+                        (Page::Gpu, false) => tr::measuring_gpu_use(),
+                        (Page::Npu, false) => tr::measuring_npu_use(),
+                        (Page::Power, _) if self.cpu.is_some() => {
+                            tr::waiting_for_windows_energy_estimate()
+                        }
+                        (Page::Power, _) => tr::measuring_processor_use(),
                     })
                     .into_any_element(),
                 )),
@@ -1898,9 +1890,9 @@ impl Render for ApplicationsView {
 
         let table_columns = self.table_columns(&columns, bar);
         let empty = if self.filter.is_none() && self.query.trim().is_empty() {
-            "Nothing to list."
+            tr::nothing_to_list()
         } else {
-            "No application matches the filters."
+            tr::no_application_matches_the_filters()
         };
         let count = rows.len();
         self.summary_totals = (self.page == Page::Summary && !since_clear)
@@ -1970,9 +1962,7 @@ impl Render for ApplicationsView {
                         .on_double_click(cx.listener(|this, _, _, cx| {
                             this.set_detail_share(None, Duration::ZERO, cx);
                         }))
-                        .tooltip(tooltip::text(
-                            "Drag to resize; double-click for the usual width",
-                        )),
+                        .tooltip(tooltip::text(tr::resize_tip())),
                     )
             }));
         root.child(
@@ -2037,8 +2027,8 @@ const TOOLTIP_WINDOWS: usize = 20;
 fn more_windows(titles: &[String]) -> Option<String> {
     match titles.len() {
         0 | 1 => None,
-        2 => Some("+1 window".into()),
-        n => Some(format!("+{} windows", n - 1)),
+        2 => Some(tr::one_window().into()),
+        n => Some(tr::extra_windows(n - 1)),
     }
 }
 
@@ -2050,14 +2040,14 @@ fn process_tooltip(p: &ProcessIdentity) -> String {
     }
     match p.window_titles {
         [] => {}
-        [title] => text.push_str(&format!("\nWindow: {title}")),
+        [title] => text.push_str(&tr::window_title(title)),
         titles => {
-            text.push_str("\nWindows:");
+            text.push_str(tr::windows_title());
             for title in titles.iter().take(TOOLTIP_WINDOWS) {
                 text.push_str(&format!("\n  {title}"));
             }
             if titles.len() > TOOLTIP_WINDOWS {
-                text.push_str(&format!("\n  … {} more", titles.len() - TOOLTIP_WINDOWS));
+                text.push_str(&tr::more(titles.len() - TOOLTIP_WINDOWS));
             }
         }
     }
@@ -2070,9 +2060,7 @@ fn process_tooltip(p: &ProcessIdentity) -> String {
         }
         // Seen only after it had exited: there was no command line to read.
         (None, Some(_)) => {}
-        (None, None) => {
-            text.push_str("\nCommand line not readable (another user's or a protected process).")
-        }
+        (None, None) => text.push_str(tr::command_line_unreadable()),
     }
     if let Some(exit) = &p.exit {
         text.push_str(&format!("\n{}", exit_description(exit)));
@@ -2086,30 +2074,26 @@ const EXITED_OPACITY: f32 = 0.5;
 /// "exited 12:44:17", next to an exited process's name.
 fn exit_label(exit: &ExitInfo) -> String {
     match rwpi_data::collectors::power::clock_time_of(exit.time) {
-        Some(at) => format!("exited {at}"),
-        None => "exited".into(),
+        Some(at) => tr::exited_at_lower(at),
+        None => tr::exited_lower().into(),
     }
 }
 
 /// When and how a process ended, and whether its processor time is estimated.
 fn exit_description(exit: &ExitInfo) -> String {
     let mut text = match rwpi_data::collectors::power::clock_time_of(exit.time) {
-        Some(at) => format!("Exited at {at}"),
-        None => "Exited".into(),
+        Some(at) => tr::exited_at(at),
+        None => tr::exited().into(),
     };
     if let Some(code) = exit.code {
-        text.push_str(&format!(" with exit code {code}"));
+        text.push_str(&tr::exit_code(code));
         if code > 0xFFFF {
             text.push_str(&format!(" (0x{code:08X})"));
         }
     }
     text.push('.');
     if exit.estimated {
-        text.push_str(
-            " It was gone before it could be opened: its processor time is estimated \
-             from the cycles its exit event reports, and not split into kernel and \
-             user mode.",
-        );
+        text.push_str(tr::exited_before_open());
     }
     text
 }
@@ -2117,7 +2101,11 @@ fn exit_description(exit: &ExitInfo) -> String {
 /// How a process is named in a detail panel: its role or image, and PID, and
 /// whether it has exited.
 fn process_label(p: &ProcessIdentity) -> String {
-    let exited = if p.exit.is_some() { " · exited" } else { "" };
+    let exited = if p.exit.is_some() {
+        tr::exited_suffix()
+    } else {
+        ""
+    };
     format!("{} · {}{exited}", p.role.unwrap_or(p.name), p.pid)
 }
 
@@ -2147,15 +2135,13 @@ fn exited_row(row: usize, images: &[&str]) -> RowCells {
             name_cell()
                 .id(("exited-name", row))
                 .gap_2()
-                .tooltip(tooltip::text(format!(
-                    "Exited in the last 10 seconds:\n{tooltip}"
-                )))
+                .tooltip(tooltip::text(tr::recent_exit_tip(&tooltip)))
                 .child(div().flex_none().w(px(EXPANDER)))
                 .child(
                     div()
                         .min_w(px(0.))
                         .truncate()
-                        .child(format!("{} exited processes", images.len())),
+                        .child(tr::exited_processes(images.len())),
                 ),
         )
         .child(div())
@@ -2207,10 +2193,10 @@ fn app_header(
                         .child(kind_icon("detail-kind", kind))
                         .child(muted(format!(
                             "{} · {}",
-                            kind.label(),
+                            tr::application_kind(kind),
                             match processes {
-                                1 => "1 process".to_string(),
-                                n => format!("{n} processes"),
+                                1 => tr::one_process().to_string(),
+                                n => tr::process_count(n),
                             }
                         ))),
                 ),
@@ -2220,7 +2206,7 @@ fn app_header(
             wrappable_path,
         )))
         .when(!services.is_empty(), |d| {
-            d.child(crate::components::widgets::heading("Services"))
+            d.child(crate::components::widgets::heading(tr::services()))
                 .children(services.iter().map(|s| {
                     div()
                         .text_xs()
@@ -2249,7 +2235,7 @@ fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(tooltip::text(kind.label()))
+        .tooltip(tooltip::text(tr::application_kind(kind)))
         .child(svg().path(icon).size(px(14.)).text_color(rgb(color)))
 }
 
@@ -2262,8 +2248,8 @@ fn wrappable_path(path: &str) -> String {
 /// Shown in place of the image path for groups without one.
 fn kind_description(kind: AppKind) -> &'static str {
     match kind {
-        AppKind::Kernel => "Part of the Windows kernel; has no program file.",
-        AppKind::Application | AppKind::Service | AppKind::Windows => "Program file unknown.",
+        AppKind::Kernel => tr::kernel_no_file(),
+        AppKind::Application | AppKind::Service | AppKind::Windows => tr::program_file_unknown(),
     }
 }
 

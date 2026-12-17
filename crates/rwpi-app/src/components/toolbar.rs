@@ -4,6 +4,7 @@
 //! The toolbar sits on any window edge and its buttons and live figures are
 //! drawn as Settings › Display › Toolbar says ([`Layout`]).
 
+use crate::i18n as tr;
 use gpui::{
     div, prelude::*, px, relative, rgb, svg, App, Bounds, Div, ElementId, Pixels, Stateful, Window,
 };
@@ -96,6 +97,7 @@ pub fn toolbar(layout: Layout) -> Div {
         .text_sm();
     match layout.position {
         ToolbarPosition::Top | ToolbarPosition::Bottom => bar
+            .when(tr::rtl(), |d| d.flex_row_reverse())
             .w_full()
             // The tabs plus the border line towards the page.
             .h(px(layout.tab_height() + 1.))
@@ -147,7 +149,7 @@ pub fn controls(layout: Layout) -> Div {
     if layout.vertical() {
         controls.flex_col().gap_2().pt_1().pb_1()
     } else {
-        controls.gap_3()
+        controls.when(tr::rtl(), |d| d.flex_row_reverse()).gap_3()
     }
 }
 
@@ -216,9 +218,10 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
     } else {
         div()
             .flex()
+            .when(tr::rtl(), |d| d.flex_row_reverse())
             .items_center()
             .gap_2()
-            // Down a vertical toolbar, names line up on the left.
+            // Down a vertical toolbar, names line up on the leading edge.
             .when(
                 !layout.vertical() || layout.buttons == ToolbarButtons::IconOnly,
                 |d| d.justify_center(),
@@ -230,6 +233,7 @@ pub fn area_tab(id: impl Into<ElementId>, layout: Layout, tab: AreaTab) -> State
         .flex_1()
         .min_h(px(0.))
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .gap_2()
         .map(|d| match layout.buttons {
             ToolbarButtons::Text | ToolbarButtons::ShortText => d.px_3(),
@@ -426,16 +430,10 @@ pub fn admin_indicator(
 ) -> Stateful<Div> {
     let (icon, color) = indicator_icon(elevated, service);
     let tip: gpui::SharedString = match (elevated, service, waiting) {
-        (true, _, _) => "Running as administrator".into(),
-        (false, Some(pid), _) => format!(
-            "Data that needs administrator rights comes from the RWPI service (process {pid})"
-        )
-        .into(),
-        (false, None, false) => {
-            "Not running as administrator: some data is missing. Click to restart as administrator"
-                .into()
-        }
-        (false, None, true) => "Waiting for permission to restart as administrator…".into(),
+        (true, _, _) => tr::running_as_administrator().into(),
+        (false, Some(pid), _) => tr::service_admin_tip(pid).into(),
+        (false, None, false) => tr::restart_admin_tip().into(),
+        (false, None, true) => tr::awaiting_elevation().into(),
     };
     div()
         .id(id)

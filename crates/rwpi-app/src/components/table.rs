@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::table::{Column as TableColumn, DataTable, TableDelegate, TableState};
 
-use crate::{components::tooltip, theme};
+use crate::{components::tooltip, i18n as tr, theme};
 
 /// A table state set up the shared way: the view selects and sorts.
 pub fn state<D: TableDelegate>(state: TableState<D>) -> TableState<D> {
@@ -58,7 +58,7 @@ pub fn column(
 /// `Some(descending)` for the column sorted by. The caller adds the click.
 pub fn header(
     col_ix: usize,
-    label: &str,
+    label: &'static str,
     right: bool,
     sorted: Option<bool>,
     tip: Option<&'static str>,
@@ -84,8 +84,16 @@ pub fn header(
         } else {
             theme::text_muted()
         }))
-        .when_some(tip, |d, tip| d.tooltip(tooltip::text(tip)))
-        .child(format!("{label}{arrow}"))
+        // Translated headings may be longer than the numeric column beneath
+        // them. Keep the sort arrow visible and the full label available.
+        .when(!label.is_empty(), |d| {
+            d.tooltip(tooltip::text(tip.map_or_else(
+                || SharedString::from(label),
+                |text| format!("{label}\n{text}").into(),
+            )))
+        })
+        .child(div().min_w(px(0.)).truncate().child(label))
+        .child(div().flex_none().child(arrow))
 }
 
 /// A sortable header: [`header`] with the pointer and hover of a button.
@@ -193,16 +201,12 @@ pub struct ListTable<C: ListColumn> {
     /// The table's width, as laid out.
     width: f32,
     keep: Keep<C::Row>,
-    /// Shown without rows: none at all, none kept by the filter.
-    empty: (&'static str, &'static str),
+    /// Message to show when the filter excludes every row.
+    no_matches: fn() -> &'static str,
 }
 
 impl<C: ListColumn> ListTable<C> {
-    pub fn new(
-        sort: (C, bool),
-        fill: Option<(C, f32)>,
-        empty: (&'static str, &'static str),
-    ) -> Self {
+    pub fn new(sort: (C, bool), fill: Option<(C, f32)>, no_matches: fn() -> &'static str) -> Self {
         Self {
             all: Arc::default(),
             rows: Vec::new(),
@@ -211,7 +215,7 @@ impl<C: ListColumn> ListTable<C> {
             fill,
             width: 0.,
             keep: Box::new(|_| true),
-            empty,
+            no_matches,
         }
     }
 
@@ -362,9 +366,9 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         empty(if self.all.is_empty() {
-            self.empty.0
+            tr::nothing_to_list()
         } else {
-            self.empty.1
+            (self.no_matches)()
         })
     }
 }

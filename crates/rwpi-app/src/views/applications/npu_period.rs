@@ -4,6 +4,7 @@
 //! needs nothing running in between; what a process ran after the last reading
 //! before it exited is lost with it.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Duration;
 
@@ -24,12 +25,6 @@ use super::{
 use crate::components::widgets::{heading, kv, muted};
 
 const COL_TIME: f32 = 96.;
-
-const TIME_TOOLTIP: &str = "Time the NPU's engines ran the application's work since \
-                            the clear, over all engines.";
-pub(super) const AVERAGE_TOOLTIP: &str = "Average share of the NPU's time since the \
-                                          clear: NPU time divided by the time measured \
-                                          and the number of engines.";
 
 /// The period and its NPU running time.
 fn data(view: &ApplicationsView) -> Option<(&CpuPeriod, &NpuPeriod)> {
@@ -106,9 +101,9 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::NpuTime, "NPU time", COL_TIME).tip(TIME_TOOLTIP),
-        col(Column::Npu, "Average", COL_NPU).tip(AVERAGE_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::NpuTime, tr::npu_time(), COL_TIME).tip(tr::npu_time_tip()),
+        col(Column::Npu, tr::average(), COL_NPU).tip(tr::npu_average_tip()),
     ]
 }
 
@@ -117,18 +112,14 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     lines.extend(super::period::lines(view, false));
     if let Some((period, npu)) = data(view) {
         let total = npu.total();
-        let mut text = format!(
-            "NPU time since the clear: {} ({} of the NPU's time on average).",
+        let mut text = tr::npu_period(
             format_busy(total),
             format_share(npu.share(total, period.measured)),
         );
         if !npu.unattributed.is_zero() {
-            text.push_str(&format!(
-                " {} ran for processes that started and exited unseen.",
-                format_busy(npu.unattributed)
-            ));
+            text.push_str(&tr::npu_unseen(format_busy(npu.unattributed)));
         }
-        let short = format!("NPU time {}", format_busy(total));
+        let short = tr::npu_time_value(format_busy(total));
         lines.push(Note::info(text, short));
     }
     lines
@@ -197,7 +188,8 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 [
                     format_busy(*busy),
                     format_share(npu.share(*busy, period.measured)),
-                    p.exit.map_or_else(String::new, |_| "exited".into()),
+                    p.exit
+                        .map_or_else(String::new, |_| tr::exited_lower().into()),
                 ],
             )
         })
@@ -213,18 +205,21 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(
                 big_numbers()
-                    .child(big_number("NPU time", format_busy(busy)))
+                    .child(big_number(tr::npu_time(), format_busy(busy)))
                     .child(big_number(
-                        "Average",
+                        tr::average(),
                         format_share(npu.share(busy, period.measured)),
                     )),
             )
-            .child(kv("Period", format_period(period.measured)))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["NPU time", "Average", ""]))
+            .child(kv(tr::period(), format_period(period.measured)))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::npu_time(), tr::average(), ""],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

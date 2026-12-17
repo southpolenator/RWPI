@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod graphics;
 pub(crate) mod identity;
 pub mod kernel;
+pub mod language;
 pub mod memory;
 pub mod network;
 pub mod npu;

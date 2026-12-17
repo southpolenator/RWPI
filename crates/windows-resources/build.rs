@@ -1,6 +1,6 @@
 //! Windows resources shared by the two executables.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (name, description) = match env!("CARGO_PKG_NAME") {
         "rwpi-app" => {
             println!("cargo:rerun-if-changed=resources/rwpi.rc");

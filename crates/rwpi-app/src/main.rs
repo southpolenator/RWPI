@@ -6,6 +6,7 @@ mod app;
 mod assets;
 mod components;
 mod console;
+mod i18n;
 mod provider;
 mod restore;
 mod saved_window;

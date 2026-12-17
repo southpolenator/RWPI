@@ -4,6 +4,7 @@
 //! matched by application key and process ID; network use from the network sample
 //! of the CPU sample's pass.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{div, prelude::*, Context, Div};
@@ -41,27 +42,6 @@ pub(super) const COL_POWER: f32 = 88.;
 
 /// Not scanned yet: the application or process is newer than the memory scan.
 pub(super) const UNKNOWN: &str = "–";
-
-const POWER_TOOLTIP: &str = "Windows' own estimate of the power used, averaged over the \
-                             minute its latest estimate covers: processor and graphics \
-                             (the energy counters shared out by processor time), display \
-                             (charged to the application in front), network and disk. \
-                             \"–\": not in that estimate (started since, or too little).";
-
-const RAM_TOOLTIP: &str = "Freed if closed, from the latest memory scan: memory released \
-                           when every process of the application exits (private pages, \
-                           pages no other application uses, and GPU and NPU memory in no \
-                           working set). \"–\": started or exited since the scan. * marks \
-                           values that could be noticeably off because the sharers of some \
-                           shared memory are inferred (thresholds in Settings). For a \
-                           process: memory released if only it exits.";
-
-const NETWORK_TOOLTIP: &str = "Data received and sent per second over the last update, in \
-                               bits per second: TCP and UDP, loopback included.";
-
-pub(super) const CORES_TOOLTIP: &str = "Processor time per second over the last update, in \
-                             cores: 1 core is one logical processor busy all the \
-                             time, user mode and kernel together.";
 
 /// How the page shows amounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +96,7 @@ impl Units {
 /// Header of CPU figures: in cores the unit is named once, not in every row.
 pub(super) fn units_label(values: Values) -> &'static str {
     match values {
-        Values::Exact => "CPU (cores)",
+        Values::Exact => tr::cpu_cores(),
         Values::Percent => "CPU",
     }
 }
@@ -129,8 +109,11 @@ pub(super) fn controls(
 ) -> Div {
     super::choice(
         "values",
-        "Values",
-        &[(Values::Exact, "Exact"), (Values::Percent, "Percent")],
+        tr::values(),
+        &[
+            (Values::Exact, tr::exact()),
+            (Values::Percent, tr::percent()),
+        ],
         view.values,
         compact,
         cx,
@@ -308,25 +291,26 @@ pub(super) fn columns(
 ) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Freed, "RAM", COL_RAM).tip(RAM_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Freed, "RAM", COL_RAM).tip(tr::summary_ram_tip()),
         col(Column::Cpu, units_label(values), COL_CPU).tip(match values {
-            Values::Exact => CORES_TOOLTIP,
-            Values::Percent => super::cpu::CPU_TOOLTIP,
+            Values::Exact => tr::cores_tip(),
+            Values::Percent => tr::cpu_tip(),
         }),
     ];
     if traffic {
-        columns.push(col(Column::Network, "Network", COL_NETWORK).tip(NETWORK_TOOLTIP));
+        columns
+            .push(col(Column::Network, tr::network(), COL_NETWORK).tip(tr::summary_network_tip()));
     }
     columns.push(disk_column(disk, COL_DISK));
     if gpu {
-        columns.push(col(Column::Gpu, "GPU", COL_GPU).tip(super::gpu::GPU_TOOLTIP));
+        columns.push(col(Column::Gpu, "GPU", COL_GPU).tip(tr::gpu_tip()));
     }
     if npu {
-        columns.push(col(Column::Npu, "NPU", COL_NPU).tip(super::npu::NPU_TOOLTIP));
+        columns.push(col(Column::Npu, "NPU", COL_NPU).tip(tr::npu_tip()));
     }
     if power {
-        columns.push(col(Column::Power, "Power", COL_POWER).tip(POWER_TOOLTIP));
+        columns.push(col(Column::Power, tr::power(), COL_POWER).tip(tr::summary_power_tip()));
     }
     columns
 }
@@ -336,9 +320,9 @@ pub(super) fn columns(
 pub(super) fn disk_column(disk: bool, width: f32) -> ColumnSpec {
     use super::col;
     if disk {
-        col(Column::Disk, "Disk", width).tip(super::disk::DISK_TOOLTIP)
+        col(Column::Disk, tr::disk(), width).tip(tr::disk_tip())
     } else {
-        col(Column::FileIo, "File I/O", width).tip(super::disk::FILE_TOOLTIP)
+        col(Column::FileIo, tr::file_i_o(), width).tip(tr::file_tip())
     }
 }
 
@@ -346,10 +330,8 @@ pub(super) fn disk_column(disk: bool, width: f32) -> ColumnSpec {
 /// (Windows counts it for no one else).
 pub(super) fn network_note(view: &ApplicationsView) -> Option<Note> {
     (!view.elevated).then(|| {
-        let text = "Network use and power per application need administrator rights: \
-                    restart as administrator (the shield in the toolbar), or install the \
-                    RWPI service (Settings › Service), to see them here.";
-        Note::warning(muted(text), text, "Network and power need admin rights")
+        let text = tr::network_power_access();
+        Note::warning(muted(text), text, tr::network_power_admin())
     })
 }
 
@@ -357,42 +339,29 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let mut lines = Vec::new();
     if let Some(cpu) = &view.cpu {
         let base = match (view.values, view.usable_ram) {
-            (Values::Percent, Some(total)) => format!(
-                " Percentages of the {} of RAM Windows can use and of all {} logical \
-                 processors.",
-                format_bytes(total),
-                cpu.logical_processors
-            ),
-            (Values::Percent, None) => format!(
-                " CPU as a percentage of all {} logical processors; RAM in bytes (the \
-                 usable RAM is unknown).",
-                cpu.logical_processors
-            ),
+            (Values::Percent, Some(total)) => {
+                tr::ram_percent_note(format_bytes(total), cpu.logical_processors)
+            }
+            (Values::Percent, None) => tr::cpu_percent_note(cpu.logical_processors),
             (Values::Exact, _) => String::new(),
         };
         let period = rwpi_data::model::cpu_period::format_period(cpu.interval);
         lines.push(Note::info(
-            format!("CPU: the average over the {period} since the refresh before.{base}"),
-            format!("CPU over the {period}"),
+            tr::cpu_average_note(&period, &base),
+            tr::cpu_over_the_period(&period),
         ));
         lines.push(super::cpu::system_line(cpu));
     }
     if view.elevated {
         lines.push(match view.energy.as_deref() {
-            None => Note::info(
-                "Power: waiting for Windows' energy estimate (it makes one about once a \
-                 minute).",
-                "Power: waiting for Windows' estimate",
-            ),
+            None => Note::info(tr::waiting_power_note(), tr::waiting_power()),
             Some(energy) => Note::info(
-                format!(
-                    "Power: Windows' latest energy estimate, over {} s; {} of the {} it \
-                     estimated is of no running process (exited since, or interrupts).",
+                tr::summary_estimate(
                     energy.duration_ms / 1000,
                     format_watts(energy.unmatched),
-                    format_watts(energy.total)
+                    format_watts(energy.total),
                 ),
-                format!("Power: {} estimated", format_watts(energy.total)),
+                tr::power_estimated(format_watts(energy.total)),
             ),
         });
     }
@@ -626,16 +595,16 @@ pub(super) fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
     let row = RowCells::new()
         .child(super::total_name_cell(
             if view.filter.is_none() && view.query.trim().is_empty() {
-                "All applications".to_string()
+                tr::all_applications().to_string()
             } else {
-                format!("{} listed applications", t.applications)
+                tr::listed_applications(t.applications)
             },
         ))
         .child(total(t.processes.to_string()))
         .child(match t.ram {
             Some((_, fair)) => total(units.ram(fair))
                 .id("total-ram")
-                .tooltip(crate::components::tooltip::text(RAM_TOTAL_TOOLTIP))
+                .tooltip(crate::components::tooltip::text(tr::ram_total_tip()))
                 .into_any_element(),
             None => total(UNKNOWN.into()).into_any_element(),
         })
@@ -645,20 +614,12 @@ pub(super) fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
         .children(t.gpu.map(|(_, all)| {
             total(format_share(all))
                 .id("total-gpu")
-                .tooltip(crate::components::tooltip::text(GPU_TOTAL_TOOLTIP))
+                .tooltip(crate::components::tooltip::text(tr::gpu_total_tip()))
         }))
         .children(t.npu.map(|s| total(format_share(s.total))))
         .children(t.power.map(|s| total(format_watts(s.total))));
     Some(row)
 }
-
-const RAM_TOTAL_TOOLTIP: &str = "RAM the listed applications hold, shared pages split \
-                                 fairly between them. Their \"freed if closed\" figures \
-                                 do not add up: a page two applications share is freed \
-                                 by neither alone.";
-const GPU_TOTAL_TOOLTIP: &str = "The busiest engine's share for all the listed \
-                                 applications' work together: applications busy on \
-                                 different engines do not add up.";
 
 /// "Freed if closed" from the latest memory scan; "–" when the application is
 /// newer than it, or has exited (an older scan's figure would be stale).
@@ -815,7 +776,7 @@ fn page_link(page: Page, cx: &mut Context<ApplicationsView>) -> impl IntoElement
         .cursor_pointer()
         .hover(|s| s.underline())
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowPage(page))))
-        .child("Details")
+        .child(tr::details())
 }
 
 /// One line of a detail panel's figures: what it is, its value, and the
@@ -870,11 +831,15 @@ fn summary_facts(
     let text = |f: Option<Fig>| f.map_or_else(|| UNKNOWN.to_string(), |f| f.text);
     let fact = |label, value, page| Fact { label, value, page };
     let mut facts = vec![
-        fact("RAM freed if closed", figures.ram.text, Page::Memory),
+        fact(tr::ram_freed_if_closed(), figures.ram.text, Page::Memory),
         fact(cpu_label, figures.cpu.text, Page::Cpu),
-        fact("Network", text(figures.network), Page::Network),
+        fact(tr::network(), text(figures.network), Page::Network),
         fact(
-            if disk_measured { "Disk" } else { "File I/O" },
+            if disk_measured {
+                tr::disk()
+            } else {
+                tr::file_i_o()
+            },
             figures.io.text,
             Page::Disk,
         ),
@@ -885,7 +850,7 @@ fn summary_facts(
     if present.npu {
         facts.push(fact("NPU", text(figures.npu), Page::Npu));
     }
-    facts.push(fact("Power", text(figures.power), Page::Power));
+    facts.push(fact(tr::power(), text(figures.power), Page::Power));
     facts
 }
 
@@ -940,20 +905,17 @@ pub(super) fn detail(
                 &app.services,
             ))
             .child(facts(lines, cx))
-            .child(heading("Processes"))
+            .child(heading(tr::processes()))
             .child(small_header(
-                "Process",
-                ["RAM", units_label(view.values), "Kernel"],
+                tr::process(),
+                ["RAM", units_label(view.values), tr::kernel()],
             ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
             .when(app.kind == AppKind::Kernel, |d| {
-                d.child(muted(
-                    "The kernel's own memory (pools, drivers, file cache) is in no \
-                     process; see the RAM view.",
-                ))
+                d.child(muted(tr::kernel_memory_note()))
             }),
     )
 }

@@ -3,6 +3,7 @@
 //! use, or built from other code (`OtherBuild`): one click, then the UAC prompt. A modal panel like the Settings dialog;
 //! "Not now", Escape or a click outside dismisses it.
 
+use crate::i18n as tr;
 use gpui::{
     div, prelude::*, px, rgb, rgba, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, SharedString, Window,
@@ -62,8 +63,8 @@ impl ServiceUpdatePrompt {
                         ServiceCheck::updated(cx);
                         cx.emit(Dismissed);
                     }
-                    Ok(None) => this.outcome = Some("Cancelled.".into()),
-                    Err(e) => this.outcome = Some(format!("Update failed: {e:#}").into()),
+                    Ok(None) => this.outcome = Some(tr::cancelled().into()),
+                    Err(e) => this.outcome = Some(tr::update_failed(&e).into()),
                 }
                 cx.notify();
             });
@@ -82,29 +83,27 @@ impl ServiceUpdatePrompt {
 impl Render for ServiceUpdatePrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let explanation = match DataProvider::global(cx).service.read(cx).other_build {
-            Some(OtherBuild::Code) => {
-                "It is from another build of RWPI. RWPI uses it, but without this build's \
-                 changes to what the service collects."
-            }
-            _ => "It does not match this version of RWPI, so RWPI is not using it.",
+            Some(OtherBuild::Code) => tr::service_build_mismatch(),
+            _ => tr::service_version_mismatch(),
         };
         let width = WIDTH
             .min(f32::from(window.viewport_size().width) - 32.)
             .max(0.);
         let buttons = if self.busy {
-            div().text_sm().child("Updating…")
+            div().text_sm().child(tr::updating())
         } else {
             div()
                 .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
                 .gap_2()
                 .child(
-                    button("service-update", "Update")
+                    button("service-update", tr::update())
                         .bg(rgb(theme::accent()))
                         .hover(|s| s.bg(rgb(theme::accent())).opacity(0.85))
                         .on_click(cx.listener(|this, _, _, cx| this.update(cx))),
                 )
                 .child(
-                    button("service-update-later", "Not now")
+                    button("service-update-later", tr::not_now())
                         .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
                 )
         };
@@ -130,10 +129,21 @@ impl Render for ServiceUpdatePrompt {
             .border_1()
             .border_color(rgb(theme::border()))
             .shadow_lg()
-            .child(heading("The RWPI service needs an update"))
-            .child(div().text_sm().child(explanation))
+            .child(heading(tr::service_update_title()))
+            .child(
+                div()
+                    .text_sm()
+                    .when(tr::rtl(), |d| d.text_right())
+                    .child(explanation),
+            )
             .children(self.outcome.clone().map(muted))
-            .child(div().flex().justify_end().child(buttons));
+            .child(
+                div()
+                    .flex()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
+                    .justify_end()
+                    .child(buttons),
+            );
         // The backdrop takes all mouse input, so the window behind stays inert.
         div()
             .absolute()

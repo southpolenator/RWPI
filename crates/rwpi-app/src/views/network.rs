@@ -1,6 +1,7 @@
 //! Network view: throughput over time, each connected adapter's, and each
 //! adapter's link and IP configuration.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -176,7 +177,7 @@ impl Render for NetworkView {
         let content = match &frame {
             Some(frame) if frame.sample.adapters.is_empty() => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("No network adapter is connected.")
+                .child(tr::no_network_adapter_is_connected())
                 .into_any_element(),
             Some(frame) => div()
                 .flex()
@@ -188,7 +189,7 @@ impl Render for NetworkView {
                 .into_any_element(),
             None => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("Collecting network data…")
+                .child(tr::collecting_network_data())
                 .into_any_element(),
         };
         scroll_y(
@@ -211,8 +212,8 @@ struct Frame {
 /// Bands of the throughput charts, bottom up: label, colour and bytes per second.
 fn bands(t: Throughput) -> [(&'static str, u32, f64); 2] {
     [
-        ("Received", RECEIVED_COLOR, t.received),
-        ("Sent", SENT_COLOR, t.sent),
+        (tr::received(), RECEIVED_COLOR, t.received),
+        (tr::sent(), SENT_COLOR, t.sent),
     ]
 }
 
@@ -226,7 +227,11 @@ fn chart_values(t: Throughput) -> [u64; 2] {
 fn point_entries(t: Throughput, total: bool) -> Vec<Div> {
     let mut entries = Vec::new();
     if total {
-        entries.push(legend_entry("Total", None, format_throughput(t.total())));
+        entries.push(legend_entry(
+            tr::total(),
+            None,
+            format_throughput(t.total()),
+        ));
     }
     // Top band first, as in the chart.
     for (label, color, bytes) in bands(t).into_iter().rev() {
@@ -297,17 +302,23 @@ fn throughput_panel(view: &NetworkView, frame: &Frame, cx: &mut Context<NetworkV
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Received", format_throughput(usage.total.received)))
-        .child(stat("Sent", format_throughput(usage.total.sent)))
+        .child(stat(
+            tr::received(),
+            format_throughput(usage.total.received),
+        ))
+        .child(stat(tr::sent(), format_throughput(usage.total.sent)))
         .children(
             usage
                 .utilization
-                .map(|u| stat("Busiest link", format_share(u))),
+                .map(|u| stat(tr::busiest_link(), format_share(u))),
         )
-        .child(stat("Adapters", frame.sample.adapters.len().to_string()));
+        .child(stat(
+            tr::adapters(),
+            frame.sample.adapters.len().to_string(),
+        ));
     let points = frame.history.points();
     let Some(latest) = points.last() else {
-        return panel().child(heading("Throughput")).child(stats);
+        return panel().child(heading(tr::throughput())).child(stats);
     };
 
     let runs = chart_runs(&frame.history, None, |p| Some(p.usage.total));
@@ -367,7 +378,7 @@ fn throughput_panel(view: &NetworkView, frame: &Frame, cx: &mut Context<NetworkV
                 .h(px(HEADER_HEIGHT))
                 .line_height(px(HEADER_HEIGHT))
                 .overflow_hidden()
-                .child(div().flex_1().child(heading("Throughput")))
+                .child(div().flex_1().child(heading(tr::throughput())))
                 .child(
                     div()
                         .flex()
@@ -398,11 +409,8 @@ fn total_note(sample: &NetworkSample) -> String {
     let physical = sample.adapters.iter().any(|a| a.info.hardware);
     let virtual_ = sample.adapters.iter().any(|a| !a.info.hardware);
     match (physical, virtual_) {
-        (true, true) => "Total of the physical adapters: traffic through a virtual one \
-                         (VPN, Hyper-V switch) also passes a physical one, so it is not \
-                         added again."
-            .into(),
-        _ => "Total of the connected adapters.".into(),
+        (true, true) => tr::physical_total_note().into(),
+        _ => tr::connected_total_note().into(),
     }
 }
 
@@ -449,7 +457,7 @@ fn adapters_panel(view: &mut NetworkView, frame: &Frame, cx: &mut Context<Networ
         })
         .collect();
     panel()
-        .child(heading("Adapters"))
+        .child(heading(tr::adapters()))
         .child(div().flex().flex_wrap().gap_2().children(tiles))
 }
 
@@ -474,24 +482,25 @@ fn link_speed(a: &AdapterSample) -> Option<String> {
 /// An adapter's tile: name and current total, `chart` (topped at `max` bits per
 /// second), kind and link speed.
 fn adapter_tile(index: usize, a: &AdapterSample, max: u64, chart: Stateful<Div>) -> Div {
-    let kind = a.info.kind.map(|k| k.label());
+    let kind = a.info.kind.map(tr::adapter_kind);
     let tag = if a.info.hardware {
         kind.map(str::to_owned)
     } else {
         Some(match kind {
-            Some(kind) if kind != "Other" => format!("Virtual {kind}"),
-            _ => "Virtual".to_owned(),
+            Some(kind) if a.info.kind != Some(rwpi_data::model::network::AdapterKind::Other) => {
+                tr::virtual_kind(kind)
+            }
+            _ => tr::virtual_only().to_owned(),
         })
     };
     let details = [
         Some(a.info.description.clone()),
-        link_speed(a).map(|s| format!("Link speed {s}")),
-        Some(format!(
-            "Received {}, sent {}",
+        link_speed(a).map(|s| tr::link_speed_value(&s)),
+        Some(tr::received_sent(
             format_throughput(a.throughput.received),
-            format_throughput(a.throughput.sent)
+            format_throughput(a.throughput.sent),
         )),
-        Some(format!("Chart scale {}", format_bits(max as f64))),
+        Some(tr::chart_scale(format_bits(max as f64))),
     ]
     .into_iter()
     .flatten()
@@ -585,9 +594,9 @@ fn addresses_detail(label: &'static str, addresses: &[IpAddr]) -> Option<Div> {
 fn details_panel(sample: &NetworkSample) -> Div {
     panel()
         .child(heading(if sample.adapters.len() > 1 {
-            "Adapter details"
+            tr::adapter_details()
         } else {
-            "Adapter"
+            tr::adapter()
         }))
         .children(sample.adapters.iter().enumerate().map(|(i, a)| {
             div()
@@ -615,18 +624,21 @@ fn details_panel(sample: &NetworkSample) -> Div {
 fn adapter_details(a: &AdapterSample) -> Vec<Div> {
     let c = &a.counters;
     let mut items = vec![detail(
-        "Type",
+        tr::device_type(),
         match (a.info.kind, a.info.hardware) {
-            (Some(kind), true) => kind.label().to_owned(),
-            (Some(kind), false) => format!("{} (virtual)", kind.label()),
-            (None, _) => "Unknown".to_owned(),
+            (Some(kind), true) => tr::adapter_kind(kind).to_owned(),
+            (Some(kind), false) => tr::virtual_adapter(tr::adapter_kind(kind)),
+            (None, _) => tr::unknown().to_owned(),
         },
     )];
-    items.extend(link_speed(a).map(|s| detail("Link speed", s)));
-    items.push(detail("Received since started", format_bytes(c.received)));
-    items.push(detail("Sent since started", format_bytes(c.sent)));
+    items.extend(link_speed(a).map(|s| detail(tr::link_speed(), s)));
     items.push(detail(
-        "Packets received / sent",
+        tr::received_since_started(),
+        format_bytes(c.received),
+    ));
+    items.push(detail(tr::sent_since_started(), format_bytes(c.sent)));
+    items.push(detail(
+        tr::packets_received_sent(),
         format!(
             "{} / {}",
             format_count(c.packets_received),
@@ -634,7 +646,7 @@ fn adapter_details(a: &AdapterSample) -> Vec<Div> {
         ),
     ));
     items.push(detail(
-        "Errors received / sent",
+        tr::errors_received_sent(),
         format!(
             "{} / {}",
             format_count(c.receive_errors),
@@ -642,7 +654,7 @@ fn adapter_details(a: &AdapterSample) -> Vec<Div> {
         ),
     ));
     items.push(detail(
-        "Discarded received / sent",
+        tr::discarded_received_sent(),
         format!(
             "{} / {}",
             format_count(c.receive_discards),
@@ -653,31 +665,31 @@ fn adapter_details(a: &AdapterSample) -> Vec<Div> {
         a.info
             .mac
             .clone()
-            .map(|mac| detail("Physical address", mac)),
+            .map(|mac| detail(tr::physical_address(), mac)),
     );
-    items.push(detail("MTU", format!("{} bytes", a.info.mtu)));
+    items.push(detail("MTU", tr::bytes(a.info.mtu)));
     match &a.addresses {
         Some(addresses) => {
             items.extend(addresses_detail("IPv4", &addresses.ipv4));
             items.extend(addresses_detail("IPv6", &addresses.ipv6));
-            items.extend(addresses_detail("Gateways", &addresses.gateways));
-            items.extend(addresses_detail("DNS servers", &addresses.dns_servers));
+            items.extend(addresses_detail(tr::gateways(), &addresses.gateways));
+            items.extend(addresses_detail(tr::dns_servers(), &addresses.dns_servers));
             items.extend(
                 addresses
                     .dns_suffix
                     .clone()
-                    .map(|s| detail("DNS suffix", s)),
+                    .map(|s| detail(tr::dns_suffix(), s)),
             );
             items.push(detail(
                 "DHCP",
                 if addresses.dhcp {
-                    "Enabled"
+                    tr::enabled()
                 } else {
-                    "Disabled"
+                    tr::disabled()
                 },
             ));
         }
-        None => items.push(detail("IP configuration", "Not known")),
+        None => items.push(detail(tr::ip_configuration(), tr::not_known())),
     }
     items
 }

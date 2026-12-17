@@ -3,6 +3,7 @@
 //! running time per process and engine (PDH's GPU counters, narrowed to the
 //! NPUs), for every process, unelevated.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, Context, Div, FontWeight};
@@ -22,14 +23,6 @@ use crate::components::widgets::{heading, kv, muted};
 
 pub(super) const COL_NPU: f32 = 88.;
 const COL_MEMORY: f32 = 104.;
-
-pub(super) const NPU_TOOLTIP: &str = "Share of the NPU's time its engines ran the \
-                                      application's work over the last update, \
-                                      averaged over the engines, as Task Manager \
-                                      shows it.";
-const MEMORY_TOOLTIP: &str = "NPU memory the application's processes hold: system \
-                              memory shared with the NPU, and the NPU's own if it has \
-                              any.";
 
 /// The process instance a CPU row describes.
 fn instance(p: &ProcessCpu) -> ProcessId {
@@ -120,9 +113,9 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Npu, "NPU", COL_NPU).tip(NPU_TOOLTIP),
-        col(Column::DeviceMemory, "NPU memory", COL_MEMORY).tip(MEMORY_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Npu, "NPU", COL_NPU).tip(tr::npu_tip()),
+        col(Column::DeviceMemory, tr::npu_memory(), COL_MEMORY).tip(tr::npu_memory_tip()),
     ]
 }
 
@@ -133,24 +126,19 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     };
     let total = npu.total();
     let holding = npu.processes.values().filter(|p| p.memory > 0).count();
-    let mut line = format!(
-        "NPU over the {} since the refresh before: busy {} of the time ({} of engine \
-         time). {holding} processes hold NPU memory, {} in all.",
+    let mut line = tr::npu_status(
+        holding,
         format_period(npu.interval),
         format_share(npu.share(total.busy)),
         format_busy(total.busy),
         format_bytes(total.memory),
     );
     if !npu.unattributed.busy.is_zero() {
-        line.push_str(&format!(
-            " {} ran for processes that started and exited unseen.",
-            format_busy(npu.unattributed.busy)
-        ));
+        line.push_str(&tr::npu_unseen(format_busy(npu.unattributed.busy)));
     }
-    let short = format!(
-        "NPU busy {}, {} of memory",
+    let short = tr::npu_busy_of_memory(
         format_share(npu.share(total.busy)),
-        format_bytes(total.memory)
+        format_bytes(total.memory),
     );
     lines.push(Note::info(line, short));
     lines
@@ -235,27 +223,21 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             .child(
                 big_numbers()
                     .child(big_number("NPU", format_share(npu.share(u.busy))))
-                    .child(big_number("NPU memory", format_bytes(u.memory))),
+                    .child(big_number(tr::npu_memory(), format_bytes(u.memory))),
             )
             .child(kv(
-                "NPU time",
-                format!(
-                    "{} over the {} since the refresh before",
-                    format_busy(u.busy),
-                    format_period(npu.interval)
-                ),
+                tr::npu_time(),
+                tr::npu_interval(format_busy(u.busy), format_period(npu.interval)),
             ))
-            .when(!uses_npu, |d| {
-                d.child(muted(
-                    "No process of this application has an NPU open: Windows counts NPU \
-                     use only for processes that opened one.",
-                ))
-            })
-            .child(heading("Processes"))
-            .child(small_header("Process", ["NPU", "Memory", "NPU time"]))
+            .when(!uses_npu, |d| d.child(muted(tr::npu_inactive())))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                ["NPU", tr::memory(), tr::npu_time()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

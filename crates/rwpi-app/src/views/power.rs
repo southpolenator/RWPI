@@ -1,6 +1,7 @@
 //! Power view: the processor's power by part over time (energy meters), each
 //! battery's charge and rate, and the thermal zones.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -199,10 +200,8 @@ impl Render for PowerView {
             batteries: data.batteries(),
         };
         let content = match frame.latest() {
-            None if !data.present() => {
-                muted("This computer reports no energy meters and no battery.").into_any_element()
-            }
-            None => muted("Collecting power data…").into_any_element(),
+            None if !data.present() => muted(tr::no_power_sources()).into_any_element(),
+            None => muted(tr::collecting_power_data()).into_any_element(),
             Some(latest) => {
                 let latest = latest.clone();
                 let mut panels = Vec::new();
@@ -360,25 +359,25 @@ fn processor_entries(usage: &PowerUsage) -> Vec<Div> {
         return Vec::new();
     };
     let mut entries = vec![legend_entry(
-        "Cores",
+        tr::cores(),
         Some(swatch(CORES_COLOR)),
         format_watts(b.cores),
     )];
     if usage.of(RailKind::Graphics).is_some() {
         entries.push(legend_entry(
-            "Graphics",
+            tr::graphics(),
             Some(swatch(GRAPHICS_COLOR)),
             format_watts(b.graphics),
         ));
     }
     entries.push(legend_entry(
-        "Rest of package",
+        tr::rest_of_package(),
         Some(swatch(REST_COLOR)),
         format_watts(b.rest_of_package),
     ));
     if usage.of(RailKind::Memory).is_some() {
         entries.push(legend_entry(
-            "Memory",
+            tr::memory(),
             Some(swatch(MEMORY_COLOR)),
             format_watts(b.memory),
         ));
@@ -400,20 +399,20 @@ fn processor_panel(
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Total", format_watts(b.total())))
+        .child(stat(tr::total(), format_watts(b.total())))
         .child(stat(
-            "Package",
+            tr::package(),
             format_watts(latest.of(RailKind::Package).unwrap_or(0.)),
         ))
-        .child(stat("Cores", format_watts(b.cores)));
+        .child(stat(tr::cores(), format_watts(b.cores)));
     if latest.of(RailKind::Graphics).is_some() {
-        stats = stats.child(stat("Graphics", format_watts(b.graphics)));
+        stats = stats.child(stat(tr::graphics(), format_watts(b.graphics)));
     }
     if latest.of(RailKind::Memory).is_some() {
-        stats = stats.child(stat("Memory", format_watts(b.memory)));
+        stats = stats.child(stat(tr::memory(), format_watts(b.memory)));
     }
     if let Some(platform) = latest.of(RailKind::Platform) {
-        stats = stats.child(stat("Platform", format_watts(platform)));
+        stats = stats.child(stat(tr::platform(), format_watts(platform)));
     }
     let newest = frame.history.points().last().map(|p| p.at);
     let bounds = view.chart_bounds(Chart::Processor);
@@ -447,7 +446,7 @@ fn processor_panel(
         .when_some(hovered.zip(newest), |chart, (p, newest)| {
             let from_right = from_right(p, newest);
             let mut entries = vec![legend_entry(
-                "Total",
+                tr::total(),
                 None,
                 format_watts(p.usage.total().unwrap_or(0.)),
             )];
@@ -460,16 +459,10 @@ fn processor_panel(
             ))
         });
     panel()
-        .child(header("Processor".into(), processor_entries(latest)))
+        .child(header(tr::processor().into(), processor_entries(latest)))
         .child(stats)
         .child(chart_with_axes(y_labels(max as f64 / MILLI), chart))
-        .child(muted(
-            "From the processor's energy counters (RAPL): the package (cores, graphics \
-             and the rest of the chip: caches, memory controller, media and display \
-             engines, NPU) and, where reported, the memory. The display, storage, \
-             Wi-Fi and the rest of the machine are not measured; on battery, the \
-             battery's discharge rate covers the whole machine.",
-        ))
+        .child(muted(tr::rapl_note()))
 }
 
 /// A point's battery figures, as stacked: with the split, what the
@@ -479,24 +472,24 @@ fn battery_entries(split: Option<BatterySplit>, u: &BatteryUse) -> Vec<Div> {
     match split {
         Some(split) => vec![
             legend_entry(
-                "Processor & memory, 2 min",
+                tr::processor_memory_2_min(),
                 Some(swatch(SPLIT_PROCESSOR_COLOR)),
                 format_watts(split.processor),
             ),
             legend_entry(
-                "Rest of machine, 2 min",
+                tr::rest_of_machine_2_min(),
                 Some(swatch(SPLIT_REST_COLOR)),
                 format_watts(split.rest()),
             ),
         ],
         None => vec![
             legend_entry(
-                "Discharging",
+                tr::discharging(),
                 Some(swatch(DISCHARGE_COLOR)),
                 format_watts(u.discharge()),
             ),
             legend_entry(
-                "Charging",
+                tr::charging(),
                 Some(swatch(CHARGE_COLOR)),
                 format_watts(u.charge_rate()),
             ),
@@ -515,9 +508,9 @@ fn battery_panel(
     cx: &mut Context<PowerView>,
 ) -> Div {
     let title = if frame.batteries.len() > 1 {
-        format!("Battery {}", index + 1)
+        tr::battery_number(index + 1)
     } else {
-        "Battery".into()
+        tr::battery().into()
     };
     // The split is of the whole machine's draw: shown with one battery only.
     let only = frame.batteries.len() == 1;
@@ -531,18 +524,18 @@ fn battery_panel(
         .unwrap_or_default();
     let mut stats = div().flex().flex_wrap().gap_x_10().gap_y_3();
     if let Some(level) = latest.level() {
-        stats = stats.child(stat("Charge", format!("{:.0}%", level * 100.)));
+        stats = stats.child(stat(tr::charge(), format!("{:.0}%", level * 100.)));
     }
     stats = stats.child(stat(
-        "State",
+        tr::state(),
         if latest.critical {
-            format!("{}, critical", latest.state())
+            tr::critical(tr::battery_state(&latest))
         } else {
-            latest.state().to_string()
+            tr::battery_state(&latest).to_string()
         },
     ));
     if let Some(rate) = latest.rate {
-        stats = stats.child(stat("Rate now", format_watts(rate.abs())));
+        stats = stats.child(stat(tr::rate_now(), format_watts(rate.abs())));
     }
     // Averages over a window, apart from the figures of the moment: they add
     // up to the battery's average, not to its rate now.
@@ -551,29 +544,26 @@ fn battery_panel(
             .flex()
             .flex_col()
             .gap_2()
-            .child(muted(
-                "Over the last 2 minutes (the energy counters' 2 minutes ending 40 s \
-                 earlier, as the battery reports late):",
-            ))
+            .child(muted(tr::battery_interval_note()))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_x_10()
                     .gap_y_3()
-                    .child(stat("Battery delivered", format_watts(split.battery)))
-                    .child(stat("Processor & memory", format_watts(split.processor)))
-                    .child(stat("Rest of machine", format_watts(split.rest()))),
+                    .child(stat(tr::battery_delivered(), format_watts(split.battery)))
+                    .child(stat(tr::processor_memory(), format_watts(split.processor)))
+                    .child(stat(tr::rest_of_machine(), format_watts(split.rest()))),
             )
     });
     if let Some(left) = latest.time_to_empty() {
-        stats = stats.child(stat("Time left", format_time_left(left)));
+        stats = stats.child(stat(tr::time_left(), format_time_left(left)));
     }
     if let Some(left) = latest.time_to_full() {
-        stats = stats.child(stat("Time to full", format_time_left(left)));
+        stats = stats.child(stat(tr::time_to_full(), format_time_left(left)));
     }
     if let Some(volts) = latest.voltage {
-        stats = stats.child(stat("Voltage", format!("{volts:.2} V")));
+        stats = stats.child(stat(tr::voltage(), format!("{volts:.2} V")));
     }
 
     let chart_id = Chart::Battery(index);
@@ -617,7 +607,7 @@ fn battery_panel(
             let u = p.usage.batteries.get(index).copied().unwrap_or_default();
             let mut entries = battery_entries(split_of(p), &u);
             if split_of(p).is_some() {
-                entries.push(legend_entry("Rate", None, format_watts(u.discharge())));
+                entries.push(legend_entry(tr::rate(), None, format_watts(u.discharge())));
             }
             chart.child(marker(from_right)).child(chart_tooltip(
                 p,
@@ -629,35 +619,37 @@ fn battery_panel(
 
     let mut details = Vec::new();
     if !info.name.is_empty() {
-        details.push(detail("Name", info.name.clone()));
+        details.push(detail(tr::name(), info.name.clone()));
     }
     if !info.manufacturer.is_empty() {
-        details.push(detail("Manufacturer", info.manufacturer.clone()));
+        details.push(detail(tr::manufacturer(), info.manufacturer.clone()));
     }
     if !info.chemistry.is_empty() {
-        details.push(detail("Chemistry", info.chemistry_name()));
+        details.push(detail(tr::chemistry(), info.chemistry_name()));
     }
     if let Some(charge) = latest.charge.filter(|_| info.full > 0) {
         details.push(detail(
-            "Charge",
-            format!(
-                "{} of {}",
-                format_watt_hours(charge),
-                format_watt_hours(info.full)
-            ),
+            tr::charge(),
+            tr::part_of_total(format_watt_hours(charge), format_watt_hours(info.full)),
         ));
     }
     if info.designed > 0 {
-        details.push(detail("Design capacity", format_watt_hours(info.designed)));
+        details.push(detail(
+            tr::design_capacity(),
+            format_watt_hours(info.designed),
+        ));
     }
     if info.full > 0 {
-        details.push(detail("Full charge capacity", format_watt_hours(info.full)));
+        details.push(detail(
+            tr::full_charge_capacity(),
+            format_watt_hours(info.full),
+        ));
     }
     if let Some(health) = info.health() {
-        details.push(detail("Health", format!("{:.0}% of design", health * 100.)));
+        details.push(detail(tr::health(), tr::design_percent(health * 100.)));
     }
     if let Some(cycles) = info.cycles {
-        details.push(detail("Charge cycles", cycles.to_string()));
+        details.push(detail(tr::charge_cycles(), cycles.to_string()));
     }
 
     panel()
@@ -682,15 +674,7 @@ fn battery_panel(
                 .gap_y_2()
                 .children(details),
         )
-        .child(muted(
-            "On battery, the discharge rate is what the whole machine draws; the \
-             battery reports it smoothed, about 40 s late. After 2 minutes and 40 \
-             seconds on battery, the chart splits it: processor & memory (the energy \
-             counters, averaged over 2 minutes, 40 s earlier) and the rest of the \
-             machine (display, voltage regulators, storage, Wi-Fi, …), both 2-minute \
-             averages. Plugged in, the rate is what goes into the battery, not what \
-             the machine draws.",
-        ))
+        .child(muted(tr::battery_note()))
 }
 
 /// Windows' energy estimate (the Energy Estimation Engine): its power by
@@ -700,20 +684,13 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
     let apps = view.apps.read(cx);
     if !apps.elevated() {
         return panel()
-            .child(heading("Windows' energy estimate"))
-            .child(muted(
-                "Windows estimates the power of the display, network, disk and each \
-             application (the Energy Estimation Engine). Reading it needs \
-             administrator rights: restart as administrator, or install the RWPI \
-             service (Settings › Service).",
-            ));
+            .child(heading(tr::windows_energy_estimate()))
+            .child(muted(tr::power_estimate_access()));
     }
     let Some(part) = apps.energy() else {
         return panel()
-            .child(heading("Windows' energy estimate"))
-            .child(muted(
-                "Waiting for Windows' next estimate (about once a minute)…",
-            ));
+            .child(heading(tr::windows_energy_estimate()))
+            .child(muted(tr::waiting_for_windows_next_estimate()));
     };
     let estimate = &part.value;
     let cycle = &estimate.cycle;
@@ -725,23 +702,23 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Cores", format_watts(c.cpu)))
-        .child(stat("Graphics", format_watts(c.gpu)))
-        .child(stat("Display", format_watts(c.display)))
-        .child(stat("Network", format_watts(c.network)))
-        .child(stat("Disk", format_watts(c.disk)));
+        .child(stat(tr::cores(), format_watts(c.cpu)))
+        .child(stat(tr::graphics(), format_watts(c.gpu)))
+        .child(stat(tr::display(), format_watts(c.display)))
+        .child(stat(tr::network(), format_watts(c.network)))
+        .child(stat(tr::disk(), format_watts(c.disk)));
     for (label, watts) in [
         ("NPU", c.npu),
-        ("Mobile broadband", c.mbb),
-        ("Losses", c.loss),
-        ("Other", c.other),
+        (tr::mobile_broadband(), c.mbb),
+        (tr::losses(), c.loss),
+        (tr::other(), c.other),
     ] {
         if watts > 0. {
             stats = stats.child(stat(label, format_watts(watts)));
         }
     }
     if let Some(unknown) = estimate.unknown.and_then(|u| u.watts()) {
-        stats = stats.child(stat("Unattributed", format_watts(unknown)));
+        stats = stats.child(stat(tr::unattributed(), format_watts(unknown)));
     }
     let ms = cycle.duration_ms.max(1) as f64;
     let all = cycle.applications();
@@ -754,9 +731,9 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
             for (label, mj) in [
                 ("CPU", record.cpu),
                 ("GPU", record.gpu),
-                ("Display", record.display),
-                ("Network", record.network),
-                ("Disk", record.disk),
+                (tr::display(), record.display),
+                (tr::network(), record.network),
+                (tr::disk(), record.disk),
                 ("NPU", record.npu),
             ] {
                 if mj > 0 {
@@ -772,19 +749,19 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
         let rest_watts = all.iter().skip(TOP_APPLICATIONS).map(|(_, w)| w).sum();
         applications.push(application_row(
             "energy-rest",
-            format!("{rest} more applications"),
+            tr::more_applications(rest),
             rest_watts,
         ));
     }
     panel()
-        .child(header("Windows' energy estimate".into(), Vec::new()))
-        .child(muted(format!(
-            "Over {:.0} s, received {arrived}",
-            cycle.duration_ms as f64 / 1000.
+        .child(header(tr::windows_energy_estimate().into(), Vec::new()))
+        .child(muted(tr::estimate_interval(
+            arrived,
+            cycle.duration_ms as f64 / 1000.,
         )))
         .child(stats)
         .when(!applications.is_empty(), |d| {
-            d.child(div().text_sm().child("Applications")).child(
+            d.child(div().text_sm().child(tr::applications())).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -793,14 +770,7 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
                     .children(applications),
             )
         })
-        .child(muted(
-            "Windows' own estimate (the Energy Estimation Engine), made about once \
-                 a minute: cores and graphics are the energy counters' figures shared \
-                 out by processor time; display, network and disk are models (the \
-                 display's from its brightness, charged to the application in front). \
-                 \"Unattributed\" is what the battery delivered beyond the estimates, \
-                 reported now and then on battery.",
-        ))
+        .child(muted(tr::energy_note()))
 }
 
 /// One application of the energy estimate, as the RAM view lists programs: its
@@ -833,16 +803,16 @@ fn thermal_panel(latest: &PowerUsage) -> Option<Div> {
     let zones = latest.thermal.iter().map(|zone| {
         let mut value = format!("{:.1} °C", zone.celsius);
         if let Some(limit) = zone.passive_limit.filter(|&l| l < 100.) {
-            value.push_str(&format!(", limited to {limit:.0}%"));
+            value.push_str(&tr::limited_to(limit));
         }
         if zone.throttle_reasons != 0 {
-            value.push_str(", throttling");
+            value.push_str(tr::throttling());
         }
         detail(zone.name.trim_start_matches('\\').to_string(), value)
     });
     Some(
         panel()
-            .child(heading("Thermal zones"))
+            .child(heading(tr::thermal_zones()))
             .child(
                 div()
                     .flex()
@@ -851,10 +821,6 @@ fn thermal_panel(latest: &PowerUsage) -> Option<Div> {
                     .gap_y_2()
                     .children(zones),
             )
-            .child(muted(
-                "Thermal zones are the firmware's (ACPI): where on the board each \
-                 sits is not reported. \"Limited\" is how far passive cooling lets the \
-                 processors run.",
-            )),
+            .child(muted(tr::thermal_note())),
     )
 }

@@ -2,6 +2,7 @@
 //! can be told (`model::kernel`), and, elevated, how much of each tag's large
 //! paged allocations is in RAM and what the kernel's other pages are.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -80,37 +81,26 @@ struct Row {
 impl Col {
     fn label(self) -> &'static str {
         match self {
-            Col::Tag => "Tag",
-            Col::Owner => "Owner",
-            Col::Total => "Allocated",
-            Col::NonPaged => "Non-paged",
-            Col::Paged => "Paged",
-            Col::PagedInRam => "Paged in RAM",
-            Col::Allocations => "Allocations",
-            Col::Description => "Description",
+            Col::Tag => tr::tag(),
+            Col::Owner => tr::owner(),
+            Col::Total => tr::allocated(),
+            Col::NonPaged => tr::non_paged(),
+            Col::Paged => tr::paged(),
+            Col::PagedInRam => tr::paged_in_ram(),
+            Col::Allocations => tr::allocations(),
+            Col::Description => tr::description(),
         }
     }
 
     fn tooltip(self) -> Option<&'static str> {
         Some(match self {
-            Col::Owner => {
-                "The loaded driver whose file alone contains the tag's four bytes; \
-                 several when more files contain them (a generic tag, or chance). \
-                 Kernel object types (Thread, Token, …) are the kernel's."
-            }
-            Col::Total => "Non-paged and paged pool allocated with the tag.",
-            Col::NonPaged => "Non-paged pool allocated with the tag: always in RAM.",
-            Col::Paged => "Paged pool allocated with the tag: in RAM or written to the page file.",
-            Col::PagedInRam => {
-                "Pages of the tag's large paged allocations (a page or more) in RAM, \
-                 from the physical page database. Small allocations share pages and \
-                 are not counted. Needs administrator rights."
-            }
-            Col::Allocations => "Allocations not freed yet.",
-            Col::Description => {
-                "Known only for the kernel's object types and some of its largest \
-                 tags: Windows has no list of tags (the WDK's pooltag.txt does)."
-            }
+            Col::Owner => tr::tag_owner_tip(),
+            Col::Total => tr::tag_total_tip(),
+            Col::NonPaged => tr::tag_nonpaged_tip(),
+            Col::Paged => tr::tag_paged_tip(),
+            Col::PagedInRam => tr::tag_resident_tip(),
+            Col::Allocations => tr::allocations_not_freed_yet(),
+            Col::Description => tr::tag_description_tip(),
             Col::Tag => return None,
         })
     }
@@ -178,27 +168,11 @@ fn rows(memory: &KernelMemory) -> Vec<Row> {
         .into_iter()
         .map(|r| {
             let (single, microsoft, detail) = match &r.owner {
-                Owner::Driver(d) if r.in_code => (
-                    true,
-                    d.is_microsoft(),
-                    format!("Found in {} as an instruction's constant", d.path),
-                ),
-                Owner::Driver(d) => (
-                    true,
-                    d.is_microsoft(),
-                    format!("{}: the kernel's object type", d.path),
-                ),
-                Owner::Likely(d) => (
-                    false,
-                    d.is_microsoft(),
-                    format!(
-                        "Found only in {}, and only as bytes, not as an instruction's \
-                         constant: perhaps a table of tags used by another driver (one \
-                         whose file could not be read?), perhaps chance. Not charged to \
-                         it on the Drivers page.",
-                        d.name
-                    ),
-                ),
+                Owner::Driver(d) if r.in_code => {
+                    (true, d.is_microsoft(), tr::tag_instruction(&d.path))
+                }
+                Owner::Driver(d) => (true, d.is_microsoft(), tr::the_kernels_object_type(&d.path)),
+                Owner::Likely(d) => (false, d.is_microsoft(), tr::tag_bytes(&d.name)),
                 Owner::Company { drivers, .. } => (
                     false,
                     false,
@@ -217,19 +191,13 @@ fn rows(memory: &KernelMemory) -> Vec<Row> {
                         .collect::<Vec<_>>()
                         .join("\n"),
                 ),
-                Owner::NotFound => (
-                    false,
-                    false,
-                    "No loaded driver's file contains the tag: made up at run time, \
-                     or the owner's file could not be read."
-                        .into(),
-                ),
-                Owner::Unknown => (false, false, "No driver file could be read.".into()),
+                Owner::NotFound => (false, false, tr::tag_not_found().into()),
+                Owner::Unknown => (false, false, tr::drivers_unreadable().into()),
             };
             Row {
                 tag: *r.tag,
                 name: r.tag.name(),
-                owner: r.owner.label(),
+                owner: tr::owner_label(&r.owner),
                 owner_detail: detail,
                 single,
                 company: matches!(r.owner, Owner::Company { .. } | Owner::Likely(_)),
@@ -281,10 +249,9 @@ impl ListColumn for Col {
             Col::Paged => {
                 let unknown = r.tag.paged.saturating_sub(r.paged_big.unwrap_or(0));
                 if unknown > 0 && r.paged_big.is_some() {
-                    cell.tooltip(tooltip::text(format!(
-                        "{} in small allocations: not known whether in RAM",
-                        format_bytes(unknown)
-                    )))
+                    cell.tooltip(tooltip::text(tr::tag_small_allocations(format_bytes(
+                        unknown,
+                    ))))
                     .into_any_element()
                 } else {
                     cell.into_any_element()
@@ -302,7 +269,7 @@ fn new_table() -> PoolsTable {
     ListTable::new(
         (Col::Total, true),
         Some((Col::Description, DESCRIPTION_MIN)),
-        ("Nothing to list.", "No tag matches the filters."),
+        tr::no_tag_matches_the_filters,
     )
 }
 
@@ -339,45 +306,33 @@ fn filter(query: &str, show: Show) -> impl Fn(&Row) -> bool + 'static {
 fn summary(table: &PoolsTable, memory: &KernelMemory, ram: Option<&MemoryCounters>) -> Vec<Figure> {
     let listed: Vec<&Row> = table.listed().collect();
     let sum = |f: fn(&Row) -> u64| listed.iter().map(|r| f(r)).sum::<u64>();
-    let of =
-        |bytes: Option<u64>, what: &str| bytes.map(|b| format!("of {}{what}", format_bytes(b)));
+    let of = |bytes: Option<u64>, what: &str| bytes.map(|b| tr::of_what(what, format_bytes(b)));
     let all = table.all().len();
     let paged_in_ram = match &memory.pages {
         Some(_) => Figure::new(
-            "Paged pool in RAM",
+            tr::paged_pool_in_ram(),
             format_bytes(sum(|r| r.paged_resident.unwrap_or(0))),
         )
-        .tip(
-            "Pages in RAM of the listed tags' large allocations (a page or more), \
-             from the physical page database, against the System view's Paged pool \
-             (resident). Small allocations share pages, so which tag's are in RAM is \
-             not known: the rest of the resident paged pool.",
-        ),
-        None => Figure::new("Paged pool in RAM", "–").tip(format!(
-            "Per tag: {}. The System view's Paged pool (resident) is after \"of\".",
-            memory.pages_missing.as_deref().unwrap_or("not read")
+        .tip(tr::tags_resident_tip()),
+        None => Figure::new(tr::paged_pool_in_ram(), "–").tip(tr::tags_system_tip(
+            memory
+                .pages_missing
+                .as_deref()
+                .unwrap_or(tr::not_read_lower()),
         )),
     };
     vec![
-        Figure::new("Tags", listed.len().to_string())
-            .of((listed.len() != all).then(|| format!("of {all}"))),
-        Figure::new("Non-paged pool", format_bytes(sum(|r| r.tag.nonpaged)))
+        Figure::new(tr::tags(), listed.len().to_string())
+            .of((listed.len() != all).then(|| tr::of_all(all))),
+        Figure::new(tr::non_paged_pool(), format_bytes(sum(|r| r.tag.nonpaged)))
             .of(of(ram.map(|c| c.pool_nonpaged), ""))
-            .tip(
-                "Non-paged pool allocated with the listed tags: always in RAM. Against \
-                 the System view's Non-paged pool, which also holds the allocator's own \
-                 structures and free space between allocations.",
-            ),
-        Figure::new("Paged pool", format_bytes(sum(|r| r.tag.paged)))
-            .of(of(Some(memory.paged_total), " committed"))
-            .tip(
-                "Paged pool allocated with the listed tags, in RAM or in the page \
-                 file. Windows' committed paged pool also holds free space between \
-                 allocations.",
-            ),
+            .tip(tr::tags_nonpaged_tip()),
+        Figure::new(tr::paged_pool(), format_bytes(sum(|r| r.tag.paged)))
+            .of(of(Some(memory.paged_total), tr::committed_suffix()))
+            .tip(tr::tags_paged_tip()),
         paged_in_ram.of(of(ram.map(|c| c.pool_paged_resident), "")),
-        Figure::new("Allocations", sum(|r| r.tag.allocations()).to_string())
-            .tip("Allocations of the listed tags not freed yet."),
+        Figure::new(tr::allocations(), sum(|r| r.tag.allocations()).to_string())
+            .tip(tr::tags_allocations_tip()),
     ]
 }
 
@@ -395,7 +350,7 @@ pub struct PoolsView {
 impl PoolsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = cx.new(|cx| table::state(TableState::new(new_table(), window, cx)));
-        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter()));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 view.query = input.read(cx).value().to_string();
@@ -425,6 +380,16 @@ impl PoolsView {
         if self.feed.take(cx) {
             self.show_reading(cx);
         }
+        cx.notify();
+    }
+
+    pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_input.update(cx, |input, cx| {
+            input.set_placeholder(tr::filter(), window, cx);
+        });
+        // Rebuild translated owner labels from the last sample.
+        self.show_reading(cx);
+        self.table.update(cx, |table, cx| table.refresh(cx));
         cx.notify();
     }
 
@@ -468,10 +433,7 @@ impl PoolsView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(muted(
-                "The kernel's pools by allocation tag: which driver allocated what. \
-                 Sums of the tags listed, of the System view's Kernel & drivers figures.",
-            ))
+            .child(muted(tr::pools_tip()))
             .child(figures(
                 "pools-summary",
                 summary(table, memory, ram.as_deref().map(|s| &s.counters)),
@@ -483,17 +445,17 @@ impl PoolsView {
             Some(p) => {
                 let big_alloc: u64 = p.big_pool.iter().map(|b| b.paged_allocated).sum();
                 let big_ram: u64 = p.big_pool.iter().map(|b| b.paged_resident).sum();
-                format!(
-                    "Paged pool in RAM {}: large allocations {} of their {}, small \
-                     allocations the rest (not known per tag)",
+                tr::paged_pool_breakdown(
                     format_bytes(p.active(USE_PAGED_POOL)),
                     format_bytes(big_ram),
                     format_bytes(big_alloc),
                 )
             }
-            None => format!(
-                "Paged pool in RAM per tag: {}",
-                memory.pages_missing.as_deref().unwrap_or("not read")
+            None => tr::paged_per_tag(
+                memory
+                    .pages_missing
+                    .as_deref()
+                    .unwrap_or(tr::not_read_lower()),
             ),
         };
         let kernel = memory.pages.as_ref().map(|p| {
@@ -503,18 +465,14 @@ impl PoolsView {
                 .filter(|u| u.active > 0 && ![0, 1, 2].contains(&u.page_use))
                 .map(|u| {
                     let extra = if u.page_use == USE_SYSTEM_PTE {
-                        format!(" (driver images {})", format_bytes(p.images_resident()))
+                        tr::driver_images(format_bytes(p.images_resident()))
                     } else {
                         String::new()
                     };
-                    format!("{} {}{extra}", u.label(), format_bytes(u.active))
+                    format!("{} {}{extra}", tr::page_use(u), format_bytes(u.active))
                 })
                 .collect();
-            format!(
-                "Kernel pages in RAM (page database, read in {} ms): {}",
-                p.took_ms,
-                parts.join(", ")
-            )
+            tr::kernel_pages(p.took_ms, parts.join(", "))
         });
         let line = |id: &'static str, text: String| {
             div()
@@ -525,12 +483,8 @@ impl PoolsView {
                 .child(text)
         };
         let unreadable = memory.unreadable_names();
-        let unreadable = (!unreadable.is_empty()).then(|| {
-            format!(
-                "Driver files that could not be read, so their tags are not found in them: {}",
-                unreadable.join(", ")
-            )
-        });
+        let unreadable =
+            (!unreadable.is_empty()).then(|| tr::unreadable_files(unreadable.join(", ")));
         div()
             .id("pools-footer")
             .flex_none()
@@ -546,11 +500,8 @@ impl PoolsView {
             .child(line("pools-pages", pages))
             .when_some(kernel, |d, kernel| {
                 d.child(
-                    line("pools-kernel", kernel.clone()).tooltip(tooltip::text(format!(
-                        "{kernel}. Page tables, kernel stacks and driver-locked pages \
-                         are in no pool; the System view counts them under Shared & \
-                         other."
-                    ))),
+                    line("pools-kernel", kernel.clone())
+                        .tooltip(tooltip::text(tr::kernel_summary(&kernel))),
                 )
             })
             .when_some(unreadable, |d, text| {
@@ -600,13 +551,13 @@ impl Render for PoolsView {
                     .gap_2()
                     .text_sm()
                     .text_color(rgb(theme::text_muted()))
-                    .child("Show")
+                    .child(tr::show())
                     .child(choice::buttons(
                         "pools-show",
                         [
-                            (Show::All, "All"),
-                            (Show::ThirdParty, "Not Microsoft"),
-                            (Show::Unclear, "Owner unclear"),
+                            (Show::All, tr::all()),
+                            (Show::ThirdParty, tr::not_microsoft()),
+                            (Show::Unclear, tr::owner_unclear()),
                         ],
                         show,
                         cx,
@@ -642,12 +593,12 @@ impl Render for PoolsView {
                 Some(self.footer(memory)),
                 Some(self.header(memory, cx)),
             ),
-            (None, Some(error)) => (
-                message(format!("Cannot read the pools: {error}")),
+            (None, Some(error)) => (message(tr::pools_error(error)), None, None),
+            (None, None) => (
+                message(tr::reading_pool_tags_and_drivers().into()),
                 None,
                 None,
             ),
-            (None, None) => (message("Reading pool tags and drivers…".into()), None, None),
         };
         let frame = div()
             .size_full()

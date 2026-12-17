@@ -55,11 +55,18 @@ pub struct EngineInfo {
 /// Engines' display names: the kind or the driver's name, numbered where several
 /// share one ("Copy 1", "Copy 2"), "Engine 8" for an unnamed one.
 pub fn engine_names(engines: &[EngineInfo]) -> Vec<String> {
-    let base = |i: usize, e: &EngineInfo| match e.kind {
+    engine_names_with(engines, |i, e| match e.kind {
         EngineKind::Other if e.driver_name.is_empty() => format!("Engine {i}"),
         EngineKind::Other => e.driver_name.clone(),
         kind => kind.label().to_string(),
-    };
+    })
+}
+
+/// Number repeated names after translating them, preserving driver-provided names.
+pub fn engine_names_with(
+    engines: &[EngineInfo],
+    base: impl Fn(usize, &EngineInfo) -> String,
+) -> Vec<String> {
     let bases: Vec<String> = engines
         .iter()
         .enumerate()

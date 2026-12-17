@@ -1,6 +1,7 @@
 //! User settings, kept as a GPUI global and saved as `key = value` lines in
 //! `%APPDATA%\RWPI\settings.txt`.
 
+use crate::i18n as tr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -39,6 +40,7 @@ const TOOLBAR_BUTTONS_KEY: &str = "toolbar_buttons";
 const TOOLBAR_USAGE_KEY: &str = "toolbar_usage";
 const METER_COLOR_KEY: &str = "toolbar_meter_color";
 const OUTLINE_KEY: &str = "toolbar_figure_outline";
+const LANGUAGE_KEY: &str = "language";
 const THEME_KEY: &str = "theme";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
@@ -81,7 +83,7 @@ impl Choice for RefreshInterval {
             Self::Seconds5 => "5 s",
             Self::Seconds15 => "15 s",
             Self::Minute => "1 min",
-            Self::Manual => "Manual",
+            Self::Manual => tr::manual(),
         }
     }
 }
@@ -119,9 +121,9 @@ impl Choice for UpdateSpeed {
 
     fn label(self) -> &'static str {
         match self {
-            Self::High => "High (0.5 s)",
-            Self::Normal => "Normal (1 s)",
-            Self::Low => "Low (4 s)",
+            Self::High => tr::high_speed(),
+            Self::Normal => tr::normal_speed(),
+            Self::Low => tr::low_speed(),
         }
     }
 }
@@ -158,8 +160,8 @@ impl Choice for OnBattery {
 
     fn label(self) -> &'static str {
         match self {
-            Self::AsPluggedIn => "Same as plugged in",
-            Self::ManualOnly => "Manual only",
+            Self::AsPluggedIn => tr::same_as_plugged_in(),
+            Self::ManualOnly => tr::manual_only(),
         }
     }
 }
@@ -186,9 +188,9 @@ impl Choice for Recheck {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Never => "Never",
-            Self::TenMinutes => "Every 10 min",
-            Self::Minute => "Every minute",
+            Self::Never => tr::never(),
+            Self::TenMinutes => tr::every_10_min(),
+            Self::Minute => tr::every_minute(),
         }
     }
 }
@@ -223,8 +225,8 @@ impl Choice for SharedMatching {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Contents => "Size and contents",
-            Self::SizeOnly => "Size only (faster)",
+            Self::Contents => tr::size_and_contents(),
+            Self::SizeOnly => tr::size_only_faster(),
         }
     }
 }
@@ -249,8 +251,8 @@ impl Choice for ContentBreakdown {
 
     fn label(self) -> &'static str {
         match self {
-            Self::On => "On",
-            Self::Off => "Off (faster)",
+            Self::On => tr::on(),
+            Self::Off => tr::off_faster(),
         }
     }
 }
@@ -276,8 +278,8 @@ impl Choice for Traces {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Always => "Always",
-            Self::WhileShown => "Only while shown",
+            Self::Always => tr::always(),
+            Self::WhileShown => tr::only_while_shown(),
         }
     }
 }
@@ -305,10 +307,10 @@ impl Choice for ToolbarPosition {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Top => "Top",
-            Self::Left => "Left",
-            Self::Right => "Right",
-            Self::Bottom => "Bottom",
+            Self::Top => tr::top(),
+            Self::Left => tr::left(),
+            Self::Right => tr::right(),
+            Self::Bottom => tr::bottom(),
         }
     }
 }
@@ -344,10 +346,10 @@ impl Choice for ToolbarButtons {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Text => "Icon + text",
-            Self::ShortText => "Icon + short",
-            Self::TextBelow => "Under icon",
-            Self::IconOnly => "Icon only",
+            Self::Text => tr::icon_text(),
+            Self::ShortText => tr::icon_short(),
+            Self::TextBelow => tr::under_icon(),
+            Self::IconOnly => tr::icon_only(),
         }
     }
 }
@@ -379,10 +381,10 @@ impl Choice for ToolbarUsage {
 
     fn label(self) -> &'static str {
         match self {
-            Self::SameLine => "Same line",
-            Self::NextLine => "Next line",
-            Self::Background => "Background",
-            Self::Off => "Off",
+            Self::SameLine => tr::same_line(),
+            Self::NextLine => tr::next_line(),
+            Self::Background => tr::background(),
+            Self::Off => tr::off(),
         }
     }
 }
@@ -409,8 +411,8 @@ impl Choice for MeterColor {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Accent => "Blue",
-            Self::Usage => "By usage",
+            Self::Accent => tr::blue(),
+            Self::Usage => tr::by_usage(),
         }
     }
 }
@@ -434,8 +436,8 @@ impl Choice for FigureOutline {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::On => "On",
+            Self::Off => tr::off(),
+            Self::On => tr::on(),
         }
     }
 }
@@ -465,8 +467,8 @@ impl Choice for Switch {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::On => "On",
+            Self::Off => tr::off(),
+            Self::On => tr::on(),
         }
     }
 }
@@ -493,9 +495,9 @@ impl Choice for ThemeChoice {
 
     fn label(self) -> &'static str {
         match self {
-            Self::System => "As system",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
+            Self::System => tr::as_system(),
+            Self::Dark => tr::dark(),
+            Self::Light => tr::light(),
         }
     }
 }
@@ -545,6 +547,7 @@ pub struct Settings {
     pub meter_color: MeterColor,
     pub figure_outline: FigureOutline,
     pub theme: ThemeChoice,
+    pub language: tr::Language,
     /// Applications › Summary's totals row.
     pub totals: Switch,
     /// Applications › Summary's figures shaded by their share of the column's largest.
@@ -582,6 +585,7 @@ impl Default for Settings {
             meter_color: MeterColor::Usage,
             figure_outline: FigureOutline::Off,
             theme: ThemeChoice::System,
+            language: tr::Language::default(),
             totals: Switch::Off,
             shading: Switch::On,
             detail_share: None,
@@ -667,6 +671,7 @@ impl Settings {
                 (TOOLBAR_USAGE_KEY, _) => parse_into(&mut settings.toolbar_usage, value),
                 (METER_COLOR_KEY, _) => parse_into(&mut settings.meter_color, value),
                 (OUTLINE_KEY, _) => parse_into(&mut settings.figure_outline, value),
+                (LANGUAGE_KEY, _) => settings.language = tr::Language::parse(value),
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
@@ -707,6 +712,7 @@ impl Settings {
              {TOOLBAR_USAGE_KEY} = {}\n\
              {METER_COLOR_KEY} = {}\n\
              {OUTLINE_KEY} = {}\n\
+             {LANGUAGE_KEY} = {}\n\
              {THEME_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
              {SHADING_KEY} = {}\n\
@@ -737,6 +743,7 @@ impl Settings {
             self.toolbar_usage.key(),
             self.meter_color.key(),
             self.figure_outline.key(),
+            self.language.key(),
             self.theme.key(),
             self.totals.key(),
             self.shading.key(),
@@ -794,6 +801,7 @@ mod tests {
             meter_color: MeterColor::Accent,
             figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
+            language: tr::Language::parse("sr-Cyrl-RS"),
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: Some(0.375),

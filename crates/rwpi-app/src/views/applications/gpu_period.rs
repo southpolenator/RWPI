@@ -4,6 +4,7 @@
 //! is a running total, so the period needs nothing running in between; what a
 //! process ran after the last reading before it exited is lost with it.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Duration;
 
@@ -26,11 +27,6 @@ use crate::components::widgets::{heading, kv, muted};
 
 const COL_TIME: f32 = 96.;
 const COL_ENGINE: f32 = 120.;
-
-const TIME_TOOLTIP: &str = "Time the application's work ran on its busiest GPU \
-                            engine since the clear.";
-pub(super) const AVERAGE_TOOLTIP: &str = "The busiest engine's average share of the \
-                                          time since the clear.";
 
 /// The period and its GPU running time.
 fn data(view: &ApplicationsView) -> Option<(&CpuPeriod, &GpuPeriod)> {
@@ -131,10 +127,10 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::GpuTime, "GPU time", COL_TIME).tip(TIME_TOOLTIP),
-        col(Column::Gpu, "Average", COL_GPU).tip(AVERAGE_TOOLTIP),
-        col(Column::GpuEngine, "Engine", COL_ENGINE),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::GpuTime, tr::gpu_time(), COL_TIME).tip(tr::gpu_time_tip()),
+        col(Column::Gpu, tr::average(), COL_GPU).tip(tr::gpu_average_tip()),
+        col(Column::GpuEngine, tr::engine(), COL_ENGINE),
     ]
 }
 
@@ -143,9 +139,8 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     lines.extend(super::period::lines(view, false));
     if data(view).is_some() {
         lines.push(Note::info(
-            "GPU time: how long each application's work ran on its busiest engine since \
-             the clear; Average: that engine's share of the time.",
-            "Busiest engine's time",
+            tr::gpu_period_note(),
+            tr::busiest_engines_time(),
         ));
     }
     lines
@@ -250,16 +245,19 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(
                 big_numbers()
-                    .child(big_number("GPU time", format_busy(busiest_time(&busy))))
-                    .child(big_number("Average", format_share(average(period, &busy)))),
+                    .child(big_number(tr::gpu_time(), format_busy(busiest_time(&busy))))
+                    .child(big_number(
+                        tr::average(),
+                        format_share(average(period, &busy)),
+                    )),
             )
-            .child(kv("Period", format_period(period.measured)))
-            .child(heading("Engines"))
+            .child(kv(tr::period(), format_period(period.measured)))
+            .child(heading(tr::engines()))
             .children(engines.iter().map(|&(i, t)| {
                 let name = view
                     .gpu_engines
                     .get(i)
-                    .map_or_else(|| format!("Engine {i}"), |(n, _)| n.clone());
+                    .map_or_else(|| tr::engine_i(i), |(n, _)| n.clone());
                 small_row(
                     name,
                     [
@@ -270,13 +268,16 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 )
             }))
             .when(engines.is_empty(), |d| {
-                d.child(muted("Its work did not run on the GPU since the clear."))
+                d.child(muted(tr::no_gpu_since_clear()))
             })
-            .child(heading("Processes"))
-            .child(small_header("Process", ["GPU time", "Average", "Engine"]))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::gpu_time(), tr::average(), tr::engine()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

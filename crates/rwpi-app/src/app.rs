@@ -1,5 +1,6 @@
 //! Application bootstrap: GPUI app and main window.
 
+use crate::i18n as tr;
 use gpui::{
     deferred, div, point, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, DisplayId,
     Entity, Focusable, Pixels, Size, TitlebarOptions, Window, WindowAppearance, WindowBounds,
@@ -115,7 +116,9 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 },
             };
             gpui_component::init(cx);
-            cx.set_global(Settings::load());
+            let settings = Settings::load();
+            settings.language.apply();
+            cx.set_global(settings);
             // Before the window opens, so its first frame has the right colours.
             apply_theme(cx.window_appearance(), cx);
             DataProvider::init(cx);
@@ -243,32 +246,32 @@ impl Area {
 
     fn label(self) -> &'static str {
         match self {
-            Area::Overview => "Overview",
+            Area::Overview => tr::overview(),
             Area::Cpu => "CPU",
             Area::Memory => "RAM",
-            Area::Network => "Network",
-            Area::Disk => "Disk",
+            Area::Network => tr::network(),
+            Area::Disk => tr::disk(),
             Area::Gpu => "GPU",
             Area::Npu => "NPU",
             Area::Bluetooth => "Bluetooth",
-            Area::Power => "Power",
-            Area::Applications => "Applications",
+            Area::Power => tr::power(),
+            Area::Applications => tr::applications(),
         }
     }
 
-    /// The label on a toolbar with short text: at most four letters.
+    /// Compact toolbar label. Keep the full word when abbreviating saves no space.
     fn short_label(self) -> &'static str {
         match self {
-            Area::Overview => "Home",
+            Area::Overview => tr::home(),
             Area::Cpu => "CPU",
             Area::Memory => "RAM",
-            Area::Network => "Net",
-            Area::Disk => "Disk",
+            Area::Network => tr::network_short(),
+            Area::Disk => tr::disk(),
             Area::Gpu => "GPU",
             Area::Npu => "NPU",
             Area::Bluetooth => "BT",
-            Area::Power => "Pwr",
-            Area::Applications => "Apps",
+            Area::Power => tr::power_short(),
+            Area::Applications => tr::applications_short(),
         }
     }
 
@@ -476,9 +479,9 @@ impl Screen {
     /// that `RootView` draws the tabs of (Applications draws its own).
     fn page_label(self) -> Option<&'static str> {
         match self {
-            Screen::Memory => Some("System"),
-            Screen::MemoryPools => Some("Pools"),
-            Screen::MemoryDrivers => Some("Drivers"),
+            Screen::Memory => Some(tr::system()),
+            Screen::MemoryPools => Some(tr::pools()),
+            Screen::MemoryDrivers => Some(tr::drivers()),
             _ => None,
         }
     }
@@ -568,8 +571,23 @@ impl RootView {
             save_window(window, cx);
             true
         });
-        // The toolbar follows Settings › Display › Toolbar, the colours its Theme.
-        cx.observe_global_in::<Settings>(window, |_, window, cx| {
+        let mut language = cx.global::<Settings>().language;
+        cx.observe_global_in::<Settings>(window, move |this, window, cx| {
+            let selected = cx.global::<Settings>().language;
+            if selected != language {
+                language = selected;
+                if language.apply() {
+                    // Most text is looked up during render. These views also
+                    // keep translated text in inputs and table data.
+                    this.applications
+                        .update(cx, |view, cx| view.language_changed(window, cx));
+                    this.pools
+                        .update(cx, |view, cx| view.language_changed(window, cx));
+                    this.drivers
+                        .update(cx, |view, cx| view.language_changed(window, cx));
+                    cx.refresh_windows();
+                }
+            }
             if apply_theme(window.appearance(), cx) {
                 sync_title_bar(cx);
             }
@@ -889,7 +907,7 @@ impl RootView {
         if self.settings.is_some() {
             return;
         }
-        let dialog = cx.new(SettingsDialog::new);
+        let dialog = cx.new(|cx| SettingsDialog::new(window, cx));
         cx.subscribe(&dialog, |this, _, _: &Dismissed, cx| {
             this.settings = None;
             cx.notify();
@@ -1051,13 +1069,18 @@ impl Render for RootView {
         let settings_button = icon_button(
             "settings",
             SETTINGS_ICON,
-            "Settings",
+            tr::settings(),
             self.settings.is_some(),
         )
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         let vertical = layout.vertical();
+        // Keep the scroll origin at the left edge even for right-to-left tabs.
+        let mut areas = Area::ALL;
+        if tr::rtl() && !vertical {
+            areas.reverse();
+        }
         let tabs = tab_list(layout, self.min_size.on_tabs(vertical)).children(
-            Area::ALL
+            areas
                 .into_iter()
                 .filter(|area| area.default_screen().shown(self.present))
                 .map(|area| self.tab(area, layout, cx)),

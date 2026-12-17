@@ -2,7 +2,7 @@
 
 use gpui::{div, prelude::*, px, rgb, Div, FontWeight, SharedString};
 
-use crate::{components::tooltip, theme};
+use crate::{components::tooltip, i18n as tr, theme};
 
 /// Width of a [`figures`] entry, as the RAM view's category boxes.
 const FIGURE_WIDTH: f32 = 300.;
@@ -21,6 +21,7 @@ pub fn panel() -> Div {
 
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
+        .when(tr::rtl(), |d| d.text_right())
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
@@ -28,6 +29,7 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
     div()
+        .when(tr::rtl(), |d| d.text_right())
         .text_xs()
         .text_color(rgb(theme::text_muted()))
         .child(text.into())
@@ -36,6 +38,7 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
 pub fn kv(key: &'static str, value: String) -> Div {
     div()
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .justify_between()
         .text_sm()
         .child(div().text_color(rgb(theme::text_muted())).child(key))
@@ -81,11 +84,11 @@ impl Figure {
     }
 }
 
-/// Figures in rows, laid out as the RAM view's category boxes: label on the
-/// left, value on the right.
+/// Figures in rows, with the label on the leading side.
 pub fn figures(id: &'static str, items: Vec<Figure>) -> Div {
     div()
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .flex_wrap()
         .gap_x_10()
         .gap_y_1()
@@ -94,6 +97,7 @@ pub fn figures(id: &'static str, items: Vec<Figure>) -> Div {
                 .id((id, i))
                 .w(px(FIGURE_WIDTH))
                 .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
                 .justify_between()
                 .gap_3()
                 .text_sm()

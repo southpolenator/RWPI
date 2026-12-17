@@ -1,6 +1,7 @@
 //! Bluetooth view: traffic over time, each connected device's, each device's
 //! links, and the radio.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -177,7 +178,7 @@ impl Render for BluetoothView {
                 .into_any_element(),
             None => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("Collecting Bluetooth data…")
+                .child(tr::collecting_bluetooth_data())
                 .into_any_element(),
         };
         scroll_y(
@@ -192,8 +193,8 @@ impl Render for BluetoothView {
 /// Bands of the traffic charts, bottom up: label, colour and bytes per second.
 fn bands(t: Throughput) -> [(&'static str, u32, f64); 2] {
     [
-        ("Received", RECEIVED_COLOR, t.received),
-        ("Sent", SENT_COLOR, t.sent),
+        (tr::received(), RECEIVED_COLOR, t.received),
+        (tr::sent(), SENT_COLOR, t.sent),
     ]
 }
 
@@ -207,7 +208,11 @@ fn chart_values(t: Throughput) -> [u64; 2] {
 fn point_entries(t: Throughput, total: bool) -> Vec<Div> {
     let mut entries = Vec::new();
     if total {
-        entries.push(legend_entry("Total", None, format_throughput(t.total())));
+        entries.push(legend_entry(
+            tr::total(),
+            None,
+            format_throughput(t.total()),
+        ));
     }
     // Top band first, as in the chart.
     for (label, color, bytes) in bands(t).into_iter().rev() {
@@ -283,11 +288,14 @@ fn traffic_panel(
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Received", format_throughput(total.received)))
-        .child(stat("Sent", format_throughput(total.sent)))
-        .child(stat("Connected devices", usage.devices.len().to_string()));
+        .child(stat(tr::received(), format_throughput(total.received)))
+        .child(stat(tr::sent(), format_throughput(total.sent)))
+        .child(stat(
+            tr::connected_devices(),
+            usage.devices.len().to_string(),
+        ));
     let Some(latest) = frame.history.points().last() else {
-        return panel().child(heading("Traffic")).child(stats);
+        return panel().child(heading(tr::traffic())).child(stats);
     };
 
     let runs = chart_runs(&frame.history, None, |p| Some(p.usage.total()));
@@ -347,7 +355,7 @@ fn traffic_panel(
                 .h(px(HEADER_HEIGHT))
                 .line_height(px(HEADER_HEIGHT))
                 .overflow_hidden()
-                .child(div().flex_1().child(heading("Traffic")))
+                .child(div().flex_1().child(heading(tr::traffic())))
                 .child(
                     div()
                         .flex()
@@ -370,12 +378,7 @@ fn traffic_panel(
                     .child(time_axis(CHART_PER_PX).w_full().h(px(16.))),
             ),
         )
-        .child(muted(
-            "Data over Classic and LE links and voice (SCO), as the radio counts it. \
-             Windows counts Bluetooth traffic per device, not per application: audio \
-             reaches a device through the audio engine (audiodg.exe), input comes \
-             from it through drivers.",
-        ))
+        .child(muted(tr::bluetooth_traffic_note()))
 }
 
 /// What the system's device list says a device is ("Headphones"), for Classic
@@ -383,7 +386,7 @@ fn traffic_panel(
 fn kind(device: &DeviceUse, classic: Option<&ClassicDevice>) -> Option<&'static str> {
     classic.and_then(|c| device_kind(c.class)).or_else(|| {
         // An LE-only device is not in the list; its connection says only that.
-        (device.le.is_some() && classic.is_none()).then_some("LE device")
+        (device.le.is_some() && classic.is_none()).then_some(tr::le_device())
     })
 }
 
@@ -398,8 +401,8 @@ fn devices_panel(
     let devices = &usage.devices;
     if devices.is_empty() {
         return panel()
-            .child(heading("Devices"))
-            .child(muted("No Bluetooth device is connected."));
+            .child(heading(tr::devices()))
+            .child(muted(tr::no_bluetooth_device_is_connected()));
     }
     view.tile_bounds
         .retain(|id, _| devices.iter().any(|d| d.id == *id));
@@ -444,7 +447,7 @@ fn devices_panel(
         })
         .collect();
     panel()
-        .child(heading("Devices"))
+        .child(heading(tr::devices()))
         .child(div().flex().flex_wrap().gap_2().children(tiles))
 }
 
@@ -462,12 +465,11 @@ fn device_tile(
     let details = [
         kind.map(str::to_owned),
         d.address.map(format_address),
-        Some(format!(
-            "Received {}, sent {}",
+        Some(tr::received_sent(
             format_throughput(total.received),
-            format_throughput(total.sent)
+            format_throughput(total.sent),
         )),
-        Some(format!("Chart scale {}", format_bits(max as f64))),
+        Some(tr::chart_scale(format_bits(max as f64))),
     ]
     .into_iter()
     .flatten()
@@ -554,9 +556,9 @@ fn details_panel(frame: &Frame, usage: &BluetoothUsage) -> Div {
     };
     panel()
         .child(heading(if usage.devices.len() > 1 {
-            "Device details"
+            tr::device_details()
         } else {
-            "Device"
+            tr::device()
         }))
         .children(usage.devices.iter().enumerate().map(|(i, d)| {
             let info = d.address.and_then(|a| classic.get(&a).copied());
@@ -588,55 +590,61 @@ fn device_details(
     radio_version: Option<u8>,
 ) -> Vec<Div> {
     let t = &d.traffic;
-    let mut items = vec![detail("Connection", transports(d))];
+    let mut items = vec![detail(tr::connection(), transports(d))];
     if let Some(remote) = d.radio {
         items.push(detail(
-            "Bluetooth version",
+            tr::bluetooth_version(),
             connection_version(remote.lmp_version, radio_version),
         ));
         items.push(detail(
-            "Device chip",
-            manufacturer(remote.manufacturer_id).map_or_else(
-                || format!("Company {}", remote.manufacturer_id),
-                str::to_owned,
-            ),
+            tr::device_chip(),
+            manufacturer(remote.manufacturer_id)
+                .map_or_else(|| tr::company_id(remote.manufacturer_id), str::to_owned),
         ));
     }
-    items.extend(d.address.map(|a| detail("Address", format_address(a))));
+    items.extend(d.address.map(|a| detail(tr::address(), format_address(a))));
     // Only the kinds of link the device is connected over, or has traffic on.
     let connected = d.classic;
     if connected || t.classic.total() > 0. {
-        items.push(detail("Classic received / sent", both_ways(t.classic)));
+        items.push(detail(tr::classic_received_sent(), both_ways(t.classic)));
     }
     if d.le.is_some() || t.le.total() > 0. {
-        items.push(detail("LE received / sent", both_ways(t.le)));
+        items.push(detail(tr::le_received_sent(), both_ways(t.le)));
     }
     if connected || t.sco.total() > 0. {
-        items.push(detail("Voice (SCO) received / sent", both_ways(t.sco)));
+        items.push(detail(tr::voice_sco_received_sent(), both_ways(t.sco)));
     }
     if let Some(le) = d.le {
-        items.push(detail("LE connection interval", format_timing(le.interval)));
         items.push(detail(
-            "LE peripheral latency",
-            format!(
-                "{} events (idle: every {})",
+            tr::le_connection_interval(),
+            format_timing(le.interval),
+        ));
+        items.push(detail(
+            tr::le_peripheral_latency(),
+            tr::events_idle_every(
                 le.peripheral_latency,
-                format_timing(le.effective_interval())
+                format_timing(le.effective_interval()),
             ),
         ));
         items.push(detail(
-            "LE supervision timeout",
+            tr::le_supervision_timeout(),
             format_timing(le.supervision_timeout),
         ));
         if le.subrate_factor > 1 {
-            items.push(detail("LE subrate factor", le.subrate_factor.to_string()));
+            items.push(detail(
+                tr::le_subrate_factor(),
+                le.subrate_factor.to_string(),
+            ));
         }
     }
     if d.audio_streams > 0 {
-        items.push(detail("LE Audio streams", d.audio_streams.to_string()));
+        items.push(detail(tr::le_audio_streams(), d.audio_streams.to_string()));
     }
     if let Some(c) = classic {
-        items.push(detail("Paired", if c.paired { "Yes" } else { "No" }));
+        items.push(detail(
+            tr::paired(),
+            if c.paired { tr::yes() } else { tr::no() },
+        ));
     }
     items
 }
@@ -651,9 +659,9 @@ fn radio_panel(frame: &Frame, usage: &BluetoothUsage) -> Div {
     };
     panel()
         .child(heading(if usage.radios.len() > 1 {
-            "Radios"
+            tr::radios()
         } else {
-            "Radio"
+            tr::radio()
         }))
         .children(usage.radios.iter().enumerate().map(|(i, r)| {
             div()
@@ -672,9 +680,7 @@ fn radio_panel(frame: &Frame, usage: &BluetoothUsage) -> Div {
                 )
         }))
         .when(usage.radios.is_empty(), |d| {
-            d.child(muted(
-                "Windows reports no Bluetooth radio counters; the radio may be off.",
-            ))
+            d.child(muted(tr::no_radio_counters()))
         })
 }
 
@@ -683,53 +689,53 @@ fn radio_details(r: &RadioUse, info: Option<&RadioInfo>) -> Vec<Div> {
     let mut items = Vec::new();
     if let Some(info) = info {
         items.push(detail(
-            "Manufacturer",
+            tr::manufacturer(),
             info.manufacturer
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("Company {}", info.manufacturer_id)),
+                .unwrap_or_else(|| tr::company_id(info.manufacturer_id)),
         ));
         if let Some(version) = info.lmp_version {
-            items.push(detail("Bluetooth version", bluetooth_version(version)));
+            items.push(detail(tr::bluetooth_version(), bluetooth_version(version)));
         }
-        items.push(detail("Address", format_address(info.address)));
+        items.push(detail(tr::address(), format_address(info.address)));
         items.push(detail(
-            "Firmware (LMP subversion)",
+            tr::firmware_lmp_subversion(),
             info.lmp_subversion.to_string(),
         ));
     }
     items.push(detail(
-        "Connections: Classic / LE / voice",
+        tr::connections_classic_le_voice(),
         format!(
             "{} / {} / {}",
             r.classic_connections, r.le_connections, r.sco_connections
         ),
     ));
     if r.audio_streams > 0 {
-        items.push(detail("LE Audio streams", r.audio_streams.to_string()));
+        items.push(detail(tr::le_audio_streams(), r.audio_streams.to_string()));
     }
     items.push(detail(
-        "A2DP audio offloaded",
+        tr::a2dp_audio_offloaded(),
         if r.a2dp_offload > 0 {
-            format!("{} streams", r.a2dp_offload)
+            tr::streams(r.a2dp_offload)
         } else {
-            "No".to_owned()
+            tr::no().to_owned()
         },
     ));
     items.push(detail(
-        "Listening for connections",
+        tr::listening_for_connections(),
         format!("{:.0}%", r.page_scan),
     ));
     items.push(detail(
-        "Discoverable (inquiry scan)",
+        tr::discoverable_inquiry_scan(),
         format!("{:.0}%", r.inquiry_scan),
     ));
     items.push(detail(
-        "Scanning for LE devices",
+        tr::scanning_for_le_devices(),
         format!("{:.0}%", r.le_scan),
     ));
     if r.le_scan_coded > 0. {
         items.push(detail(
-            "Scanning, LE Coded PHY",
+            tr::scanning_le_coded_phy(),
             format!("{:.0}%", r.le_scan_coded),
         ));
     }

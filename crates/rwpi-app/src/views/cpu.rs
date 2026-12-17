@@ -1,6 +1,7 @@
 //! CPU view: utilization and speed over time, each logical processor (grouped by
 //! socket), and each processor's layout and caches.
 
+use crate::i18n as tr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -117,14 +118,12 @@ impl Speeds {
     fn references(&self) -> Vec<Reference> {
         let max = self.max.map(|max| {
             let label = match max {
-                MaxSpeed::Rated(mhz) => format!("Max {}", format_mhz(mhz)),
-                MaxSpeed::Seen(mhz) => format!("Highest seen {}", format_mhz(mhz)),
+                MaxSpeed::Rated(mhz) => tr::max(format_mhz(mhz)),
+                MaxSpeed::Seen(mhz) => tr::highest_seen(format_mhz(mhz)),
             };
             (max.mhz(), label)
         });
-        let base = self
-            .base
-            .map(|mhz| (mhz, format!("Base {}", format_mhz(mhz))));
+        let base = self.base.map(|mhz| (mhz, tr::base(format_mhz(mhz))));
         [max, base]
             .into_iter()
             .flatten()
@@ -301,7 +300,7 @@ impl Render for CpuView {
                 .into_any_element(),
             None => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("Collecting processor data…")
+                .child(tr::collecting_processor_data())
                 .into_any_element(),
         };
         scroll_y(
@@ -348,19 +347,19 @@ fn stats(s: &CpuSample) -> Div {
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Utilization", percent(s.total.usage)))
-        .children(s.mhz.map(|mhz| stat("Speed", format_mhz(mhz))))
-        .child(stat("Processes", format_count(s.processes.into())))
-        .child(stat("Threads", format_count(s.threads.into())))
-        .child(stat("Handles", format_count(s.handles.into())))
-        .child(stat("Up time", format_uptime(s.uptime)))
+        .child(stat(tr::utilization(), percent(s.total.usage)))
+        .children(s.mhz.map(|mhz| stat(tr::speed(), format_mhz(mhz))))
+        .child(stat(tr::processes(), format_count(s.processes.into())))
+        .child(stat(tr::threads(), format_count(s.threads.into())))
+        .child(stat(tr::handles(), format_count(s.handles.into())))
+        .child(stat(tr::up_time(), format_uptime(s.uptime)))
 }
 
 /// Bands of the utilization charts, bottom up: label, colour and value.
 fn bands(load: Load) -> [(&'static str, u32, f32); 2] {
     [
-        ("Kernel", KERNEL_COLOR, load.kernel),
-        ("User", USER_COLOR, load.user()),
+        (tr::kernel(), KERNEL_COLOR, load.kernel),
+        (tr::user(), USER_COLOR, load.user()),
     ]
 }
 
@@ -405,7 +404,7 @@ fn point_entries(load: Load, mhz: Option<f64>, total: bool) -> Vec<Div> {
     let [kernel, user] = bands(load);
     let mut entries = Vec::new();
     if total {
-        entries.push(legend_entry("Total", None, percent(load.usage)));
+        entries.push(legend_entry(tr::total(), None, percent(load.usage)));
     }
     entries.push(legend_entry(user.0, Some(swatch(user.1)), percent(user.2)));
     entries.push(legend_entry(
@@ -414,7 +413,7 @@ fn point_entries(load: Load, mhz: Option<f64>, total: bool) -> Vec<Div> {
         percent(kernel.2),
     ));
     entries.extend(
-        mhz.map(|mhz| legend_entry("Speed", Some(line_swatch(SPEED_COLOR)), format_mhz(mhz))),
+        mhz.map(|mhz| legend_entry(tr::speed(), Some(line_swatch(SPEED_COLOR)), format_mhz(mhz))),
     );
     entries
 }
@@ -486,7 +485,7 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
     let points = frame.history.points();
     let Some(latest) = points.last() else {
         return panel()
-            .child(heading("Utilization"))
+            .child(heading(tr::utilization()))
             .child(stats(&frame.sample));
     };
 
@@ -565,7 +564,7 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
                 .h(px(HEADER_HEIGHT))
                 .line_height(px(HEADER_HEIGHT))
                 .overflow_hidden()
-                .child(div().flex_1().child(heading("Utilization")))
+                .child(div().flex_1().child(heading(tr::utilization())))
                 .child(
                     div()
                         .flex()
@@ -630,25 +629,21 @@ fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>
         let label = match core {
             Some((index, core)) if core.logical.len() > 1 => {
                 let thread = core.logical.iter().position(|id| *id == p.id).unwrap_or(0);
-                format!("Core {index}, thread {thread}")
+                tr::core_thread(index, thread)
             }
-            Some((index, _)) => format!("Core {index}"),
+            Some((index, _)) => tr::core_index(index),
             None => format!("CPU {i}"),
         };
-        let mut details = vec![format!(
-            "Logical processor {i} (group {}, number {})",
-            p.id.group, p.id.number
-        )];
+        let mut details = vec![tr::processor_group(i, p.id.group, p.id.number)];
         if let Some((index, _)) = core {
             details.push(match class {
-                Some(class) => format!("Core {index}, {} core", class.label),
-                None => format!("Core {index}"),
+                Some(class) => tr::core_kind(index, class.label),
+                None => tr::core_index(index),
             });
         }
-        details.push(format!(
-            "User {}, kernel {}",
+        details.push(tr::user_kernel(
             percent(p.load.user()),
-            percent(p.load.kernel)
+            percent(p.load.kernel),
         ));
 
         let bounds = view.tile_bounds[i].clone();
@@ -704,7 +699,7 @@ fn processors_panel(view: &mut CpuView, frame: &Frame, cx: &mut Context<CpuView>
     }
     let several = groups.len() > 1;
     panel()
-        .child(heading("Logical processors (cores)"))
+        .child(heading(tr::logical_processors_cores()))
         .children(groups.into_iter().enumerate().map(|(socket, tiles)| {
             let name = info
                 .and_then(|info| info.sockets.get(socket))
@@ -750,8 +745,8 @@ pub(super) fn tile_tooltip(
 /// "Socket 1 · Intel(R) Xeon(R) …".
 fn socket_label(index: usize, name: Option<&str>) -> Div {
     let text = match name {
-        Some(name) => format!("Socket {index} · {name}"),
-        None => format!("Socket {index}"),
+        Some(name) => tr::socket_index_name(index, name),
+        None => tr::socket_index(index),
     };
     muted(text)
 }
@@ -853,11 +848,15 @@ fn details_panel(info: &CpuInfo, sample: &CpuSample, speeds: Speeds) -> Div {
     let parts = info.by_socket();
     let several = parts.len() > 1;
     panel()
-        .child(heading(if several { "Processors" } else { "Processor" }))
+        .child(heading(if several {
+            tr::processors()
+        } else {
+            tr::processor()
+        }))
         .children(parts.iter().enumerate().map(|(socket, part)| {
-            let name = part.name().unwrap_or("Unknown processor");
+            let name = part.name().unwrap_or(tr::unknown_processor());
             let title = if several {
-                format!("Socket {socket} · {name}")
+                tr::socket_name(socket, name)
             } else {
                 name.to_owned()
             };
@@ -893,27 +892,24 @@ fn processor_details(info: &CpuInfo, sample: &CpuSample, speeds: Speeds) -> Vec<
     };
     let mut items = Vec::new();
     if let Some(base) = sample.base_mhz {
-        items.push(detail("Base speed", format_mhz(base)));
+        items.push(detail(tr::base_speed(), format_mhz(base)));
     }
     if let Some(max) = speeds.max {
         items.push(match max {
-            MaxSpeed::Rated(mhz) => detail("Max speed", format_mhz(mhz)),
-            MaxSpeed::Seen(mhz) => detail(
-                "Max speed (not reported)",
-                format!("{} seen", format_mhz(mhz)),
-            ),
+            MaxSpeed::Rated(mhz) => detail(tr::max_speed(), format_mhz(mhz)),
+            MaxSpeed::Seen(mhz) => detail(tr::max_speed_not_reported(), tr::seen(format_mhz(mhz))),
         });
     }
-    items.push(detail("Cores", cores_value));
+    items.push(detail(tr::cores(), cores_value));
     items.push(detail(
-        "Logical processors",
+        tr::logical_processors(),
         info.logical_processors().to_string(),
     ));
     items.push(detail(
-        "Simultaneous multithreading",
-        if info.has_smt() { "Yes" } else { "No" },
+        tr::simultaneous_multithreading(),
+        if info.has_smt() { tr::yes() } else { tr::no() },
     ));
-    items.push(detail("NUMA nodes", info.numa_nodes.len().to_string()));
+    items.push(detail(tr::numa_nodes(), info.numa_nodes.len().to_string()));
     for group in info.cache_groups() {
         let total = format_bytes(group.total);
         let value = match group.sizes.as_slice() {
@@ -926,7 +922,7 @@ fn processor_details(info: &CpuInfo, sample: &CpuSample, speeds: Speeds) -> Vec<
                 format!("{total} ({})", parts.join(", "))
             }
         };
-        items.push(detail(format!("{} cache", group.name()), value));
+        items.push(detail(tr::cache_level(tr::cache_name(&group)), value));
     }
     items
 }

@@ -11,6 +11,7 @@
 //! processes (a window's contents, for one) counts in each of them, so it is
 //! shown but never added into totals.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -39,26 +40,18 @@ pub(super) const COL_GPU: f32 = 80.;
 const COL_ENGINE: f32 = 120.;
 const COL_MEMORY: f32 = 96.;
 
-pub(super) const GPU_TOOLTIP: &str = "The busiest GPU engine's share of the time the \
-                                      application's work ran on it over the last update, \
-                                      as Task Manager shows GPU use per process.";
-const MEMORY_TOOLTIP: &str = "GPU memory the application's processes hold, as Windows \
-                              reports it per process: a surface shared between \
-                              processes (a window's contents, for one) counts in each, \
-                              so these overlap and do not add up.";
-const TRACED_TOOLTIP: &str = "GPU memory in RAM, from the graphics kernel's list of \n                              allocations: one several processes use is split between \n                              them, so these add up to what the GPU holds.";
-const ALLOCATED_TOOLTIP: &str = "GPU memory allocated, in RAM or not (never used yet, \n                                 evicted or offered back), shared allocations split \n                                 between their users.";
-
 /// Kinds of GPU work the usage bars show, with their colours.
-const GROUPS: [(&str, u32); 5] = [
-    ("3D", theme::SERIES[0]),
-    ("Video", theme::SERIES[2]),
-    ("Copy", theme::SERIES[3]),
-    ("Compute", theme::SERIES[6]),
-    ("Other", theme::SERIES[4]),
-];
+fn groups() -> [(&'static str, u32); 5] {
+    [
+        ("3D", theme::SERIES[0]),
+        (tr::video(), theme::SERIES[2]),
+        (tr::copy(), theme::SERIES[3]),
+        (tr::compute(), theme::SERIES[6]),
+        (tr::other(), theme::SERIES[4]),
+    ]
+}
 
-/// The bar group of an engine (index into [`GROUPS`]).
+/// The bar group of an engine (index into [`groups()`]).
 fn group((name, kind): &(String, EngineKind)) -> usize {
     match kind {
         EngineKind::ThreeD => 0,
@@ -232,19 +225,22 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns(discrete: bool, traced: bool) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Gpu, "GPU", COL_GPU).tip(GPU_TOOLTIP),
-        col(Column::GpuEngine, "Engine", COL_ENGINE),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Gpu, "GPU", COL_GPU).tip(tr::gpu_tip()),
+        col(Column::GpuEngine, tr::engine(), COL_ENGINE),
     ];
     if traced {
-        columns.push(col(Column::GpuMemory, "Memory", COL_MEMORY).tip(TRACED_TOOLTIP));
-        columns.push(col(Column::GpuAllocated, "Allocated", COL_MEMORY).tip(ALLOCATED_TOOLTIP));
+        columns.push(col(Column::GpuMemory, tr::memory(), COL_MEMORY).tip(tr::gpu_traced_tip()));
+        columns.push(
+            col(Column::GpuAllocated, tr::allocated(), COL_MEMORY).tip(tr::gpu_allocated_tip()),
+        );
         return columns;
     }
     if discrete {
-        columns.push(col(Column::GpuDedicated, "Dedicated", COL_MEMORY).tip(MEMORY_TOOLTIP));
+        columns
+            .push(col(Column::GpuDedicated, tr::dedicated(), COL_MEMORY).tip(tr::gpu_memory_tip()));
     }
-    columns.push(col(Column::GpuShared, "Used", COL_MEMORY).tip(MEMORY_TOOLTIP));
+    columns.push(col(Column::GpuShared, tr::used(), COL_MEMORY).tip(tr::gpu_memory_tip()));
     columns
 }
 
@@ -255,48 +251,34 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     };
     let period = format_period(gpu.interval);
     lines.push(Note::info(
-        format!(
-            "GPU: each application's busiest engine over the {period} since the refresh \
-             before, as Task Manager shows it; the bar shows on which kinds of engines \
-             its work ran."
-        ),
-        format!("Busiest engine over the {period}"),
+        tr::gpu_status(&period),
+        tr::busiest_engine_over_the_period(&period),
     ));
     lines.push(match &view.gpu_memory {
         Some(m) => {
             let total = format_bytes(m.total_resident);
             Note::info(
-                format!(
-                    "GPU memory: from the graphics kernel's list of allocations and their \
-                     users; an allocation several processes use is split between them, \
-                     so Memory adds up to what the GPU holds in RAM ({total})."
-                ),
-                format!("Memory split by use, {total}"),
+                tr::gpu_split_note(&total),
+                tr::memory_split_by_use_total(&total),
             )
         }
-        None if view.elevated => Note::info(
-            "GPU memory: listing the GPU's allocations…",
-            "Listing GPU memory…",
-        ),
+        None if view.elevated => Note::info(tr::listing_allocations(), tr::listing_gpu_memory()),
         None => Note::info(
-            "GPU memory is as Windows reports it per process: a surface several processes \
-             use (a window's contents, for one) counts in each of them, so the column adds \
-             up to more than the GPU holds. Restart as administrator to have it split \
-             between them.",
-            "GPU memory overlaps between processes",
+            tr::gpu_overlap_note(),
+            tr::gpu_memory_overlaps_between_processes(),
         ),
     });
-    lines.push(Note::legend(&GROUPS));
+    lines.push(Note::legend(&groups()));
     lines
 }
 
 /// The usage bar's parts: running time per kind of engine.
 fn parts(view: &ApplicationsView, u: &GpuProcess) -> Vec<Part> {
-    let mut amounts = [0f64; GROUPS.len()];
+    let mut amounts = [0f64; 5];
     for (busy, engine) in u.busy.iter().zip(&view.gpu_engines) {
         amounts[group(engine)] += busy.as_secs_f64();
     }
-    GROUPS
+    groups()
         .iter()
         .zip(amounts)
         .map(|(&(_, color), amount)| Part { color, amount })
@@ -412,7 +394,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             )
         })
         .collect();
-    let kinds: Vec<(&'static str, Part, String)> = GROUPS
+    let kinds: Vec<(&'static str, Part, String)> = groups()
         .iter()
         .zip(parts(view, u))
         .filter(|(_, part)| part.amount > 0.)
@@ -424,27 +406,16 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
     let total: f64 = kinds.iter().map(|(_, p, _)| p.amount).sum();
     let (memory_line, memory_note) = match f.memory {
         Some((resident, allocated)) => (
-            format!(
-                "{} in RAM, {} allocated",
-                format_bytes(resident),
-                format_bytes(allocated)
-            ),
-            "From the graphics kernel's list of allocations: an allocation used by \
-             several processes is split between them. Allocated memory not in RAM was \
-             never used yet, or was evicted or offered back.",
+            tr::in_ram_allocated(format_bytes(resident), format_bytes(allocated)),
+            tr::gpu_allocation_note(),
         ),
         None => (
             if view.discrete_gpu {
-                format!(
-                    "{} dedicated, {} shared",
-                    format_bytes(u.dedicated),
-                    format_bytes(u.shared)
-                )
+                tr::dedicated_shared(format_bytes(u.dedicated), format_bytes(u.shared))
             } else {
-                format!("{} shared", format_bytes(u.shared))
+                tr::shared_amount(format_bytes(u.shared))
             },
-            "As Windows reports it for the application's processes: memory shared with \
-             other processes (window contents, for one) counts in each of them.",
+            tr::gpu_reported_note(),
         ),
     };
     Some(
@@ -459,7 +430,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             .child(
                 big_numbers()
                     .child(big_number("GPU", format_share(share(gpu, u))))
-                    .child(big_number("Busiest engine", {
+                    .child(big_number(tr::busiest_engine(), {
                         let name = engine_name(view, gpu, u);
                         if name.is_empty() {
                             "–".into()
@@ -468,28 +439,31 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                         }
                     })),
             )
-            .child(heading("Engines"))
+            .child(heading(tr::engines()))
             .children(engines.iter().map(|&(i, share)| {
                 let name = view
                     .gpu_engines
                     .get(i)
-                    .map_or_else(|| format!("Engine {i}"), |(n, _)| n.clone());
+                    .map_or_else(|| tr::engine_i(i), |(n, _)| n.clone());
                 small_row(name, [format_share(share), String::new(), String::new()])
             }))
             .when(engines.is_empty(), |d| {
-                d.child(muted("Its work did not run on the GPU in this interval."))
+                d.child(muted(tr::no_gpu_activity()))
             })
             .when(!kinds.is_empty(), |d| {
-                d.child(heading("By kind of work"))
+                d.child(heading(tr::by_kind_of_work()))
                     .child(breakdown_detail(&kinds, total))
             })
-            .child(kv("GPU memory", memory_line))
+            .child(kv(tr::gpu_memory(), memory_line))
             .child(muted(memory_note))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["GPU", "Engine", "Memory"]))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                ["GPU", tr::engine(), tr::memory()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

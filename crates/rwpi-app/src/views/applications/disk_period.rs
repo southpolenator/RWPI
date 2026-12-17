@@ -3,6 +3,7 @@
 //! running totals (unelevated too); physical disk I/O from what the disk event
 //! trace counted (elevated).
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, px, Context, Div, FontWeight};
@@ -23,11 +24,6 @@ use super::{
 use crate::components::widgets::{heading, kv, muted};
 
 const COL_BYTES: f32 = 96.;
-
-const DISK_TOOLTIP: &str = "Bytes read from and written to physical disks since the \
-                            clear by the application's processes.";
-const FILE_TOOLTIP: &str = "Bytes moved by read and write operations since the clear: \
-                            files (cache hits included), pipes and devices.";
 
 /// The period and, where counted, its physical disk I/O.
 fn data(view: &ApplicationsView) -> Option<(&CpuPeriod, Option<&DiskPeriod>)> {
@@ -148,18 +144,18 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 
 pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     use super::col;
-    let mut columns = vec![col(Column::Processes, "Proc.", super::COL_PROCESSES)];
+    let mut columns = vec![col(Column::Processes, tr::proc(), super::COL_PROCESSES)];
     if data(view).is_some_and(|(_, d)| d.is_some()) {
         columns.extend([
-            col(Column::Disk, "Disk", COL_BYTES).tip(DISK_TOOLTIP),
-            col(Column::DiskRead, "Disk read", COL_BYTES),
-            col(Column::DiskWrite, "Disk written", COL_BYTES),
+            col(Column::Disk, tr::disk(), COL_BYTES).tip(tr::period_disk_tip()),
+            col(Column::DiskRead, tr::disk_read(), COL_BYTES),
+            col(Column::DiskWrite, tr::disk_written(), COL_BYTES),
         ]);
     }
     columns.extend([
-        col(Column::FileIo, "File I/O", COL_BYTES).tip(FILE_TOOLTIP),
-        col(Column::FileRead, "File read", COL_BYTES),
-        col(Column::FileWrite, "File written", COL_BYTES),
+        col(Column::FileIo, tr::file_i_o(), COL_BYTES).tip(tr::period_file_tip()),
+        col(Column::FileRead, tr::file_read(), COL_BYTES),
+        col(Column::FileWrite, tr::file_written(), COL_BYTES),
     ]);
     columns
 }
@@ -172,36 +168,29 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             Some(disk) => {
                 let all = disk.total();
                 let (read, written) = (format_bytes(all.read), format_bytes(all.written));
-                let mut text = format!("Disk I/O counted: {read} read and {written} written.");
-                let mut short = format!("Disk {read} read, {written} written");
+                let mut text = tr::counted_disk(&read, &written);
+                let mut short = tr::disk_totals(&read, &written);
                 if disk.covered + std::time::Duration::from_secs(5)
                     < data(view).map_or(disk.covered, |(p, _)| p.measured)
                 {
                     let covered = rwpi_data::model::cpu_period::format_period(disk.covered);
-                    text.push_str(&format!(
-                        " It was counted for {covered} of the period: the trace runs only \
-                         while an Applications page shows it (Settings › Scanning)."
-                    ));
-                    short.push_str(&format!(", counted for {covered}"));
+                    text.push_str(&tr::disk_coverage_note(&covered));
+                    short.push_str(&tr::coverage_suffix(&covered));
                 }
                 lines.push(Note::info(text, short));
             }
-            None if !view.elevated => lines.push(
-                view.restart_note(
-                    "Disk I/O per application is counted by a kernel event trace, which \
-                 Windows lets only administrators start; file I/O is shown instead. "
-                        .into(),
-                    "to count disk I/O.",
-                    "Disk I/O needs administrator rights",
-                    cx,
-                ),
-            ),
+            None if !view.elevated => lines.push(view.restart_note(
+                tr::period_disk_note().into(),
+                tr::to_count_disk_i_o(),
+                tr::disk_needs_admin(),
+                cx,
+            )),
             None => {}
         }
     }
     lines.push(Note::legend(&[
-        ("Read", READ_COLOR),
-        ("Write", WRITE_COLOR),
+        (tr::read(), READ_COLOR),
+        (tr::write(), WRITE_COLOR),
     ]));
     lines
 }
@@ -324,52 +313,52 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             .child(
                 big_numbers()
                     .child(big_number(
-                        if disk_shown { "Disk read" } else { "File read" },
+                        if disk_shown {
+                            tr::disk_read()
+                        } else {
+                            tr::file_read()
+                        },
                         format_bytes(read),
                     ))
                     .child(big_number(
                         if disk_shown {
-                            "Disk written"
+                            tr::disk_written()
                         } else {
-                            "File written"
+                            tr::file_written()
                         },
                         format_bytes(write),
                     )),
             )
             .child(heading(if disk_shown {
-                "Physical disk since the clear"
+                tr::physical_disk_since_the_clear()
             } else {
-                "File I/O since the clear"
+                tr::file_since_clear()
             }))
             .child(breakdown_detail(
                 &[
-                    bytes("Read", READ_COLOR, read),
-                    bytes("Written", WRITE_COLOR, write),
+                    bytes(tr::read(), READ_COLOR, read),
+                    bytes(tr::written(), WRITE_COLOR, write),
                 ],
                 (read + write) as f64,
             ))
             .when(disk_shown, |d| {
                 d.child(kv(
-                    "File I/O",
-                    format!(
-                        "{} read, {} written",
-                        format_bytes(t.file.0),
-                        format_bytes(t.file.1)
-                    ),
+                    tr::file_i_o(),
+                    tr::read_written(format_bytes(t.file.0), format_bytes(t.file.1)),
                 ))
             })
-            .child(heading("Processes"))
+            .child(heading(tr::processes()))
             .child(small_header(
-                "Process",
+                tr::process(),
                 if disk_shown {
-                    ["Disk read", "Disk written", "File I/O"]
+                    [tr::disk_read(), tr::disk_written(), tr::file_i_o()]
                 } else {
-                    ["Read", "Written", "File I/O"]
+                    [tr::read(), tr::written(), tr::file_i_o()]
                 },
             ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             }),
     )
 }

@@ -341,6 +341,10 @@ pub(crate) mod imp {
         /// Bytes of system RAM each PID holds for the adapters' work; PIDs without
         /// any are left out.
         pub fn by_pid(&self) -> anyhow::Result<HashMap<u32, u64>> {
+            // PDH rejects a query with no counters, e.g. on a PC without an NPU.
+            if self.counters.is_empty() {
+                return Ok(HashMap::new());
+            }
             self.query.collect()?;
             let mut by_pid = HashMap::new();
             for &counter in &self.counters {

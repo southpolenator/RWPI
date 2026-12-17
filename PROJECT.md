@@ -94,6 +94,9 @@ crates/
     tests/npu_memory.rs           end to end (NPU and OpenVINO): a model run on the NPU counted once in "freed if closed", which closing gives back
   rwpi-service/         the RWPI service, binary `rwpi-service` (service, console, install, uninstall)
   rwpi-app/             GPUI application, binary `rwpi`
+    build.rs              shared Windows resources and compiled UI messages
+    locales/              languages.txt and one UTF-8 message catalog per language
+    src/i18n.rs           language selection and localized labels for model values
     src/main.rs           entry point; GUI subsystem, console attach, logging init
     src/console.rs        attach to parent terminal console
     src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs, kernel.rs (on `rwpi_data::provider`'s workers)
@@ -187,6 +190,47 @@ CPU tab's total load are the same readings.
 - One-off static information (e.g. OS version, `cpu_info`) may be queried directly
   from `rwpi_data::collectors`.
 
+### UI languages
+
+The standalone and packaged app use the same catalogs embedded in `rwpi.exe`.
+Settings › Appearance › Language saves a BCP 47 tag or `system`. At startup
+and whenever the selection changes, `i18n::Language` uses the override or
+the first supported language from
+`collectors::language::preferred` (Windows `GetUserPreferredUILanguages`).
+Region variants match within a language and script. For example, `es-MX` and
+`es-419` use the Spanish catalog (`es-ES`), and `ru` uses Russian (`ru-RU`).
+Chinese defaults to Simplified except in Taiwan, Hong Kong and Macao. An
+explicit script takes precedence. Serbian defaults to Latin, Portuguese to
+Brazilian Portuguese, and Norwegian (`no`) to Bokmål. The first catalog, US
+English, is the fallback.
+
+When the active catalog changes, `RootView` refreshes cached
+input hints, GPU engine names and memory tables, then redraws the window.
+The toolbar is measured again and collectors keep running.
+Settings keys, screen IDs, command lines and performance counter names stay
+independent of the UI language. Measurements keep the existing unit and
+number formats.
+
+Arabic, Hebrew and Persian mirror horizontal navigation, Settings rows and
+common label/value pairs. Tables and chart axes keep their data order.
+GPUI wraps shaped glyphs in paint order, so the tooltip component wraps
+right-to-left prose in reading order first. The Thai catalog includes
+zero-width spaces (U+200B) at word boundaries in long messages because
+GPUI's line breaker runs without a Thai word dictionary.
+
+To add a translation, copy `crates/rwpi-app/locales/en-US.txt` to a file named
+for a [Store-supported language tag](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements#supported-languages).
+Translate the values after ` = `. Keep the numbered Rust format arguments
+such as `{0}` and `{1:.1}` with their format specifiers. Their order can change.
+Use `\n` for a line break and `\s` for a leading or trailing space.
+Register each language as `tag Native name | English name` in
+`locales/languages.txt`. The GPUI Component `Select` shows native names and
+uses `SearchableVec` to filter by either name or the language tag.
+The app build checks keys and format arguments and compiles the messages
+into functions used as `tr::overview()` or `tr::seconds_ago(seconds)`.
+The language smoke test in `src/i18n.rs` switches through every registered
+catalog. Check long headings, tooltips and controls in the app too.
+
 ### UI structure
 
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
@@ -244,7 +288,8 @@ CPU tab's total load are the same readings.
 - The toolbar's look is the user's (Settings › Appearance › Toolbar and Live usage on tabs,
   `components::toolbar::Layout`), so it can take less room: **position** top
   (default), left, right or bottom; **buttons** icon + text,
-  icon + short text (default; `Area::short_label`, at most four letters: "Net", "Apps"),
+  icon + short text (default, `Area::short_label`, e.g. "Net" and "Apps" in
+  English or the full "Мрежа" in Serbian when an abbreviation saves no characters),
   text under the icon, or icon only (the shortened names in the tab's tooltip;
   the administrator indicator follows); **usage** (the live figure) on the same
   line (as above), on a line of its own under the name (default; the meter
@@ -2328,7 +2373,10 @@ linked statically so the service can also run outside the package.
 `rwpi-msix` appends a zero revision to the workspace version, so `1.0.0`
 becomes `1.0.0.0`. The version goes into the generated manifest's
 `Identity` and the package filename. The XML template has no version to maintain.
-`pack.ps1` renders the package logos with `make-icon.ps1`, stages the binaries
+`pack.ps1` fills the manifest's `Resources` from the same `languages.txt`
+used by the app. The first language is the default. Both builds declare
+every shipped language, including separate Serbian script tags.
+The script renders the package logos with `make-icon.ps1`, stages the binaries
 side by side and calls the Windows SDK's MakeAppx and optionally SignTool.
 `cargo msix --store` reads the Partner Center identity from the Git-ignored
 `tools/msix/msix-store.json` and applies it only to the staged manifest.

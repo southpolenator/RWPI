@@ -5,9 +5,14 @@
 //! click outside or "Close" dismisses it. The dialog shrinks with the window and
 //! its tab's content scrolls, so every option stays reachable.
 
+use crate::i18n as tr;
 use gpui::{
-    div, prelude::*, px, rgb, rgba, svg, AnyElement, Context, Div, ElementId, EventEmitter,
+    div, prelude::*, px, rgb, rgba, svg, AnyElement, Context, Div, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Stateful, Window,
+};
+use gpui_component::{
+    select::{SearchableVec, Select, SelectDelegate as _, SelectEvent, SelectItem, SelectState},
+    Sizable as _,
 };
 use rwpi_data::collectors::elevation;
 use rwpi_data::collectors::service_control::{self, Status};
@@ -17,7 +22,7 @@ use rwpi_data::service::protocol;
 use rwpi_data::service::source::{with_running_service, Origin};
 
 use crate::{
-    assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON},
+    assets::{CHEVRON_DOWN_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON},
     components::{
         choice,
         scrollbar::{scroll_y, ScrollState},
@@ -36,12 +41,14 @@ const MIB: u64 = 1 << 20;
 /// Choices for the smallest uncertain part worth a mark, as a share of the value.
 const PERCENT_CHOICES: [(f64, &str); 4] = [(1., "1%"), (5., "5%"), (10., "10%"), (25., "25%")];
 /// Choices for the smallest uncertain part worth a mark, in bytes.
-const BYTES_CHOICES: [(u64, &str); 4] = [
-    (0, "any"),
-    (MIB, "1 MiB"),
-    (4 * MIB, "4 MiB"),
-    (16 * MIB, "16 MiB"),
-];
+fn bytes_choices() -> [(u64, &'static str); 4] {
+    [
+        (0, tr::any()),
+        (MIB, "1 MiB"),
+        (4 * MIB, "4 MiB"),
+        (16 * MIB, "16 MiB"),
+    ]
+}
 /// Backdrop dimming the window behind the dialog.
 const BACKDROP: u32 = 0x0000_0099;
 /// Size of the dialog when the window has room for it. Fixed, so switching tabs
@@ -72,10 +79,10 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Appearance => "Appearance",
-            Tab::Refresh => "Refresh",
-            Tab::Applications => "Applications",
-            Tab::Service => "Service",
+            Tab::Appearance => tr::appearance(),
+            Tab::Refresh => tr::refresh(),
+            Tab::Applications => tr::applications(),
+            Tab::Service => tr::service(),
         }
     }
 }
@@ -84,6 +91,7 @@ impl Tab {
 /// Every setting the dialog shows is in exactly one (`tests`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Group {
+    Language,
     Theme,
     Toolbar,
     Usage,
@@ -95,7 +103,8 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [Group; 8] = [
+    const ALL: [Group; 9] = [
+        Group::Language,
         Group::Theme,
         Group::Toolbar,
         Group::Usage,
@@ -109,6 +118,7 @@ impl Group {
     fn reset(self, s: &mut Settings) {
         let d = Settings::default();
         match self {
+            Group::Language => s.language = d.language,
             Group::Theme => s.theme = d.theme,
             Group::Toolbar => {
                 s.toolbar_position = d.toolbar_position;
@@ -120,7 +130,7 @@ impl Group {
                 s.figure_outline = d.figure_outline;
             }
             Group::Speeds => {
-                for view in VIEWS {
+                for view in views() {
                     (view.set)(s, (view.get)(&d));
                 }
             }
@@ -161,81 +171,79 @@ struct ViewSpeed {
     set: fn(&mut Settings, UpdateSpeed),
 }
 
-const VIEWS: [ViewSpeed; 8] = [
-    ViewSpeed {
-        id: "speed-ram",
-        label: "RAM",
-        tip: "Memory counters, ~0.1 ms a reading; the System view's snapshot (~4 ms) only \
-              while it is shown. One pixel of its chart is half a second, the fastest speed.",
-        shown: |_| true,
-        get: |s| s.system_update,
-        set: |s, v| s.system_update = v,
-    },
-    ViewSpeed {
-        id: "speed-cpu",
-        label: "CPU",
-        tip: "Processor counters, ~0.3 ms a reading; process counts only while the view is \
-              shown.",
-        shown: |_| true,
-        get: |s| s.cpu_update,
-        set: |s, v| s.cpu_update = v,
-    },
-    ViewSpeed {
-        id: "speed-network",
-        label: "Network",
-        tip: "Adapter counters, ~0.6 ms a reading; IP configuration is read again only when \
-              Windows reports a change.",
-        shown: |_| true,
-        get: |s| s.network_update,
-        set: |s, v| s.network_update = v,
-    },
-    ViewSpeed {
-        id: "speed-disk",
-        label: "Disk",
-        tip: "Disk counters, ~0.2 ms a reading; free space only while the view is shown.",
-        shown: |_| true,
-        get: |s| s.disk_update,
-        set: |s, v| s.disk_update = v,
-    },
-    ViewSpeed {
-        id: "speed-gpu",
-        label: "GPU",
-        tip: "GPU statistics, ~0.1 ms a reading.",
-        shown: |p| p.gpu,
-        get: |s| s.gpu_update,
-        set: |s, v| s.gpu_update = v,
-    },
-    ViewSpeed {
-        id: "speed-npu",
-        label: "NPU",
-        tip: "NPU statistics, ~20 µs a reading.",
-        shown: |p| p.npu,
-        get: |s| s.npu_update,
-        set: |s, v| s.npu_update = v,
-    },
-    ViewSpeed {
-        id: "speed-bluetooth",
-        label: "Bluetooth",
-        tip: "Bluetooth counters, ~0.2 ms a reading; which devices are connected only when \
-              the connections change.",
-        shown: |p| p.bluetooth,
-        get: |s| s.bluetooth_update,
-        set: |s, v| s.bluetooth_update = v,
-    },
-    ViewSpeed {
-        id: "speed-power",
-        label: "Power",
-        tip: "Energy counters, the battery's state and thermal zones, ~1 ms a reading.",
-        shown: |p| p.power,
-        get: |s| s.power_update,
-        set: |s, v| s.power_update = v,
-    },
-];
+fn views() -> [ViewSpeed; 8] {
+    [
+        ViewSpeed {
+            id: "speed-ram",
+            label: "RAM",
+            tip: tr::ram_speed_tip(),
+            shown: |_| true,
+            get: |s| s.system_update,
+            set: |s, v| s.system_update = v,
+        },
+        ViewSpeed {
+            id: "speed-cpu",
+            label: "CPU",
+            tip: tr::cpu_speed_tip(),
+            shown: |_| true,
+            get: |s| s.cpu_update,
+            set: |s, v| s.cpu_update = v,
+        },
+        ViewSpeed {
+            id: "speed-network",
+            label: tr::network(),
+            tip: tr::network_speed_tip(),
+            shown: |_| true,
+            get: |s| s.network_update,
+            set: |s, v| s.network_update = v,
+        },
+        ViewSpeed {
+            id: "speed-disk",
+            label: tr::disk(),
+            tip: tr::disk_speed_tip(),
+            shown: |_| true,
+            get: |s| s.disk_update,
+            set: |s, v| s.disk_update = v,
+        },
+        ViewSpeed {
+            id: "speed-gpu",
+            label: "GPU",
+            tip: tr::gpu_speed_tip(),
+            shown: |p| p.gpu,
+            get: |s| s.gpu_update,
+            set: |s, v| s.gpu_update = v,
+        },
+        ViewSpeed {
+            id: "speed-npu",
+            label: "NPU",
+            tip: tr::npu_speed_tip(),
+            shown: |p| p.npu,
+            get: |s| s.npu_update,
+            set: |s, v| s.npu_update = v,
+        },
+        ViewSpeed {
+            id: "speed-bluetooth",
+            label: "Bluetooth",
+            tip: tr::bluetooth_speed_tip(),
+            shown: |p| p.bluetooth,
+            get: |s| s.bluetooth_update,
+            set: |s, v| s.bluetooth_update = v,
+        },
+        ViewSpeed {
+            id: "speed-power",
+            label: tr::power(),
+            tip: tr::power_speed_tip(),
+            shown: |p| p.power,
+            get: |s| s.power_update,
+            set: |s, v| s.power_update = v,
+        },
+    ]
+}
 
 /// The speed every shown view updates at, or `None` when they differ.
 fn common_speed(settings: &Settings, present: Present) -> Option<UpdateSpeed> {
-    let mut speeds = VIEWS
-        .iter()
+    let mut speeds = views()
+        .into_iter()
         .filter(|view| (view.shown)(present))
         .map(|view| (view.get)(settings));
     let first = speeds.next()?;
@@ -245,7 +253,48 @@ fn common_speed(settings: &Settings, present: Present) -> Option<UpdateSpeed> {
 /// Emitted when the dialog should close; `RootView` owns it.
 pub struct Dismissed;
 
+// The user can change language while a service action is in progress.
+type Label = fn() -> &'static str;
+
+enum ServiceOutcome {
+    Done(Label),
+    Cancelled(Label),
+    Failed(Label, anyhow::Error),
+}
+
+impl ServiceOutcome {
+    fn message(&self) -> String {
+        match self {
+            Self::Done(done) => done().into(),
+            Self::Cancelled(action) => tr::action_cancelled(action()),
+            Self::Failed(action, error) => tr::action_failed(action(), error),
+        }
+    }
+}
+
+impl SelectItem for tr::Language {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        self.name().into()
+    }
+
+    fn value(&self) -> &Self {
+        self
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        [self.name(), self.english_name(), self.key()]
+            .iter()
+            .any(|s| s.to_lowercase().contains(&query))
+    }
+}
+
+type LanguageList = SearchableVec<tr::Language>;
+
 pub struct SettingsDialog {
+    language: Entity<SelectState<LanguageList>>,
     focus: FocusHandle,
     tab: Tab,
     /// The per-view update speeds are shown (opened when they differ).
@@ -260,16 +309,16 @@ pub struct SettingsDialog {
     /// `None` until read (or without a running service).
     background: Option<Background>,
     /// Why the background speeds could not be set.
-    background_error: Option<String>,
+    background_error: Option<anyhow::Error>,
     /// The running service refused this user: it serves administrators only.
     refused: bool,
     /// The service hands other users' command lines to clients that are not
     /// elevated (`service_control::COMMAND_LINES_UNELEVATED`).
     command_lines_unelevated: bool,
     /// A service action is running (its label).
-    busy: Option<&'static str>,
+    busy: Option<Label>,
     /// How the last service action ended.
-    outcome: Option<String>,
+    outcome: Option<ServiceOutcome>,
     /// Scroll position of the shown tab's content.
     scroll: ScrollState,
 }
@@ -283,11 +332,38 @@ impl Focusable for SettingsDialog {
 }
 
 impl SettingsDialog {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = cx.global::<Settings>();
         let per_view = common_speed(settings, Present::of(cx)).is_none();
         let scan_options = Group::Scan.changed(settings);
+        let selected = settings.language;
+        let language = cx.new(|cx| {
+            let items = SearchableVec::new(tr::Language::choices().collect::<Vec<_>>());
+            let index = items.position(&selected);
+            SelectState::new(items, index, window, cx).searchable(true)
+        });
+        cx.subscribe(
+            &language,
+            |this, _, event: &SelectEvent<LanguageList>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.update(cx, |s| s.language = *value);
+                }
+            },
+        )
+        .detach();
+        // Reset and Reset all can change the selection outside the picker.
+        cx.observe_global_in::<Settings>(window, |this, window, cx| {
+            let selected = cx.global::<Settings>().language;
+            if this.language.read(cx).selected_value() != Some(&selected) {
+                this.language.update(cx, |state, cx| {
+                    state.set_selected_value(&selected, window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Self {
+            language,
             focus: cx.focus_handle(),
             tab: Tab::Appearance,
             per_view,
@@ -331,6 +407,8 @@ impl SettingsDialog {
     fn header(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
+            .when(tr::rtl(), |d| d.flex_row_reverse())
+            .flex_wrap()
             .flex_none()
             .items_end()
             .gap_3()
@@ -338,7 +416,7 @@ impl SettingsDialog {
             .pt_2()
             .border_b_1()
             .border_color(rgb(theme::border()))
-            .child(div().pb_1p5().text_lg().child("Settings"))
+            .child(div().pb_1p5().text_lg().child(tr::settings()))
             .children(Tab::ALL.iter().enumerate().map(|(i, &tab)| {
                 tab_button(("settings-tab", i), tab.label(), tab == self.tab)
                     .on_click(cx.listener(move |this, _, _, cx| this.show(tab, cx)))
@@ -349,6 +427,7 @@ impl SettingsDialog {
     fn content(&self, cx: &mut Context<Self>) -> Div {
         let groups = match self.tab {
             Tab::Appearance => vec![
+                self.language_group(cx),
                 self.theme_group(cx),
                 self.toolbar_group(cx),
                 self.usage_group(cx),
@@ -380,24 +459,38 @@ impl SettingsDialog {
     /// Restores `group`'s defaults; shown only when something in it differs.
     fn reset_link(&self, group: Group, cx: &mut Context<Self>) -> Option<AnyElement> {
         group.changed(cx.global::<Settings>()).then(|| {
-            link(("reset", group as usize), "Reset")
+            link(("reset", group as usize), tr::reset())
                 .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |s| group.reset(s))))
                 .into_any_element()
         })
     }
 
+    fn language_group(&self, cx: &mut Context<Self>) -> Div {
+        let menu = Select::new(&self.language)
+            .small()
+            .accessibility_label(tr::language())
+            .placeholder(cx.global::<Settings>().language.name())
+            .search_placeholder(tr::filter_by_name())
+            .empty(|_, _| muted(tr::nothing_to_list()).p_3());
+        group(
+            tr::language(),
+            None,
+            self.reset_link(Group::Language, cx),
+            body()
+                .when(tr::rtl(), |d| d.items_end())
+                .child(div().w(px(260.)).max_w_full().child(menu)),
+        )
+    }
+
     fn theme_group(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Settings>().theme;
         group(
-            "Theme",
+            tr::theme(),
             None,
             self.reset_link(Group::Theme, cx),
             body().child(row(
-                "Colors",
-                Some(
-                    "\"As system\" follows Windows' app mode (Settings › Personalization › \
-                     Colors) and switches with it.",
-                ),
+                tr::colors(),
+                Some(tr::theme_tip()),
                 self.choices(cx, "theme", theme, |s, v| s.theme = v),
             )),
         )
@@ -406,20 +499,20 @@ impl SettingsDialog {
     fn toolbar_group(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
         group(
-            "Toolbar",
+            tr::toolbar(),
             None,
             self.reset_link(Group::Toolbar, cx),
             body()
                 .child(row(
-                    "Position",
+                    tr::position(),
                     None,
                     self.choices(cx, "toolbar-position", settings.toolbar_position, |s, v| {
                         s.toolbar_position = v
                     }),
                 ))
                 .child(row(
-                    "Buttons",
-                    Some("Short text and icons alone leave the full name in the tab's tooltip."),
+                    tr::buttons(),
+                    Some(tr::toolbar_buttons_tip()),
                     self.choices(cx, "toolbar-buttons", settings.toolbar_buttons, |s, v| {
                         s.toolbar_buttons = v
                     }),
@@ -431,28 +524,21 @@ impl SettingsDialog {
         let settings = cx.global::<Settings>().clone();
         let off = settings.toolbar_usage == ToolbarUsage::Off;
         group(
-            "Live usage on tabs",
+            tr::live_usage_on_tabs(),
             None,
             self.reset_link(Group::Usage, cx),
             body()
                 .child(row(
-                    "Show usage",
-                    Some(
-                        "The live figure on the CPU, RAM, Network, Disk, GPU, NPU, Bluetooth \
-                         and Power tabs. \"Background\" shows it only as a meter filling the \
-                         tab, with the figure in the tab's tooltip.",
-                    ),
+                    tr::show_usage(),
+                    Some(tr::usage_tip()),
                     self.choices(cx, "toolbar-usage", settings.toolbar_usage, |s, v| {
                         s.toolbar_usage = v
                     }),
                 ))
                 .child(
                     row(
-                        "Meter color",
-                        Some(
-                            "\"By usage\" colours a meter from green when idle through yellow \
-                             and orange to red when full.",
-                        ),
+                        tr::meter_color(),
+                        Some(tr::meter_tip()),
                         self.choices(cx, "toolbar-meter-color", settings.meter_color, |s, v| {
                             s.meter_color = v
                         }),
@@ -461,8 +547,8 @@ impl SettingsDialog {
                 )
                 .child(
                     row(
-                        "Outline the figure",
-                        Some("A 1 px outline sets the figure apart from any meter colour."),
+                        tr::outline_the_figure(),
+                        Some(tr::outline_tip()),
                         choice::switch(
                             "toolbar-figure-outline",
                             settings.figure_outline == FigureOutline::On,
@@ -489,6 +575,7 @@ impl SettingsDialog {
         let common = common_speed(&settings, present);
         let all = div()
             .flex()
+            .when(tr::rtl(), |d| d.flex_row_reverse())
             .items_center()
             .gap_2()
             .child(choice::buttons(
@@ -501,68 +588,58 @@ impl SettingsDialog {
                 |this: &mut Self, speed, cx| {
                     if let Some(speed) = speed {
                         this.update(cx, |s| {
-                            for view in VIEWS {
+                            for view in views() {
                                 (view.set)(s, speed);
                             }
                         })
                     }
                 },
             ))
-            .when(common.is_none(), |d| d.child(muted("per view")));
+            .when(common.is_none(), |d| d.child(muted(tr::per_view_lower())));
         let expander = expander(
             "per-view",
-            "Per view",
+            tr::per_view(),
             self.per_view,
-            (common.is_none() && !self.per_view).then_some("set separately"),
+            (common.is_none() && !self.per_view).then_some(tr::set_separately()),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.per_view = !this.per_view;
             cx.notify();
         }));
         let per_view = self.per_view.then(|| {
-            body().gap_2().children(
-                VIEWS
-                    .iter()
-                    .filter(|view| (view.shown)(present))
-                    .map(|view| {
-                        let set = view.set;
-                        sub_row(
-                            view.label,
-                            Some(view.tip),
-                            choice::buttons(
-                                view.id,
-                                UpdateSpeed::ALL.iter().map(|&speed| (speed, speed.label())),
-                                (view.get)(&settings),
-                                cx,
-                                move |this: &mut Self, speed, cx| {
-                                    this.update(cx, |s| set(s, speed))
-                                },
-                            ),
-                        )
-                    }),
-            )
+            body()
+                .gap_2()
+                .children(
+                    views()
+                        .iter()
+                        .filter(|view| (view.shown)(present))
+                        .map(|view| {
+                            let set = view.set;
+                            sub_row(
+                                view.label,
+                                Some(view.tip),
+                                choice::buttons(
+                                    view.id,
+                                    UpdateSpeed::ALL.iter().map(|&speed| (speed, speed.label())),
+                                    (view.get)(&settings),
+                                    cx,
+                                    move |this: &mut Self, speed, cx| {
+                                        this.update(cx, |s| set(s, speed))
+                                    },
+                                ),
+                            )
+                        }),
+                )
         });
         group(
-            "While RWPI is open",
+            tr::while_rwpi_is_open(),
             None,
             self.reset_link(Group::Speeds, cx),
             body()
-                .child(row(
-                    "Update speed",
-                    Some(
-                        "How often the views read their counters, as Task Manager's update \
-                         speed. The charts and the toolbar's figures are read while their view \
-                         is hidden too, so they show the app's whole history; the rest only \
-                         while the view is shown.",
-                    ),
-                    all,
-                ))
+                .child(row(tr::update_speed(), Some(tr::update_speed_tip()), all))
                 .child(expander)
                 .children(per_view)
-                .child(muted(
-                    "Cheap counters, at most about a millisecond a reading. Applications \
-                     refresh on their own schedule (Applications tab).",
-                )),
+                .child(muted(tr::sampling_note())),
         )
     }
 
@@ -571,7 +648,7 @@ impl SettingsDialog {
             self.background
                 .filter(|&b| b != Background::default())
                 .map(|_| {
-                    link("reset-background", "Reset")
+                    link("reset-background", tr::reset())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_background(Background::default(), cx)
                         }))
@@ -597,7 +674,7 @@ impl SettingsDialog {
                     };
                 body()
                     .child(row(
-                        "Plugged in",
+                        tr::plugged_in(),
                         None,
                         speeds("background-plugged", background.plugged, |b, speed| {
                             Background {
@@ -607,7 +684,7 @@ impl SettingsDialog {
                         }),
                     ))
                     .child(row(
-                        "On battery",
+                        tr::on_battery(),
                         None,
                         speeds("background-battery", background.battery, |b, speed| {
                             Background {
@@ -617,57 +694,50 @@ impl SettingsDialog {
                         }),
                     ))
             }
-            None if self.refused => body().child(muted(
-                "The service serves administrators only, and this user is not one.",
-            )),
+            None if self.refused => body().child(muted(tr::background_admin_only())),
             None => body().child(
                 div()
                     .flex()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
                     .items_center()
                     .gap_3()
-                    .child(muted("Needs the RWPI service running."))
+                    .child(muted(tr::needs_the_rwpi_service_running()))
                     .child(
-                        link("open-service", "Service settings ›")
+                        link("open-service", tr::service_settings())
                             .on_click(cx.listener(|this, _, _, cx| this.show(Tab::Service, cx))),
                     ),
             ),
         };
         group(
-            "While RWPI is closed",
-            Some(badge("service", theme::good())),
+            tr::while_rwpi_is_closed(),
+            Some(badge(tr::service_badge(), theme::good())),
             reset,
             content
-                .when_some(self.background_error.clone(), |d, e| d.child(muted(e)))
-                .child(muted(
-                    "The service samples every view's charts from Windows' start and keeps \
-                     the last hour, which RWPI shows when it opens; about 2.6 ms of CPU a \
-                     reading. Off on both forgets the history.",
-                )),
+                .when_some(self.background_error.as_ref(), |d, e| {
+                    d.child(muted(tr::cannot_set(e)))
+                })
+                .child(muted(tr::background_note())),
         )
     }
 
     fn apps_refresh_group(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
         group(
-            "Refresh",
+            tr::refresh(),
             None,
             self.reset_link(Group::AppsRefresh, cx),
             body()
                 .child(row(
-                    "Refresh every",
+                    tr::refresh_every(),
                     None,
                     self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
                 ))
                 .child(row(
-                    "On battery",
+                    tr::on_battery(),
                     None,
                     self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
                 ))
-                .child(muted(
-                    "One refresh for every Applications page, of what the shown page needs. \
-                     A memory scan reads every process's memory pages, which costs CPU time \
-                     and battery. The page's Refresh button refreshes on demand.",
-                )),
+                .child(muted(tr::refresh_note())),
         )
     }
 
@@ -702,7 +772,7 @@ impl SettingsDialog {
         );
         let bytes = choice::buttons(
             "bytes",
-            BYTES_CHOICES.iter().map(|&(bytes, label)| (bytes, label)),
+            bytes_choices().iter().map(|&(bytes, label)| (bytes, label)),
             thresholds.min_bytes,
             cx,
             |this: &mut Self, bytes, cx| {
@@ -714,16 +784,13 @@ impl SettingsDialog {
             },
         );
         group(
-            "Table",
+            tr::table(),
             None,
             self.reset_link(Group::Table, cx),
             body()
                 .child(row(
-                    "Totals row",
-                    Some(
-                        "Summary: what the listed applications use together, at the top of \
-                         the table.",
-                    ),
+                    tr::totals_row(),
+                    Some(tr::totals_tip()),
                     choice::switch(
                         "summary-totals",
                         settings.totals.is_on(),
@@ -732,11 +799,8 @@ impl SettingsDialog {
                     ),
                 ))
                 .child(row(
-                    "Shading",
-                    Some(
-                        "Summary: each figure shaded by its share of the column's largest, \
-                         so heavy users stand out.",
-                    ),
+                    tr::shading(),
+                    Some(tr::shading_tip()),
                     choice::switch(
                         "summary-shading",
                         settings.shading.is_on(),
@@ -745,13 +809,8 @@ impl SettingsDialog {
                     ),
                 ))
                 .child(row(
-                    "Mark uncertain *",
-                    Some(
-                        "Windows does not say which processes share memory without a file, \
-                         so its sharers are inferred. Values that could be off because of \
-                         that are marked with *; almost every application has a little such \
-                         memory, so only values it could change noticeably are.",
-                    ),
+                    tr::mark_uncertain(),
+                    Some(tr::uncertainty_tip()),
                     choice::switch("marks", marks.is_some(), cx, |this: &mut Self, on, cx| {
                         this.update(cx, |s| {
                             s.uncertainty_marks =
@@ -759,8 +818,8 @@ impl SettingsDialog {
                         })
                     }),
                 ))
-                .child(sub_row("Off by at least", None, percent).when(marks.is_none(), dimmed))
-                .child(sub_row("and at least", None, bytes).when(marks.is_none(), dimmed)),
+                .child(sub_row(tr::off_by_at_least(), None, percent).when(marks.is_none(), dimmed))
+                .child(sub_row(tr::and_at_least(), None, bytes).when(marks.is_none(), dimmed)),
         )
     }
 
@@ -771,24 +830,16 @@ impl SettingsDialog {
             Origin::Service { elevated: true, .. } | Origin::Local { elevated: true }
         );
         group(
-            "Network and disk I/O",
-            (!elevated).then(|| badge("administrator", theme::warning())),
+            tr::network_and_disk_i_o(),
+            (!elevated).then(|| badge(tr::admin_badge(), theme::warning())),
             self.reset_link(Group::Counting, cx),
             body()
                 .child(row(
-                    "Count",
-                    Some(
-                        "Network traffic and physical disk I/O per application come from \
-                         kernel event traces, which only administrators can start. Their \
-                         cost grows with activity; see PROJECT.md for measurements.",
-                    ),
+                    tr::count(),
+                    Some(tr::counting_tip()),
                     self.choices(cx, "traces", traces, |s, v| s.traces = v),
                 ))
-                .child(muted(
-                    "Windows keeps no running total of either, so \"Since clear\" includes \
-                     only what the traces counted: always, or only while an Applications \
-                     page shows them.",
-                )),
+                .child(muted(tr::counting_note())),
         )
     }
 
@@ -797,12 +848,12 @@ impl SettingsDialog {
         let expander = expander(
             "scan-options",
             if self.scan_options {
-                "Hide options"
+                tr::hide_options()
             } else {
-                "Show options"
+                tr::show_options()
             },
             self.scan_options,
-            Some("faster scans; private, total and \"freed if closed\" stay exact"),
+            Some(tr::faster_scans_note()),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.scan_options = !this.scan_options;
@@ -812,22 +863,13 @@ impl SettingsDialog {
             body()
                 .p_0()
                 .child(row(
-                    "Recheck all",
-                    Some(
-                        "Scans reuse what they found for processes that have not changed. \
-                         \"Recheck all\" also reads those again; only a file renamed while a \
-                         completely idle process maps it (as updaters do with DLLs) needs it.",
-                    ),
+                    tr::recheck_all(),
+                    Some(tr::recheck_tip()),
                     self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
                 ))
                 .child(row(
-                    "Match contents",
-                    Some(
-                        "Reads shared memory without a file to tell sections of one size \
-                         apart. Off matches by view size and position only: faster, but more \
-                         sharers are estimates (*), and unrelated memory of one size can count \
-                         as shared.",
-                    ),
+                    tr::match_contents(),
+                    Some(tr::matching_tip()),
                     choice::switch(
                         "matching",
                         settings.shared_matching == SharedMatching::Contents,
@@ -844,11 +886,8 @@ impl SettingsDialog {
                     ),
                 ))
                 .child(row(
-                    "Content breakdown",
-                    Some(
-                        "Splits private memory into code, data and heap. Off is faster; \
-                         private memory then counts as \"Private, not classified\".",
-                    ),
+                    tr::content_breakdown(),
+                    Some(tr::breakdown_tip()),
                     choice::switch(
                         "breakdown",
                         settings.content_breakdown == ContentBreakdown::On,
@@ -866,7 +905,7 @@ impl SettingsDialog {
                 ))
         });
         group(
-            "Memory scan",
+            tr::memory_scan(),
             None,
             self.reset_link(Group::Scan, cx),
             body().child(expander).children(options),
@@ -907,7 +946,7 @@ impl SettingsDialog {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = set {
-                    this.background_error = Some(format!("Cannot set: {e:#}"));
+                    this.background_error = Some(e);
                 }
                 this.read_background(cx);
             });
@@ -938,35 +977,30 @@ impl SettingsDialog {
     fn service_group(&self, cx: &mut Context<Self>) -> Div {
         let origin = DataProvider::global(cx).apps.read(cx).origin();
         let state = match self.service {
-            None => "Unknown".to_string(),
-            Some(Status::NotInstalled) => "Not installed".to_string(),
-            Some(Status::Stopped) => "Installed, stopped".to_string(),
-            Some(Status::Changing) => "Starting or stopping".to_string(),
-            Some(Status::Running { pid }) => format!("Running (process {pid})"),
+            None => tr::unknown().to_string(),
+            Some(Status::NotInstalled) => tr::not_installed().to_string(),
+            Some(Status::Stopped) => tr::installed_stopped().to_string(),
+            Some(Status::Changing) => tr::starting_or_stopping().to_string(),
+            Some(Status::Running { pid }) => tr::running_process_pid(pid),
         };
         let used = match origin {
-            Origin::Service { elevated: true, .. } => {
-                "The service, with administrator rights".to_string()
-            }
-            Origin::Service { .. } => "The service, without administrator rights".to_string(),
-            Origin::Local { elevated: true } => "This app (running as administrator)".to_string(),
-            Origin::Local { elevated: false } => {
-                "This app, without administrator rights: per-application data is limited"
-                    .to_string()
-            }
+            Origin::Service { elevated: true, .. } => tr::service_admin().to_string(),
+            Origin::Service { .. } => tr::service_limited().to_string(),
+            Origin::Local { elevated: true } => tr::app_admin().to_string(),
+            Origin::Local { elevated: false } => tr::app_limited().to_string(),
         };
-        let mut actions: Vec<(&'static str, ServiceAction)> = Vec::new();
+        let mut actions: Vec<(Label, ServiceAction)> = Vec::new();
         match self.service {
-            Some(Status::NotInstalled) => actions.push(("Install", ServiceAction::Install)),
+            Some(Status::NotInstalled) => actions.push((tr::install, ServiceAction::Install)),
             Some(Status::Stopped) => {
-                actions.push(("Start", ServiceAction::Start));
-                actions.push(("Update", ServiceAction::Install));
-                actions.push(("Remove", ServiceAction::Uninstall));
+                actions.push((tr::start, ServiceAction::Start));
+                actions.push((tr::update, ServiceAction::Install));
+                actions.push((tr::remove, ServiceAction::Uninstall));
             }
             Some(Status::Running { .. }) => {
-                actions.push(("Stop", ServiceAction::Stop));
-                actions.push(("Update", ServiceAction::Install));
-                actions.push(("Remove", ServiceAction::Uninstall));
+                actions.push((tr::stop, ServiceAction::Stop));
+                actions.push((tr::update, ServiceAction::Install));
+                actions.push((tr::remove, ServiceAction::Uninstall));
             }
             Some(Status::Changing) | None => {}
         }
@@ -981,84 +1015,64 @@ impl SettingsDialog {
                 ..
             }
         );
-        let controls = match self.busy {
-            Some(label) => div().text_sm().child(format!("{label}…")),
-            None => {
-                div()
+        let controls =
+            match self.busy {
+                Some(label) => div().text_sm().child(format!("{}…", label())),
+                None => div()
                     .flex()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
                     .flex_wrap()
                     .gap_2()
                     .children(actions.into_iter().enumerate().map(|(i, (label, action))| {
-                        button(("service-action", i), label).on_click(cx.listener(
+                        button(("service-action", i), label()).on_click(cx.listener(
                             move |this, _, _, cx| this.run_service_action(action, label, cx),
                         ))
-                    }))
-            }
-        };
+                    })),
+            };
         group(
-            "RWPI service",
+            tr::rwpi_service(),
             None,
             None,
             body()
-                .child(muted(
-                    "Collects what needs administrator rights (memory of every process, \
-                     network and disk use per process, short-lived processes), so this app \
-                     runs without them. Installing and removing it ask for administrator \
-                     rights once; it is copied to Program Files and starts with Windows.",
-                ))
-                .child(row("State", None, div().text_sm().child(state)))
-                .child(row("Data from", None, div().text_sm().child(used)))
-                .when(mismatch, |d| {
-                    d.child(muted(
-                        "The service runs but this app does not use it: it may be from \
-                         another build of RWPI. Update it.",
-                    ))
-                })
-                .when(self.refused, |d| {
-                    d.child(muted(
-                        "The service serves administrators only, and this user is not one: \
-                         this app collects its data itself.",
-                    ))
-                })
-                .when(other_build, |d| {
-                    d.child(muted(
-                        "The service is from another build of RWPI: this app uses it, but \
-                         without this build's changes. Update it.",
-                    ))
-                })
-                .child(row("Service", None, controls))
-                .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome))),
+                .child(muted(tr::service_description()))
+                .child(row(tr::state(), None, div().text_sm().child(state)))
+                .child(row(tr::data_from(), None, div().text_sm().child(used)))
+                .when(mismatch, |d| d.child(muted(tr::service_unused())))
+                .when(self.refused, |d| d.child(muted(tr::service_admin_only())))
+                .when(other_build, |d| d.child(muted(tr::service_other_build())))
+                .child(row(tr::service(), None, controls))
+                .when_some(self.outcome.as_ref(), |d, outcome| {
+                    d.child(muted(outcome.message()))
+                }),
         )
     }
 
     fn privacy_group(&self, cx: &mut Context<Self>) -> Div {
         group(
-            "Privacy",
+            tr::privacy(),
             None,
             None,
             body().child(row(
-                "Command lines",
-                Some(
-                    "Other users' command lines can hold passwords and tokens. The service \
-                     gives them only to RWPI running as administrator, unless allowed for any \
-                     RWPI here; any program you run could then read them through the \
-                     service. Changing it asks for administrator rights. Your own \
-                     processes' command lines are always read.",
-                ),
+                tr::command_lines(),
+                Some(tr::command_line_tip()),
                 div()
                     .flex()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
                     .items_center()
                     .gap_2()
                     .child(choice::buttons(
                         "command-lines",
-                        [(false, "Administrator RWPI only"), (true, "Any RWPI")],
+                        [
+                            (false, tr::administrator_rwpi_only()),
+                            (true, tr::any_rwpi()),
+                        ],
                         self.command_lines_unelevated,
                         cx,
                         |this: &mut Self, on, cx| {
                             if on != this.command_lines_unelevated {
                                 this.run_service_action(
                                     ServiceAction::CommandLines(on),
-                                    "Command lines",
+                                    tr::command_lines,
                                     cx,
                                 );
                             }
@@ -1071,18 +1085,13 @@ impl SettingsDialog {
 
     /// Runs `action` off the UI thread (installing waits for the UAC prompt),
     /// then reads the service's state again and has the data use it.
-    fn run_service_action(
-        &mut self,
-        action: ServiceAction,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_service_action(&mut self, action: ServiceAction, label: Label, cx: &mut Context<Self>) {
         self.busy = Some(match action {
-            ServiceAction::Install => "Installing",
-            ServiceAction::Uninstall => "Removing",
-            ServiceAction::Start => "Starting",
-            ServiceAction::Stop => "Stopping",
-            ServiceAction::CommandLines(_) => "Changing",
+            ServiceAction::Install => tr::installing,
+            ServiceAction::Uninstall => tr::removing,
+            ServiceAction::Start => tr::starting,
+            ServiceAction::Stop => tr::stopping,
+            ServiceAction::CommandLines(_) => tr::changing,
         });
         self.outcome = None;
         cx.notify();
@@ -1094,9 +1103,9 @@ impl SettingsDialog {
                     ServiceCheck::updated(cx);
                 }
                 this.outcome = Some(match result {
-                    Ok(Some(done)) => done.to_string(),
-                    Ok(None) => format!("{label}: cancelled."),
-                    Err(e) => format!("{label} failed: {e:#}"),
+                    Ok(Some(done)) => ServiceOutcome::Done(done),
+                    Ok(None) => ServiceOutcome::Cancelled(label),
+                    Err(e) => ServiceOutcome::Failed(label, e),
                 });
                 this.read_service();
                 this.read_background(cx);
@@ -1144,21 +1153,25 @@ impl Render for SettingsDialog {
         let footer = div()
             .flex_none()
             .flex()
+            .when(tr::rtl(), |d| d.flex_row_reverse())
             .items_center()
             .gap_3()
             .px_5()
             .py_2()
             .border_t_1()
             .border_color(rgb(theme::border()))
-            .child(div().flex_1().min_w(px(0.)).child(muted(
-                "Changes apply at once; saved in %APPDATA%\\RWPI\\settings.txt.",
-            )))
             .child(
-                link("settings-reset-all", "Reset all")
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(muted(tr::settings_saved())),
+            )
+            .child(
+                link("settings-reset-all", tr::reset_all())
                     .on_click(cx.listener(|this, _, _, cx| this.reset_all(cx))),
             )
             .child(
-                button("settings-close", "Close")
+                button("settings-close", tr::close())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
             );
         let dialog = div()
@@ -1204,10 +1217,10 @@ impl Render for SettingsDialog {
 /// A background speed as the Refresh tab offers it.
 fn background_label(speed: BackgroundSpeed) -> &'static str {
     match speed {
-        BackgroundSpeed::High => "High (1 s)",
-        BackgroundSpeed::Normal => "Normal (5 s)",
-        BackgroundSpeed::Low => "Low (15 s)",
-        BackgroundSpeed::Off => "Off",
+        BackgroundSpeed::High => tr::background_high(),
+        BackgroundSpeed::Normal => tr::background_normal(),
+        BackgroundSpeed::Low => tr::background_low(),
+        BackgroundSpeed::Off => tr::off(),
     }
 }
 
@@ -1225,6 +1238,7 @@ fn group(title: &'static str, badge: Option<Div>, reset: Option<AnyElement>, con
         .child(
             div()
                 .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
                 .items_center()
                 .gap_2()
                 .px_3p5()
@@ -1256,6 +1270,7 @@ fn body() -> Div {
 fn row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement) -> Div {
     div()
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .flex_wrap()
         .items_center()
         .gap_x_3()
@@ -1265,6 +1280,7 @@ fn row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement
                 .w(px(LABEL_WIDTH))
                 .flex_none()
                 .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
                 .items_center()
                 .gap_1p5()
                 .text_sm()
@@ -1278,6 +1294,7 @@ fn row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement
 fn sub_row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement) -> Div {
     div()
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .flex_wrap()
         .items_center()
         .gap_x_3()
@@ -1287,9 +1304,10 @@ fn sub_row(label: &'static str, tip: Option<&'static str>, control: impl IntoEle
                 .w(px(LABEL_WIDTH))
                 .flex_none()
                 .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
                 .items_center()
                 .gap_1p5()
-                .pl_4()
+                .map(|d| if tr::rtl() { d.pr_4() } else { d.pl_4() })
                 .text_sm()
                 .text_color(rgb(theme::text_muted()))
                 .child(label)
@@ -1343,6 +1361,7 @@ fn expander(
     div()
         .id(id)
         .flex()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
         .items_center()
         .gap_1p5()
         .cursor_pointer()
@@ -1352,6 +1371,8 @@ fn expander(
             svg()
                 .path(if open {
                     CHEVRON_DOWN_ICON
+                } else if tr::rtl() {
+                    CHEVRON_LEFT_ICON
                 } else {
                     CHEVRON_RIGHT_ICON
                 })
@@ -1420,56 +1441,43 @@ pub(crate) enum ServiceAction {
 
 impl ServiceAction {
     /// Does it, blocking; `Ok(None)` when the user declined the UAC prompt.
-    pub(crate) fn run(self) -> anyhow::Result<Option<&'static str>> {
-        let elevated =
-            |mut args: Vec<String>, done: &'static str| -> anyhow::Result<Option<&'static str>> {
-                let program = std::env::current_exe()?
-                    .parent()
-                    .map(|dir| dir.join(service_control::PROGRAM))
-                    .filter(|program| program.exists())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{} is not next to this program", service_control::PROGRAM)
-                    })?;
-                // So that this window can come back to the front when it ends.
-                args.extend(["--return-focus".into(), std::process::id().to_string()]);
-                match elevation::run_elevated(&program, args)? {
-                    None => Ok(None),
-                    Some(0) => Ok(Some(done)),
-                    Some(code) if code == u32::from(service_control::EXIT_OTHER_BUILD) => {
-                        anyhow::bail!(
-                            "{} next to this program is another build of RWPI; build both \
-                             (cargo build --release -p rwpi-app -p rwpi-service)",
-                            service_control::PROGRAM
-                        )
-                    }
-                    Some(code) => anyhow::bail!(
-                        "{} ended with exit code {code}; run it from an administrator terminal \
-                     to see why",
-                        service_control::PROGRAM
-                    ),
+    pub(crate) fn run(self) -> anyhow::Result<Option<Label>> {
+        let elevated = |mut args: Vec<String>, done: Label| -> anyhow::Result<Option<Label>> {
+            let program = std::env::current_exe()?
+                .parent()
+                .map(|dir| dir.join(service_control::PROGRAM))
+                .filter(|program| program.exists())
+                .ok_or_else(|| anyhow::anyhow!(tr::service_missing(service_control::PROGRAM)))?;
+            // So that this window can come back to the front when it ends.
+            args.extend(["--return-focus".into(), std::process::id().to_string()]);
+            match elevation::run_elevated(&program, args)? {
+                None => Ok(None),
+                Some(0) => Ok(Some(done)),
+                Some(code) if code == u32::from(service_control::EXIT_OTHER_BUILD) => {
+                    anyhow::bail!(tr::service_incompatible(service_control::PROGRAM))
                 }
-            };
+                Some(code) => anyhow::bail!(tr::service_exit(code, service_control::PROGRAM)),
+            }
+        };
         match self {
             ServiceAction::Install => elevated(
                 vec!["install".into(), "--build".into(), protocol::BUILD.into()],
-                "The service is installed and running.",
+                tr::service_installed,
             ),
-            ServiceAction::Uninstall => {
-                elevated(vec!["uninstall".into()], "The service is removed.")
-            }
+            ServiceAction::Uninstall => elevated(vec!["uninstall".into()], tr::service_removed),
             ServiceAction::Start => {
                 service_control::start()?;
-                Ok(Some("The service is running."))
+                Ok(Some(tr::the_service_is_running))
             }
             // Only administrators may stop the service: through UAC.
-            ServiceAction::Stop => elevated(vec!["stop".into()], "The service is stopped."),
+            ServiceAction::Stop => elevated(vec!["stop".into()], tr::the_service_is_stopped),
             // Only administrators may write the service's settings: through UAC.
             ServiceAction::CommandLines(on) => elevated(
                 vec!["command-lines".into(), if on { "on" } else { "off" }.into()],
                 if on {
-                    "Command lines go to RWPI without administrator rights too."
+                    tr::command_lines_all
                 } else {
-                    "Command lines go to RWPI running as administrator only."
+                    tr::command_lines_admin
                 },
             ),
         }
@@ -1497,6 +1505,25 @@ mod tests {
         ToolbarPosition, Traces,
     };
     use rwpi_data::model::attribution::Noticeable;
+
+    #[test]
+    fn language_search_matches_names_and_codes() {
+        let matches = |query: &str| {
+            tr::Language::choices()
+                .filter(|language| language.matches(query))
+                .map(tr::Language::key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(matches(" Deutsch "), ["de-DE"]);
+        assert_eq!(matches("GERMAN"), ["de-DE"]);
+        assert_eq!(matches("срп"), ["sr-Cyrl-RS"]);
+        assert_eq!(matches("sr-latn"), ["sr-Latn-RS"]);
+        assert_eq!(matches("中文"), ["zh-Hans-CN", "zh-Hant-TW"]);
+        assert_eq!(matches("Chinese"), ["zh-Hans-CN", "zh-Hant-TW"]);
+        assert_eq!(matches("Follow Windows"), ["system"]);
+        assert!(matches("xyzzy").is_empty());
+        assert_eq!(matches("").len(), tr::Language::choices().count());
+    }
 
     /// Every setting differs from its default, but the detail panel's width,
     /// which the dialog does not show.
@@ -1526,6 +1553,7 @@ mod tests {
             meter_color: MeterColor::Accent,
             figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
+            language: tr::Language::parse("en-US"),
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: None,

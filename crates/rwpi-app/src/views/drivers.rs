@@ -9,6 +9,7 @@
 //! Pool in tags found in several drivers' files, or in none, is charged to no
 //! driver: the footer says how much, and RAM › Pools lists it.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -84,53 +85,31 @@ struct Row {
 impl Col {
     fn label(self) -> &'static str {
         match self {
-            Col::Name => "Name",
-            Col::InRam => "In RAM",
-            Col::Image => "Image in RAM",
-            Col::NonPaged => "Non-paged pool",
-            Col::Paged => "Paged pool",
-            Col::PagedInRam => "Paged in RAM",
-            Col::Tags => "Tags",
-            Col::Size => "Image size",
-            Col::Description => "Description",
-            Col::Company => "Company",
-            Col::Version => "Version",
-            Col::Address => "Address",
-            Col::Path => "Path",
+            Col::Name => tr::name(),
+            Col::InRam => tr::in_ram(),
+            Col::Image => tr::image_in_ram(),
+            Col::NonPaged => tr::non_paged_pool(),
+            Col::Paged => tr::paged_pool(),
+            Col::PagedInRam => tr::paged_in_ram(),
+            Col::Tags => tr::tags(),
+            Col::Size => tr::image_size(),
+            Col::Description => tr::description(),
+            Col::Company => tr::company(),
+            Col::Version => tr::version(),
+            Col::Address => tr::address(),
+            Col::Path => tr::path(),
         }
     }
 
     fn tooltip(self) -> Option<&'static str> {
         Some(match self {
-            Col::InRam => {
-                "RAM the driver certainly holds: its non-paged pool, and as \
-                 administrator its image and the pages of its large paged-pool \
-                 allocations that are in RAM. Small paged allocations share pages \
-                 with others, so whether they are in RAM is not known."
-            }
-            Col::Image => {
-                "Pages of the driver's code and data (its image as loaded) in RAM, \
-                 from the physical page database. Needs administrator rights."
-            }
-            Col::NonPaged => {
-                "Non-paged pool allocated with the tags found only in this driver's \
-                 file. Non-paged pool is always in RAM."
-            }
-            Col::Paged => {
-                "Paged pool allocated with the tags found only in this driver's \
-                 file. Paged pool can be written to the page file: allocated, not \
-                 necessarily in RAM."
-            }
-            Col::PagedInRam => {
-                "Of the paged pool, the pages of its large allocations (a page or \
-                 more) that are in RAM. Small allocations share pages and are not \
-                 counted. Needs administrator rights."
-            }
-            Col::Tags => "Pool tags found only in this driver's file.",
-            Col::Size => {
-                "The image's size as loaded (virtual): code and data, whether in RAM \
-                 or not."
-            }
+            Col::InRam => tr::driver_ram_tip(),
+            Col::Image => tr::driver_image_tip(),
+            Col::NonPaged => tr::driver_nonpaged_tip(),
+            Col::Paged => tr::driver_paged_tip(),
+            Col::PagedInRam => tr::driver_resident_tip(),
+            Col::Tags => tr::driver_tags_tip(),
+            Col::Size => tr::image_size_tip(),
             _ => return None,
         })
     }
@@ -260,10 +239,9 @@ impl ListColumn for Col {
                 .tooltip(tooltip::text(r.driver.path.clone()))
                 .into_any_element(),
             Col::Paged if r.paged_unknown > 0 => cell
-                .tooltip(tooltip::text(format!(
-                    "{} in small allocations or not known to be in RAM",
-                    format_bytes(r.paged_unknown)
-                )))
+                .tooltip(tooltip::text(tr::driver_small_allocations(format_bytes(
+                    r.paged_unknown,
+                ))))
                 .into_any_element(),
             _ => cell.into_any_element(),
         }
@@ -281,61 +259,38 @@ fn summary(
 ) -> Vec<Figure> {
     let listed: Vec<&Row> = table.listed().collect();
     let sum = |f: fn(&Row) -> u64| listed.iter().map(|r| f(r)).sum::<u64>();
-    let of = |bytes: Option<u64>| bytes.map(|b| format!("of {}", format_bytes(b)));
+    let of = |bytes: Option<u64>| bytes.map(|b| tr::of(format_bytes(b)));
     let all = table.all().len();
     let elevated = memory.pages.is_some();
-    let needs = || {
-        format!(
-            "{}. The System view's figure is after \"of\".",
-            memory.pages_missing.as_deref().unwrap_or("Not read")
-        )
-    };
+    let needs = || tr::system_total_tip(memory.pages_missing.as_deref().unwrap_or(tr::not_read()));
     let images = if elevated {
         Figure::new(
-            "Images in RAM",
+            tr::images_in_ram(),
             format_bytes(sum(|r| r.image_resident.unwrap_or(0))),
         )
-        .tip(
-            "Pages of the listed drivers' images in RAM, from the physical page \
-             database, against the System view's Drivers and Kernel code together \
-             (the kernel's own image is counted as Kernel code there).",
-        )
+        .tip(tr::images_total_tip())
     } else {
-        Figure::new("Images in RAM", "–").tip(needs())
+        Figure::new(tr::images_in_ram(), "–").tip(needs())
     };
     let paged_in_ram = if elevated {
         Figure::new(
-            "Paged pool in RAM",
+            tr::paged_pool_in_ram(),
             format_bytes(sum(|r| r.paged_resident.unwrap_or(0))),
         )
-        .tip(
-            "Pages in RAM of the listed drivers' large paged allocations (a page or \
-             more), against the System view's Paged pool (resident). Small \
-             allocations share pages, so whose are in RAM is not known.",
-        )
+        .tip(tr::resident_total_tip())
     } else {
-        Figure::new("Paged pool in RAM", "–").tip(needs())
+        Figure::new(tr::paged_pool_in_ram(), "–").tip(needs())
     };
     vec![
-        Figure::new("Drivers", listed.len().to_string())
-            .of((listed.len() != all).then(|| format!("of {all}"))),
-        Figure::new("In RAM", format_bytes(sum(|r| r.in_ram))).tip(
-            "What the listed drivers certainly hold in RAM: their non-paged pool and, \
-             with administrator rights, their images' pages and their large paged \
-             allocations' pages in RAM.",
-        ),
+        Figure::new(tr::drivers(), listed.len().to_string())
+            .of((listed.len() != all).then(|| tr::of_all(all))),
+        Figure::new(tr::in_ram(), format_bytes(sum(|r| r.in_ram))).tip(tr::driver_ram_total_tip()),
         images.of(of(ram.map(|c| c.driver_resident + c.system_code_resident))),
-        Figure::new("Non-paged pool", format_bytes(sum(|r| r.nonpaged)))
+        Figure::new(tr::non_paged_pool(), format_bytes(sum(|r| r.nonpaged)))
             .of(of(ram.map(|c| c.pool_nonpaged)))
-            .tip(
-                "Non-paged pool of the tags charged to the listed drivers, against the \
-                 System view's Non-paged pool. The rest is in tags not charged to one \
-                 driver (below) and the allocator's own structures.",
-            ),
-        Figure::new("Paged pool", format_bytes(sum(|r| r.paged))).tip(
-            "Paged pool allocated with the tags charged to the listed drivers, in RAM \
-             or in the page file.",
-        ),
+            .tip(tr::driver_nonpaged_total_tip()),
+        Figure::new(tr::paged_pool(), format_bytes(sum(|r| r.paged)))
+            .tip(tr::driver_paged_total_tip()),
         paged_in_ram.of(of(ram.map(|c| c.pool_paged_resident))),
     ]
 }
@@ -345,7 +300,7 @@ fn new_table() -> DriversTable {
     ListTable::new(
         (Col::InRam, true),
         Some((Col::Name, NAME_MIN)),
-        ("Nothing to list.", "No driver matches the filters."),
+        tr::no_driver_matches_the_filters,
     )
 }
 
@@ -416,7 +371,7 @@ pub struct DriversView {
 impl DriversView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = cx.new(|cx| table::state(TableState::new(new_table(), window, cx)));
-        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter()));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 view.query = input.read(cx).value().to_string();
@@ -447,6 +402,14 @@ impl DriversView {
         if self.feed.take(cx) {
             self.show_reading(cx);
         }
+        cx.notify();
+    }
+
+    pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_input.update(cx, |input, cx| {
+            input.set_placeholder(tr::filter(), window, cx);
+        });
+        self.table.update(cx, |table, cx| table.refresh(cx));
         cx.notify();
     }
 
@@ -496,11 +459,7 @@ impl DriversView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(muted(
-                "The loaded drivers with the RAM each certainly holds: its pool \
-                 allocations and, with administrator rights, its image's pages. Sums of \
-                 the drivers listed, of the System view's Kernel & drivers figures.",
-            ))
+            .child(muted(tr::drivers_tip()))
             .child(figures(
                 "drivers-summary",
                 summary(table, memory, ram.as_deref().map(|s| &s.counters)),
@@ -508,18 +467,12 @@ impl DriversView {
     }
 
     fn footer(&self, memory: &KernelMemory) -> Stateful<Div> {
-        let rest = format!(
-            "Not charged to one driver: {} non-paged, {} paged pool in {} tags found in \
-             several drivers' files, only as bytes, or in none (see Pools)",
+        let rest = tr::unattributed_pool(
             format_bytes(self.rest.nonpaged),
             format_bytes(self.rest.paged),
-            self.rest.tags
+            self.rest.tags,
         );
-        let how = "A pool tag is charged to a driver when its file is the only loaded \
-                   driver file that contains the tag's four bytes (as Microsoft suggests \
-                   finding a tag's owner), or, for kernel object types (Thread, Token, \
-                   …), to the kernel. A driver's own tag that also appears by chance in \
-                   another file is not charged to it.";
+        let how = tr::tag_attribution_tip();
         let line = |id: &'static str, text: String| {
             div()
                 .id(id)
@@ -529,12 +482,8 @@ impl DriversView {
                 .child(text)
         };
         let unreadable = memory.unreadable_names();
-        let unreadable = (!unreadable.is_empty()).then(|| {
-            format!(
-                "Driver files that could not be read, so their tags are not found in them: {}",
-                unreadable.join(", ")
-            )
-        });
+        let unreadable =
+            (!unreadable.is_empty()).then(|| tr::unreadable_files(unreadable.join(", ")));
         div()
             .id("drivers-footer")
             .flex_none()
@@ -549,13 +498,7 @@ impl DriversView {
             .text_color(rgb(theme::text_muted()))
             .child(line("drivers-rest", rest).tooltip(tooltip::text(how)))
             .when_some(memory.pages_missing.as_deref(), |d, why| {
-                d.child(line(
-                    "drivers-unelevated",
-                    format!(
-                        "Images in RAM, paged pool in RAM and addresses: {why}. \
-                         Paged pool is allocated, not necessarily in RAM."
-                    ),
-                ))
+                d.child(line("drivers-unelevated", tr::driver_access_note(why)))
             })
             .when_some(unreadable, |d, text| {
                 d.child(line("drivers-unreadable", text.clone()).tooltip(tooltip::text(text)))
@@ -604,10 +547,13 @@ impl Render for DriversView {
                     .gap_2()
                     .text_sm()
                     .text_color(rgb(theme::text_muted()))
-                    .child("Show")
+                    .child(tr::show())
                     .child(choice::buttons(
                         "drivers-show",
-                        [(Show::All, "All"), (Show::ThirdParty, "Not Microsoft")],
+                        [
+                            (Show::All, tr::all()),
+                            (Show::ThirdParty, tr::not_microsoft()),
+                        ],
                         show,
                         cx,
                         |view, show, cx| view.set_show(show, cx),
@@ -642,12 +588,12 @@ impl Render for DriversView {
                 Some(self.footer(memory)),
                 Some(self.header(memory, cx)),
             ),
-            (None, Some(error)) => (
-                message(format!("Cannot read the drivers: {error}")),
+            (None, Some(error)) => (message(tr::drivers_error(error)), None, None),
+            (None, None) => (
+                message(tr::reading_drivers_and_pool_tags().into()),
                 None,
                 None,
             ),
-            (None, None) => (message("Reading drivers and pool tags…".into()), None, None),
         };
         let frame = div()
             .size_full()

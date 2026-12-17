@@ -6,6 +6,7 @@
 //! RAM snapshot taken at the same refresh, so the pages can set their sums
 //! against the System view's Kernel & drivers figures.
 
+use crate::i18n as tr;
 use std::sync::Arc;
 
 use gpui::{div, prelude::*, rgb, App, Context, Div, Entity};
@@ -140,7 +141,7 @@ impl KernelFeed {
             .gap_2()
             .text_xs()
             .text_color(rgb(theme::text_muted()))
-            .children(self.read_at.map(|t| format!("Read {t}")))
+            .children(self.read_at.map(tr::read_at))
             .child(
                 Button::new(id)
                     .outline()
@@ -148,7 +149,11 @@ impl KernelFeed {
                     .icon(Icon::empty().path(REFRESH_ICON))
                     .loading(busy)
                     .loading_icon(Icon::empty().path(REFRESH_ICON))
-                    .tooltip(if busy { "Reading…" } else { "Read again" })
+                    .tooltip(if busy {
+                        tr::reading()
+                    } else {
+                        tr::read_again()
+                    })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let feed = feed(view);
                         if !feed.refreshing {

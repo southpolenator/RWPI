@@ -3,6 +3,7 @@
 //! per application since the user cleared, including processes that started and
 //! exited in between.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Duration;
 
@@ -40,13 +41,6 @@ const USER_COLOR: u32 = theme::SERIES[0];
 fn estimated_color() -> u32 {
     theme::track()
 }
-
-const AVERAGE_TOOLTIP: &str = "Average share of all logical processors' time since the \
-                               clear: processor time used, divided by the time measured \
-                               times the number of logical processors.";
-const STARTED_TOOLTIP: &str = "Processes that started after the clear.";
-const EXITED_TOOLTIP: &str = "Processes that exited after the clear; their processor time \
-                              until they exited is included.";
 
 impl<'a> From<&'a AppTotals> for AppIdentity<'a> {
     fn from(app: &'a AppTotals) -> Self {
@@ -141,15 +135,15 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Cpu, "Avg CPU", COL_SHARE).tip(AVERAGE_TOOLTIP),
-        col(Column::Kernel, "Avg kernel", COL_SHARE),
-        col(Column::CpuTime, "CPU time", COL_TIME),
-        col(Column::Switches, "Switches", COL_COUNT),
-        col(Column::Faults, "Faults", COL_COUNT),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Cpu, tr::avg_cpu(), COL_SHARE).tip(tr::cpu_average_tip()),
+        col(Column::Kernel, tr::avg_kernel(), COL_SHARE),
+        col(Column::CpuTime, tr::cpu_time(), COL_TIME),
+        col(Column::Switches, tr::switches(), COL_COUNT),
+        col(Column::Faults, tr::faults(), COL_COUNT),
         col(Column::Io, "I/O", COL_COUNT),
-        col(Column::Started, "Started", COL_SMALL).tip(STARTED_TOOLTIP),
-        col(Column::Exited, "Exited", COL_SMALL).tip(EXITED_TOOLTIP),
+        col(Column::Started, tr::started(), COL_SMALL).tip(tr::started_tip()),
+        col(Column::Exited, tr::exited(), COL_SMALL).tip(tr::exited_tip()),
     ]
 }
 
@@ -164,10 +158,10 @@ pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsVie
         .gap_2()
         .child(super::choice(
             "period",
-            "Period",
+            tr::period(),
             &[
-                (Period::LastRefresh, "Last refresh"),
-                (Period::SinceClear, "Since clear"),
+                (Period::LastRefresh, tr::last_refresh()),
+                (Period::SinceClear, tr::since_clear()),
             ],
             view.period,
             false,
@@ -179,8 +173,8 @@ pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsVie
                 Button::new("clear")
                     .small()
                     .ghost()
-                    .label("Clear")
-                    .tooltip("Start adding up again from now")
+                    .label(tr::clear())
+                    .tooltip(tr::clear_tip())
                     .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             )
         })
@@ -203,21 +197,16 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Note> {
         .iter()
         .fold((0, 0), |(s, e), app| (s + app.started, e + app.exited));
     let since = rwpi_data::collectors::power::clock_time_of(*since)
-        .map_or_else(|| "the start".to_string(), |at| at.to_string());
+        .map_or_else(|| tr::the_start().to_string(), |at| at.to_string());
     let unseen = if view.elevated {
-        "while the Applications view was hidden"
+        tr::applications_hidden()
     } else {
-        "between two refreshes"
+        tr::between_two_refreshes()
     };
     let length = format_period(p.measured);
     let mut lines = vec![Note::info(
-        format!(
-            "Since {since} ({length}): {} processes, {started} started and {exited} \
-             exited since. The period starts with the app, or at Clear; processes that \
-             started and exited {unseen} are not counted.",
-            p.processes.len(),
-        ),
-        format!("Since {since} ({length})"),
+        tr::period_status(&since, &length, started, exited, unseen, p.processes.len()),
+        tr::period_since(&since, &length),
     )];
     if let (true, Some(traffic)) = (network, traffic) {
         let mut text = String::new();
@@ -225,21 +214,16 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Note> {
         // Counted less than the period, beyond the trace's start-up.
         if traffic.covered + COVERAGE_SLACK < p.measured {
             let covered = format_period(traffic.covered);
-            text.push_str(&format!(
-                "Traffic was counted for {covered} of the period: the trace runs only \
-                 while an Applications page shows it (Settings › Scanning). "
-            ));
-            short = Some(format!("Traffic counted for {covered}"));
+            text.push_str(&tr::traffic_coverage_note(&covered));
+            short = Some(tr::traffic_counted_for_covered(&covered));
         }
         let unattributed = traffic.unattributed;
         if !unattributed.is_empty() {
-            text.push_str(&format!(
-                "{} received and {} sent by processes that started and exited \
-                 unseen are in no application.",
+            text.push_str(&tr::unseen_traffic_amount(
                 format_bytes(unattributed.received),
-                format_bytes(unattributed.sent)
+                format_bytes(unattributed.sent),
             ));
-            short.get_or_insert_with(|| "Some traffic in no application".to_string());
+            short.get_or_insert_with(|| tr::some_traffic_in_no_application().to_string());
         }
         if let Some(short) = short {
             lines.push(Note::info(text, short));
@@ -255,9 +239,9 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     let mut lines = Vec::new();
     lines.extend(self::lines(view, false));
     lines.push(Note::legend(&[
-        ("Kernel", KERNEL_COLOR),
-        ("User mode", USER_COLOR),
-        ("Exited, not split (estimated)", estimated_color()),
+        (tr::kernel(), KERNEL_COLOR),
+        (tr::user_mode(), USER_COLOR),
+        (tr::exited_not_split_estimated(), estimated_color()),
     ]));
     lines
 }
@@ -309,7 +293,7 @@ pub(super) fn row(
     cx: &mut Context<ApplicationsView>,
 ) -> Option<RowCells> {
     let period = period(view)?;
-    let yes = |b: bool| if b { "yes" } else { "" }.to_string();
+    let yes = |b: bool| if b { tr::yes_lower() } else { "" }.to_string();
     Some(match row {
         TableRow::App(app) => {
             let app = period.apps.get(app)?;
@@ -403,18 +387,21 @@ pub(super) fn detail(
             ))
             .child(
                 big_numbers()
-                    .child(big_number("Avg CPU", format_share(period.share(t.time()))))
-                    .child(big_number("CPU time", format_seconds(t.time())))
-                    .child(big_number("Kernel", format_seconds(t.kernel))),
+                    .child(big_number(
+                        tr::avg_cpu(),
+                        format_share(period.share(t.time())),
+                    ))
+                    .child(big_number(tr::cpu_time(), format_seconds(t.time())))
+                    .child(big_number(tr::kernel(), format_seconds(t.kernel))),
             )
-            .child(heading("Kernel and user mode"))
+            .child(heading(tr::kernel_and_user_mode()))
             .child(breakdown_detail(
                 &[
-                    Some(seconds("Kernel", KERNEL_COLOR, t.kernel)),
-                    Some(seconds("User mode", USER_COLOR, t.user)),
+                    Some(seconds(tr::kernel(), KERNEL_COLOR, t.kernel)),
+                    Some(seconds(tr::user_mode(), USER_COLOR, t.user)),
                     (t.estimated > 0.).then(|| {
                         seconds(
-                            "Exited, not split (estimated)",
+                            tr::exited_not_split_estimated(),
                             estimated_color(),
                             t.estimated,
                         )
@@ -425,36 +412,31 @@ pub(super) fn detail(
                 .collect::<Vec<_>>(),
                 t.time(),
             ))
-            .child(heading("What the kernel did for it"))
-            .child(kv("Context switches", count(t.context_switches)))
+            .child(heading(tr::kernel_work_period()))
+            .child(kv(tr::context_switches(), count(t.context_switches)))
             .child(kv(
-                "Page faults",
-                format!("{} ({} hard)", count(t.page_faults), count(t.hard_faults)),
+                tr::page_faults(),
+                tr::hard(count(t.page_faults), count(t.hard_faults)),
             ))
-            .child(kv("I/O operations", count(t.io())))
-            .child(muted(format!(
-                "Reads {}, writes {}, other {} (device and file controls).",
+            .child(kv(tr::i_o_operations(), count(t.io())))
+            .child(muted(tr::period_io_breakdown(
                 count(t.reads),
                 count(t.writes),
                 count(t.other_io),
             )))
             .child(kv(
-                "Processes",
-                format!(
-                    "{} seen, {} started, {} exited",
-                    app.processes.len(),
-                    app.started,
-                    app.exited
-                ),
+                tr::processes(),
+                tr::seen_started_exited(app.processes.len(), app.started, app.exited),
             ))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["CPU time", "Kernel", "Switches"]))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::cpu_time(), tr::kernel(), tr::switches()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(muted(
-                "Threads are shown for the last refresh: Period › Last refresh.",
-            )),
+            .child(muted(tr::threads_interval_note())),
     )
 }

@@ -1,6 +1,5 @@
 [package]
 name = "rwpi-app"
-build = "../windows-resources/build.rs"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.100"

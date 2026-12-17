@@ -1,6 +1,7 @@
 //! Memory page: private memory plus a share of shared pages, broken down by how
 //! pages are shared or by what they contain.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, px, Context, Div, FontWeight};
@@ -28,37 +29,6 @@ const DETAIL_MODULES: usize = 10;
 const COL_BYTES: f32 = 88.;
 const COL_SHARED: f32 = 104.;
 const COL_COMMIT: f32 = 116.;
-
-pub(super) const FREED_TOOLTIP: &str = "Freed if closed: memory released when every \
-                                        process of the application exits (private pages, \
-                                        pages no other application uses, and GPU and NPU \
-                                        memory in no working set). * marks values that \
-                                        could be noticeably off because the sharers of \
-                                        some shared memory are inferred, or some GPU or \
-                                        NPU memory may be counted already (thresholds in \
-                                        Settings). For a process: memory released if only \
-                                        it exits.";
-
-const DEVICE_TOOLTIP: &str = "RAM held for the application's GPU or NPU work \
-                              (textures, models, buffers), as the graphics kernel \
-                              reports it (as administrator: shared allocations split \
-                              between their users). Part of it is mapped into its \
-                              processes and is in their shared memory; the part that \
-                              cannot be is added to Freed and Total.";
-
-const DEVICE_UNMAPPED: &str = "GPU & NPU, in no working set";
-
-const SHARED_WITH_OTHERS: &str = "Shared with other apps";
-const SHARED_WITHIN_APP: &str = "Shared within the app";
-
-/// Explains the "*" mark on uncertain values.
-const UNCERTAIN_NOTE: &str = "* Could be noticeably off (thresholds in Settings): it \
-                              includes shared memory (sections without a file) whose \
-                              sharers Windows does not name; they are inferred by matching \
-                              views of the same size (and contents, see Settings) in \
-                              other processes. Or it includes GPU or NPU memory, of which only \
-                              the part that cannot be in the working sets is counted, so \
-                              more of it may be outside them.";
 
 /// What the usage bars show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,23 +106,24 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 /// ("GPU & NPU", "NPU").
 pub(super) fn columns(mode: SharedMode, device: Option<&'static str>) -> Vec<ColumnSpec> {
     let mut columns = vec![
-        super::col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        super::col(Column::Freed, "Freed", COL_BYTES).tip(FREED_TOOLTIP),
-        super::col(Column::Private, "Private", COL_BYTES),
+        super::col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        super::col(Column::Freed, tr::freed(), COL_BYTES).tip(tr::freed_tip()),
+        super::col(Column::Private, tr::private(), COL_BYTES),
         super::col(
             Column::Shared,
             match mode {
-                SharedMode::Fair => "Shared (fair)",
-                SharedMode::Full => "Shared (full)",
+                SharedMode::Fair => tr::shared_fair(),
+                SharedMode::Full => tr::shared_full(),
             },
             COL_SHARED,
         ),
-        super::col(Column::Total, "Total", COL_BYTES),
+        super::col(Column::Total, tr::total(), COL_BYTES),
     ];
     if let Some(label) = device {
-        columns.push(super::col(Column::DeviceMemory, label, COL_BYTES).tip(DEVICE_TOOLTIP));
+        columns
+            .push(super::col(Column::DeviceMemory, label, COL_BYTES).tip(tr::device_memory_tip()));
     }
-    columns.push(super::col(Column::Commit, "Private commit", COL_COMMIT));
+    columns.push(super::col(Column::Commit, tr::private_commit(), COL_COMMIT));
     columns
 }
 
@@ -165,10 +136,10 @@ pub(super) fn controls(
     [
         super::choice(
             "mode",
-            "Shared pages",
+            tr::shared_pages(),
             &[
-                (SharedMode::Fair, "Split fairly"),
-                (SharedMode::Full, "Charge fully"),
+                (SharedMode::Fair, tr::split_fairly()),
+                (SharedMode::Full, tr::charge_fully()),
             ],
             view.mode,
             compact,
@@ -180,10 +151,10 @@ pub(super) fn controls(
         ),
         super::choice(
             "breakdown",
-            "Bars",
+            tr::bars(),
             &[
-                (Breakdown::Sharing, "By sharing"),
-                (Breakdown::Content, "By content"),
+                (Breakdown::Sharing, tr::by_sharing()),
+                (Breakdown::Content, tr::by_content()),
             ],
             view.breakdown,
             compact,
@@ -204,9 +175,7 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let a = &memory.attribution;
     let count = |kind: AppKind| a.apps.iter().filter(|app| app.kind == kind).count();
     let summary = Note::info(
-        format!(
-            "{} apps · {} services · {} Windows · {} kernel · {} processes · {} mapped \
-             files · scanned in {} ms ({} unchanged processes reused)",
+        tr::memory_counts((
             count(AppKind::Application),
             count(AppKind::Service),
             count(AppKind::Windows),
@@ -216,12 +185,8 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
             a.modules.iter().filter(|m| m.processes > 0).count(),
             a.scan_duration.as_millis(),
             a.reused_processes,
-        ),
-        format!(
-            "{} processes, scanned in {} ms",
-            a.processes.len(),
-            a.scan_duration.as_millis()
-        ),
+        )),
+        tr::processes_scanned_in_ms(a.processes.len(), a.scan_duration.as_millis()),
     );
     let mut lines = vec![summary];
     if a.inaccessible_processes > 0 {
@@ -355,7 +320,7 @@ struct Segment {
 fn segment_styles(breakdown: Breakdown, npu: bool) -> Vec<(&'static str, u32)> {
     segments(&MemoryUse::default(), SharedMode::Fair, breakdown)
         .into_iter()
-        .filter(|s| npu || s.label != DEVICE_UNMAPPED)
+        .filter(|s| npu || s.label != tr::device_unmapped())
         .map(|s| (s.label, s.color))
         .collect()
 }
@@ -376,26 +341,26 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
     match breakdown {
         Breakdown::Sharing => vec![
             Segment {
-                label: SHARED_WITH_OTHERS,
+                label: tr::shared_with_other_apps(),
                 color: s[2],
                 bytes: usage.shared_with_other_apps.get(mode),
                 marked: false,
             },
             Segment {
-                label: "Shared, sharers unknown",
+                label: tr::shared_sharers_unknown(),
                 color: theme::track(),
                 bytes: usage.shared_unknown.get(mode),
                 marked: false,
             },
             Segment {
-                label: SHARED_WITHIN_APP,
+                label: tr::shared_within_the_app(),
                 color: s[1],
                 bytes: usage.shared_within_app.get(mode),
                 marked: false,
             },
             device_segment(usage),
             Segment {
-                label: "Private",
+                label: tr::private(),
                 color: s[0],
                 bytes: usage.private_total(),
                 marked: false,
@@ -412,14 +377,14 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
             // other colours differ from it. Order validated for colour-blind
             // separation of neighbouring segments.
             vec![
-                kind(PageKind::Code, "Code (EXE/DLL)", s[5]),
-                kind(PageKind::ImageData, "EXE/DLL data", s[6]),
-                kind(PageKind::Mapped, "Mapped files & shared memory", s[3]),
-                kind(PageKind::Jit, "JIT code", s[4]),
-                kind(PageKind::PrivateData, "Private data (heap, stacks)", s[0]),
+                kind(PageKind::Code, tr::code_exe_dll(), s[5]),
+                kind(PageKind::ImageData, tr::exe_dll_data(), s[6]),
+                kind(PageKind::Mapped, tr::mapped_files_shared_memory(), s[3]),
+                kind(PageKind::Jit, tr::jit_code(), s[4]),
+                kind(PageKind::PrivateData, tr::private_data_heap_stacks(), s[0]),
                 Segment {
                     // Unreadable processes, or classification off in Settings.
-                    label: "Private, not classified",
+                    label: tr::private_not_classified(),
                     color: theme::track(),
                     bytes: usage.private_unclassified,
                     marked: false,
@@ -434,7 +399,7 @@ fn segments(usage: &MemoryUse, mode: SharedMode, breakdown: Breakdown) -> Vec<Se
 /// scan.
 fn device_segment(usage: &MemoryUse) -> Segment {
     Segment {
-        label: DEVICE_UNMAPPED,
+        label: tr::device_unmapped(),
         color: theme::GRAPHICS_MEMORY,
         bytes: usage.device_unmapped,
         marked: false,
@@ -506,7 +471,7 @@ pub(super) fn detail(
     // Inferred sharers end up in one of these two; the usage does not say which.
     let inferred = app.usage.sharers_inferred.get(mode);
     for s in &mut sharing_segments {
-        if [SHARED_WITH_OTHERS, SHARED_WITHIN_APP].contains(&s.label) {
+        if [tr::shared_with_other_apps(), tr::shared_within_the_app()].contains(&s.label) {
             s.marked = marks.is_some_and(|m| m.uncertain(inferred.min(s.bytes), s.bytes));
         }
     }
@@ -523,19 +488,17 @@ pub(super) fn detail(
                 &app.services,
             ))
             .when(app.inaccessible_processes > 0, |d| {
-                d.child(muted(format!(
-                    "{} of its processes could not be read; their shared pages are \
-                     not included.",
-                    app.inaccessible_processes
+                d.child(muted(tr::unreadable_app_processes(
+                    app.inaccessible_processes,
                 )))
             })
             .child(
                 big_numbers()
-                    .child(big_number("Freed if closed", freed(app, marks)))
+                    .child(big_number(tr::freed_if_closed(), freed(app, marks)))
                     .child(big_number(
                         match mode {
-                            SharedMode::Fair => "Total (fair)",
-                            SharedMode::Full => "Total (full)",
+                            SharedMode::Fair => tr::total_fair(),
+                            SharedMode::Full => tr::total_full(),
                         },
                         uncertain(
                             at_least(total, limited),
@@ -543,35 +506,31 @@ pub(super) fn detail(
                         ),
                     )),
             )
-            .child(heading("By sharing"))
+            .child(heading(tr::by_sharing()))
             .child(segments_detail(&sharing_segments, total))
-            .when(uncertain_values, |d| d.child(muted(UNCERTAIN_NOTE)))
+            .when(uncertain_values, |d| d.child(muted(tr::uncertain_note())))
             .when(app.usage.device > 0, |d| {
-                d.child(kv("GPU & NPU memory", format_bytes(app.usage.device)))
-                    .child(muted(format!(
-                        "RAM held for the application's GPU or NPU work. The part mapped \
-                         into its processes is in their shared memory above; the rest, at \
-                         least {}, is held for the device only, which the scan cannot see, \
-                         and is added to the totals.",
-                        format_bytes(app.usage.device_unmapped)
-                    )))
+                d.child(kv(tr::gpu_npu_memory(), format_bytes(app.usage.device)))
+                    .child(muted(tr::device_memory_note(format_bytes(
+                        app.usage.device_unmapped,
+                    ))))
             })
-            .child(heading("By content"))
+            .child(heading(tr::by_content()))
             .child(segments_detail(
                 &segments(&app.usage, mode, Breakdown::Content),
                 total,
             ))
-            .child(heading("Private commit"))
+            .child(heading(tr::private_commit()))
             .child(segments_detail(
                 &[
                     Segment {
-                        label: "In RAM (private working set)",
+                        label: tr::in_ram_private_working_set(),
                         color: theme::SERIES[0],
                         bytes: app.usage.private_total(),
                         marked: false,
                     },
                     Segment {
-                        label: "Not in working set",
+                        label: tr::not_in_working_set(),
                         color: theme::track(),
                         bytes: app.commit_not_resident(),
                         marked: false,
@@ -580,24 +539,23 @@ pub(super) fn detail(
                 // Not `private_commit`: the working set can briefly exceed it.
                 app.usage.private_total() + app.commit_not_resident(),
             ))
-            .child(muted(
-                "Memory promised to the app. The part not in its working set was never \
-                 touched, was trimmed to standby, compressed, or written to the page file; \
-                 Windows does not report the split. See the RAM view for page file use.",
+            .child(muted(tr::commit_tip()))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::private(), tr::shared(), tr::total()],
             ))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["Private", "Shared", "Total"]))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(heading("Biggest mapped files"))
-            .child(small_header("File", ["Resident", "Procs", "App share"]))
+            .child(heading(tr::biggest_mapped_files()))
+            .child(small_header(
+                tr::file(),
+                [tr::resident(), tr::procs(), tr::app_share()],
+            ))
             .children(module_rows)
-            .child(muted(
-                "Resident: pages of the file in RAM (counted once). Procs: processes \
-                 using it. App share: this app's fair share of those pages.",
-            )),
+            .child(muted(tr::resident_note())),
     )
 }
 
@@ -657,8 +615,8 @@ mod tests {
                     .map(|(label, _)| label)
                     .collect()
             };
-            assert!(!labels(false).contains(&DEVICE_UNMAPPED));
-            assert!(labels(true).contains(&DEVICE_UNMAPPED));
+            assert!(!labels(false).contains(&tr::device_unmapped()));
+            assert!(labels(true).contains(&tr::device_unmapped()));
         }
         let has = |npu: bool| {
             columns(SharedMode::Fair, npu.then_some("NPU"))

@@ -2,6 +2,7 @@
 //! own chart (as the CPU view shows logical processors), the memory it holds,
 //! sensors where the driver reports them, and its description.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -145,14 +146,14 @@ impl Render for GpuView {
             interval: data.interval(),
         };
         let content = if frame.gpus.is_empty() {
-            muted("This computer has no GPU that Windows reports.").into_any_element()
+            muted(tr::this_computer_has_no_gpu()).into_any_element()
         } else if frame.history.points().is_empty() {
-            muted("Collecting GPU data…").into_any_element()
+            muted(tr::collecting_gpu_data()).into_any_element()
         } else {
             let several = frame.gpus.len() > 1;
             let mut panels = Vec::new();
             for gpu in frame.gpus.iter() {
-                let names = gpu.engine_names();
+                let names = tr::engine_names(gpu);
                 panels.push(utilization_panel(self, &frame, gpu, &names, several, cx));
                 panels.push(engines_panel(self, &frame, gpu, &names, several, cx));
                 panels.push(memory_panel(self, &frame, gpu, several, cx));
@@ -303,7 +304,7 @@ fn busiest_entry(u: &GpuUse, names: &[String]) -> Div {
         ),
         _ => percent(0.),
     };
-    legend_entry("Busiest engine", Some(swatch(UTILIZATION_COLOR)), value)
+    legend_entry(tr::busiest_engine(), Some(swatch(UTILIZATION_COLOR)), value)
 }
 
 /// The sensors a driver reports, as key figures; none for most integrated GPUs.
@@ -311,11 +312,12 @@ fn sensor_stats(u: &GpuUse) -> Vec<Div> {
     let s = u.sensors;
     [
         s.temperature
-            .map(|c| stat("Temperature", format_temperature(c))),
-        s.power.map(|p| stat("Power", format!("{p:.0}% of limit"))),
-        s.fan_rpm.map(|rpm| stat("Fan", format!("{rpm} rpm"))),
+            .map(|c| stat(tr::temperature(), format_temperature(c))),
+        s.power
+            .map(|p| stat(tr::power(), tr::power_limit_percent(p))),
+        s.fan_rpm.map(|rpm| stat(tr::fan(), tr::fan_rpm(rpm))),
         s.memory_frequency
-            .map(|hz| stat("Memory clock", format_frequency(hz))),
+            .map(|hz| stat(tr::memory_clock(), format_frequency(hz))),
     ]
     .into_iter()
     .flatten()
@@ -339,20 +341,21 @@ fn utilization_panel(
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Utilization", percent(latest.busiest())))
-        .children(
-            busiest
-                .filter(|(_, load)| *load > 0.)
-                .map(|(i, _)| stat("Busiest engine", names.get(i).cloned().unwrap_or_default())),
-        )
+        .child(stat(tr::utilization(), percent(latest.busiest())))
+        .children(busiest.filter(|(_, load)| *load > 0.).map(|(i, _)| {
+            stat(
+                tr::busiest_engine(),
+                names.get(i).cloned().unwrap_or_default(),
+            )
+        }))
         .child(stat(
-            "Memory in use",
+            tr::memory_in_use(),
             format_bytes(latest.dedicated + latest.shared),
         ))
         .children(sensor_stats(&latest));
     let Some(newest) = frame.history.points().last() else {
         return panel()
-            .child(heading(title("Utilization", gpu, several)))
+            .child(heading(title(tr::utilization(), gpu, several)))
             .child(stats);
     };
     let chart_id = Chart::Utilization(gpu.id);
@@ -391,7 +394,7 @@ fn utilization_panel(
         });
     panel()
         .child(header(
-            title("Utilization", gpu, several),
+            title(tr::utilization(), gpu, several),
             vec![busiest_entry(&latest, names)],
         ))
         .child(stats)
@@ -399,11 +402,7 @@ fn utilization_panel(
             y_labels(|f| percent((f * 100.) as f32)),
             chart,
         ))
-        .child(muted(
-            "Utilization is the busiest engine's share of the time, as Task Manager shows \
-             it: the engines run different kinds of work at once, so an average over \
-             them would mean little. Each engine has its own chart below.",
-        ))
+        .child(muted(tr::gpu_usage_note()))
 }
 
 /// One tile per engine with its utilization over the last minutes (0–100 %), as
@@ -457,7 +456,7 @@ fn engines_panel(
                         .and_then(|u| u.engines.get(i).copied())
                         .unwrap_or(0.);
                     let entries = vec![legend_entry(
-                        "Utilization",
+                        tr::utilization(),
                         Some(swatch(UTILIZATION_COLOR)),
                         percent(load),
                     )];
@@ -468,11 +467,11 @@ fn engines_panel(
                     ))
                 });
             let load = current.engines.get(i).copied().unwrap_or(0.);
-            engine_tile(id, i, &name, engine.kind.label(), load, chart)
+            engine_tile(id, i, &name, tr::engine_kind(engine.kind), load, chart)
         })
         .collect();
     panel()
-        .child(heading(title("Engines", gpu, several)))
+        .child(heading(title(tr::engines(), gpu, several)))
         .child(div().flex().flex_wrap().gap_2().children(tiles))
 }
 
@@ -485,7 +484,7 @@ fn engine_tile(
     chart: Stateful<Div>,
 ) -> Div {
     let id = (gpu as usize) << 8 | index;
-    let details = format!("{name}: {kind} engine, node {index}");
+    let details = tr::engine_node(name, kind, index);
     div()
         .w(px(TILE_WIDTH))
         .flex()
@@ -521,13 +520,13 @@ fn engine_tile(
 /// Dedicated and shared memory of a point, as stacked (shared on top).
 fn memory_entries(u: &GpuUse, dedicated: bool) -> Vec<Div> {
     let mut entries = vec![legend_entry(
-        "Shared",
+        tr::shared(),
         Some(swatch(SHARED_COLOR)),
         format_bytes(u.shared),
     )];
     if dedicated {
         entries.push(legend_entry(
-            "Dedicated",
+            tr::dedicated(),
             Some(swatch(DEDICATED_COLOR)),
             format_bytes(u.dedicated),
         ));
@@ -550,7 +549,7 @@ fn memory_panel(
     let has_dedicated = !gpu.integrated && gpu.dedicated_memory > 0;
     let of = |used: u64, size: u64| {
         if size > 0 {
-            format!("{} of {}", format_bytes(used), format_bytes(size))
+            tr::part_of_total(format_bytes(used), format_bytes(size))
         } else {
             format_bytes(used)
         }
@@ -562,14 +561,17 @@ fn memory_panel(
         .gap_y_3()
         .when(has_dedicated, |d| {
             d.child(stat(
-                "Dedicated memory",
+                tr::dedicated_memory(),
                 of(latest.dedicated, gpu.dedicated_memory),
             ))
         })
-        .child(stat("Shared memory", of(latest.shared, gpu.shared_memory)));
+        .child(stat(
+            tr::shared_memory(),
+            of(latest.shared, gpu.shared_memory),
+        ));
     let Some(newest) = frame.history.points().last() else {
         return panel()
-            .child(heading(title("Memory", gpu, several)))
+            .child(heading(title(tr::memory(), gpu, several)))
             .child(stats);
     };
     let chart_id = Chart::Memory(gpu.id);
@@ -617,7 +619,7 @@ fn memory_panel(
         });
     panel()
         .child(header(
-            title("Memory", gpu, several),
+            title(tr::memory(), gpu, several),
             memory_entries(&latest, has_dedicated),
         ))
         .child(stats)
@@ -631,40 +633,40 @@ fn memory_panel(
 fn details_panel(frame: &Frame) -> Div {
     panel()
         .child(heading(if frame.gpus.len() > 1 {
-            "GPU details"
+            tr::gpu_details()
         } else {
             "GPU"
         }))
         .children(frame.gpus.iter().enumerate().map(|(i, gpu)| {
             let mut items = vec![
                 detail(
-                    "Type",
+                    tr::device_type(),
                     if gpu.integrated {
-                        "Integrated (shares the system's RAM)"
+                        tr::integrated_shares_the_systems_ram()
                     } else {
-                        "Discrete"
+                        tr::discrete()
                     },
                 ),
-                detail("Engines", gpu.engines.len().to_string()),
+                detail(tr::engines(), gpu.engines.len().to_string()),
             ];
             if gpu.dedicated_memory > 0 {
                 items.push(detail(
                     if gpu.integrated {
-                        "Reserved by the firmware"
+                        tr::reserved_by_the_firmware()
                     } else {
-                        "Dedicated memory"
+                        tr::dedicated_memory()
                     },
                     format_bytes(gpu.dedicated_memory),
                 ));
             }
             if gpu.shared_memory > 0 {
                 items.push(detail(
-                    "Shared system memory",
+                    tr::shared_system_memory(),
                     format_bytes(gpu.shared_memory),
                 ));
             }
             if let Some(version) = &gpu.driver_version {
-                items.push(detail("Driver version", version.clone()));
+                items.push(detail(tr::driver_version(), version.clone()));
             }
             div()
                 .flex()
@@ -681,10 +683,5 @@ fn details_panel(frame: &Frame) -> Div {
                         .children(items),
                 )
         }))
-        .child(muted(
-            "Shared memory is system RAM the GPU's work holds (the RAM view counts it \
-             under GPU & NPU); \"Shared system memory\" is how much of it Windows lets \
-             the GPU use. Temperature, power and fan are shown where the driver reports \
-             them. See Applications › GPU for what each application uses.",
-        ))
+        .child(muted(tr::gpu_memory_note()))
 }

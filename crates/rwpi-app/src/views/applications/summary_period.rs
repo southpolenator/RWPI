@@ -3,6 +3,7 @@
 //! a state, not a use over time), CPU as the average over the period and,
 //! elevated, the data received and sent since the clear.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, Context, Div, FontWeight};
@@ -30,12 +31,6 @@ use crate::{
     components::widgets::{heading, muted},
     settings::Settings,
 };
-
-const AVERAGE_TOOLTIP: &str = "Average processor use since the clear, user mode and \
-                               kernel together: processor time used, divided by the \
-                               time measured.";
-const DATA_TOOLTIP: &str = "Data received and sent since the clear, TCP and UDP, \
-                            loopback included.";
 
 /// The process instance a period row describes.
 pub(super) fn instance(p: &ProcessTotals) -> ProcessId {
@@ -225,27 +220,27 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 /// Header of the average CPU: in cores the unit is named once.
 fn average_label(view: &ApplicationsView) -> &'static str {
     match view.values {
-        Values::Percent => "Avg CPU",
-        Values::Exact => "Avg CPU (cores)",
+        Values::Percent => tr::avg_cpu(),
+        Values::Exact => tr::avg_cpu_cores(),
     }
 }
 
 pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Freed, "RAM", COL_RAM).tip(super::memory::FREED_TOOLTIP),
-        col(Column::Cpu, average_label(view), COL_CPU).tip(AVERAGE_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Freed, "RAM", COL_RAM).tip(tr::freed_tip()),
+        col(Column::Cpu, average_label(view), COL_CPU).tip(tr::summary_cpu_average_tip()),
     ];
     if network(view).is_some() {
-        columns.push(col(Column::Network, "Data", COL_NETWORK).tip(DATA_TOOLTIP));
+        columns.push(col(Column::Network, tr::data(), COL_NETWORK).tip(tr::period_traffic_tip()));
     }
     columns.push(disk_column(disk(view).is_some(), COL_DISK));
     if gpu(view).is_some() {
-        columns.push(col(Column::Gpu, "Avg GPU", COL_GPU).tip(super::gpu_period::AVERAGE_TOOLTIP));
+        columns.push(col(Column::Gpu, tr::avg_gpu(), COL_GPU).tip(tr::gpu_average_tip()));
     }
     if npu(view).is_some() {
-        columns.push(col(Column::Npu, "Avg NPU", COL_NPU).tip(super::npu_period::AVERAGE_TOOLTIP));
+        columns.push(col(Column::Npu, tr::avg_npu(), COL_NPU).tip(tr::npu_average_tip()));
     }
     columns
 }
@@ -254,16 +249,15 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let mut lines = Vec::new();
     lines.extend(super::period::lines(view, network(view).is_some()));
     lines.push(Note::info(
-        format!(
-            "RAM: freed if closed, from the latest scan (\"{UNKNOWN}\": exited, or \
-             started since the scan). CPU: the average over the period.{}",
+        tr::period_ram_note(
+            UNKNOWN,
             if network(view).is_some() {
-                " Data: received and sent since the clear."
+                tr::period_data_note()
             } else {
                 ""
-            }
+            },
         ),
-        "CPU averaged over the period",
+        tr::cpu_averaged_over_the_period(),
     ));
     lines.extend(super::summary::network_note(view));
     if let Some(memory) = view
@@ -414,7 +408,7 @@ pub(super) fn detail(
     let fact = |label, value, page| Fact { label, value, page };
     let mut lines = vec![
         fact(
-            "RAM freed if closed",
+            tr::ram_freed_if_closed(),
             ram_of_app(memory, &app.key, app.ended(), marks, units),
             Page::Memory,
         ),
@@ -424,7 +418,7 @@ pub(super) fn detail(
             Page::Cpu,
         ),
         fact(
-            "Data",
+            tr::data(),
             network.map_or_else(
                 || UNKNOWN.to_string(),
                 |n| format_bytes(total(traffic_of(period, n, &app.processes))),
@@ -433,9 +427,9 @@ pub(super) fn detail(
         ),
         fact(
             if disk(view).is_some() {
-                "Disk"
+                tr::disk()
             } else {
-                "File I/O"
+                tr::file_i_o()
             },
             format_bytes(io_bytes(period, disk(view), &app.processes)),
             Page::Disk,
@@ -449,7 +443,7 @@ pub(super) fn detail(
                 format_share(super::gpu_period::average(period, &busy))
             },
         );
-        lines.push(fact("Avg GPU", value, Page::Gpu));
+        lines.push(fact(tr::avg_gpu(), value, Page::Gpu));
     }
     if view.present.npu {
         let value = npu(view).map_or_else(
@@ -459,9 +453,9 @@ pub(super) fn detail(
                 format_share(n.share(busy, period.measured))
             },
         );
-        lines.push(fact("Avg NPU", value, Page::Npu));
+        lines.push(fact(tr::avg_npu(), value, Page::Npu));
     }
-    lines.push(fact("Power", UNKNOWN.to_string(), Page::Power));
+    lines.push(fact(tr::power(), UNKNOWN.to_string(), Page::Power));
     Some(
         crate::components::widgets::panel()
             .child(app_header(
@@ -472,28 +466,25 @@ pub(super) fn detail(
                 &app.services,
             ))
             .child(facts(lines, cx))
-            .child(heading("Processes"))
+            .child(heading(tr::processes()))
             .child(small_header(
-                "Process",
+                tr::process(),
                 [
                     "RAM",
                     average_label(view),
                     if network.is_some() {
-                        "Data"
+                        tr::data()
                     } else {
-                        "Avg kernel"
+                        tr::avg_kernel()
                     },
                 ],
             ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
             .when(app.kind == AppKind::Kernel, |d| {
-                d.child(muted(
-                    "The kernel's own memory (pools, drivers, file cache) is in no \
-                     process; see the RAM view.",
-                ))
+                d.child(muted(tr::kernel_memory_note()))
             }),
     )
 }

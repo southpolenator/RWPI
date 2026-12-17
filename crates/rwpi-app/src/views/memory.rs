@@ -1,5 +1,6 @@
 //! System memory view: where physical RAM goes, grouped into in use, cache and free.
 
+use crate::i18n as tr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -176,51 +177,51 @@ fn groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
 fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
     let s = theme::SERIES;
     let store_holds = match c.compression_in_ram() {
-        Some(in_ram) => format!("holds ≈{}", format_bytes(in_ram.data)),
-        None => "compressed pages in RAM".into(),
+        Some(in_ram) => tr::holds(format_bytes(in_ram.data)),
+        None => tr::compressed_pages_in_ram().into(),
     };
     [
         Group {
-            label: "In use",
-            description: "held by programs and Windows",
+            label: tr::in_use(),
+            description: tr::held_by_programs_and_windows(),
             categories: vec![
                 Category {
-                    label: "Processes (private)",
-                    description: "pages only one process uses".into(),
+                    label: tr::processes_private(),
+                    description: tr::pages_only_one_process_uses().into(),
                     color: s[0],
                     bytes: b.process_private,
                     kind: Kind::Processes,
                 },
                 Category {
-                    label: "Shared & other",
-                    description: "DLLs, mapped files, page tables, driver-locked".into(),
+                    label: tr::shared_other(),
+                    description: tr::shared_caption().into(),
                     color: s[1],
                     bytes: b.shared_and_other,
                     kind: Kind::Shared,
                 },
                 Category {
                     label: "GPU & NPU",
-                    description: "memory GPUs and NPUs hold for their work".into(),
+                    description: tr::device_memory_caption().into(),
                     color: theme::GRAPHICS_MEMORY,
                     bytes: b.graphics,
                     kind: Kind::Graphics,
                 },
                 Category {
-                    label: "Kernel & drivers",
-                    description: "pools, drivers, kernel processes".into(),
+                    label: tr::kernel_drivers(),
+                    description: tr::pools_drivers_kernel_processes().into(),
                     color: s[2],
                     bytes: b.kernel,
                     kind: Kind::Kernel,
                 },
                 Category {
-                    label: "System file cache",
-                    description: "file data in the system working set".into(),
+                    label: tr::system_file_cache(),
+                    description: tr::file_cache_caption().into(),
                     color: s[6],
                     bytes: b.system_cache,
                     kind: Kind::SystemCache,
                 },
                 Category {
-                    label: "Compression store",
+                    label: tr::compression_store(),
                     description: store_holds,
                     color: s[3],
                     bytes: b.compression_store,
@@ -229,19 +230,19 @@ fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
             ],
         },
         Group {
-            label: "Cache",
-            description: "file and page data kept in RAM",
+            label: tr::cache(),
+            description: tr::cache_caption(),
             categories: vec![
                 Category {
-                    label: "Modified",
-                    description: "changed pages waiting to be saved".into(),
+                    label: tr::modified(),
+                    description: tr::modified_caption().into(),
                     color: s[4],
                     bytes: b.modified,
                     kind: Kind::Modified,
                 },
                 Category {
-                    label: "Standby",
-                    description: "reusable at once".into(),
+                    label: tr::standby(),
+                    description: tr::reusable_at_once().into(),
                     color: s[5],
                     bytes: b.standby,
                     kind: Kind::Standby,
@@ -249,11 +250,11 @@ fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
             ],
         },
         Group {
-            label: "Free",
+            label: tr::free(),
             description: "",
             categories: vec![Category {
-                label: "Free & zeroed",
-                description: "unused pages".into(),
+                label: tr::free_zeroed(),
+                description: tr::unused_pages().into(),
                 color: theme::track(),
                 bytes: b.free,
                 kind: Kind::Free,
@@ -292,7 +293,7 @@ impl Render for MemoryView {
             }
             None => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("Collecting memory data…")
+                .child(tr::collecting_memory_data())
                 .into_any_element(),
         };
         scroll_y(
@@ -364,9 +365,9 @@ impl Picker {
     fn read_exact(&self) -> Stateful<Div> {
         let view = self.view.clone();
         let label = if self.exact.latest.is_some() {
-            "Read again"
+            tr::read_again()
         } else {
-            "Read exact figures"
+            tr::read_exact_figures()
         };
         div()
             .id("memory-read-exact")
@@ -394,7 +395,7 @@ impl Picker {
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |_, cx| cx.emit(OpenPools));
             })
-            .child("Pools ›")
+            .child(tr::open_pools())
     }
 
     /// The link to RAM › Drivers, which lists the loaded drivers.
@@ -409,7 +410,7 @@ impl Picker {
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |_, cx| cx.emit(OpenDrivers));
             })
-            .child("Drivers ›")
+            .child(tr::open_drivers())
     }
 
     fn is_selected(&self, kind: Kind) -> bool {
@@ -433,13 +434,13 @@ impl Picker {
 fn chart_bands(p: &MemoryUsePoint) -> [(&'static str, Option<u32>, u64); 4] {
     [
         (
-            "Hardware reserved",
+            tr::hardware_reserved(),
             Some(theme::chrome()),
             p.hardware_reserved,
         ),
-        ("In use", Some(theme::SERIES[0]), p.in_use),
-        ("Cache", Some(theme::track()), p.cache),
-        ("Free", None, p.free),
+        (tr::in_use(), Some(theme::SERIES[0]), p.in_use),
+        (tr::cache(), Some(theme::track()), p.cache),
+        (tr::free(), None, p.free),
     ]
 }
 
@@ -477,7 +478,7 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
     let history = &*history;
     let points = history.points();
     let Some(latest) = points.last() else {
-        return panel().child(heading("RAM Usage"));
+        return panel().child(heading(tr::ram_usage()));
     };
     let values = |p: &MemoryUsePoint| chart_bands(p).map(|(_, _, bytes)| bytes);
     let colors = chart_bands(latest).map(|(_, color, _)| color);
@@ -577,7 +578,7 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
                 .h(px(HEADER_HEIGHT))
                 .line_height(px(HEADER_HEIGHT))
                 .overflow_hidden()
-                .child(div().flex_1().child(heading("RAM Usage")))
+                .child(div().flex_1().child(heading(tr::ram_usage())))
                 .child(
                     div()
                         .flex()
@@ -641,12 +642,7 @@ fn physical_panel(
 ) -> Div {
     let hardware_reserved = c
         .installed
-        .map(|i| {
-            format!(
-                " · {} hardware reserved",
-                format_bytes(i.saturating_sub(c.total))
-            )
-        })
+        .map(|i| tr::reserved_amount(format_bytes(i.saturating_sub(c.total))))
         .unwrap_or_default();
 
     // Brackets above the bar name each group and mark where it ends. Bar segments
@@ -689,12 +685,11 @@ fn physical_panel(
                 .w(relative(group_bytes / total as f32))
                 .children(g.categories.iter().filter(|cat| cat.bytes > 0).map(|cat| {
                     // What the legend says, for when it is collapsed.
-                    let tip = format!(
-                        "{}: {} ({:.1}%)\n{}\nClick for details",
+                    let tip = tr::ram_chart_tip(
                         cat.label,
                         format_bytes(cat.bytes),
                         pct(cat.bytes, total),
-                        cat.description
+                        &cat.description,
                     );
                     let share = format!("({:.1}%)", pct(cat.bytes, total));
                     div()
@@ -749,9 +744,9 @@ fn physical_panel(
                             "RAM {}",
                             format_bytes(c.installed.unwrap_or(c.total))
                         )))
-                        .child(muted(format!(
-                            "{} usable{hardware_reserved}",
-                            format_bytes(c.total)
+                        .child(muted(tr::usable_hardware_reserved(
+                            &hardware_reserved,
+                            format_bytes(c.total),
                         ))),
                 )
                 .child(legend_toggle),
@@ -773,9 +768,9 @@ fn legend_toggle(expanded: bool, cx: &mut Context<MemoryView>) -> Stateful<Div> 
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme::chrome())))
         .tooltip(tooltip::text(if expanded {
-            "Hide legend"
+            tr::hide_legend()
         } else {
-            "Show legend"
+            tr::show_legend()
         }))
         .on_click(cx.listener(|view, _, _, cx| {
             view.legend_expanded = !view.legend_expanded;
@@ -979,10 +974,7 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format_bytes(cat.bytes)),
                 )
-                .child(muted(format!(
-                    "{:.1}% of usable RAM",
-                    pct(cat.bytes, total)
-                ))),
+                .child(muted(tr::usable_ram_percent(pct(cat.bytes, total)))),
         )
         .child(muted(explanation(cat.kind)))
         .when(cat.kind == Kind::Compression, |d| {
@@ -1043,11 +1035,11 @@ fn detail_list(items: impl IntoIterator<Item = (String, String)>) -> Div {
 fn kernel_in_shared(extras: Option<KernelExtras>, picker: &Picker) -> Div {
     let exact = &picker.exact;
     let action = if exact.reading {
-        muted("Reading the page database…").into_any_element()
+        muted(tr::reading_the_page_database()).into_any_element()
     } else if exact.elevated {
         picker.read_exact().into_any_element()
     } else {
-        muted("Exact figures need administrator rights or the RWPI service.").into_any_element()
+        muted(tr::exact_figures_access()).into_any_element()
     };
     let read = exact.latest.as_ref().map(|(reading, at)| {
         let figures = match exact_rows(reading) {
@@ -1055,30 +1047,25 @@ fn kernel_in_shared(extras: Option<KernelExtras>, picker: &Picker) -> Div {
                 rows.into_iter()
                     .map(|(label, bytes)| (label.to_owned(), format_bytes(bytes))),
             ),
-            Err(why) => muted(format!("The page database could not be read: {why}")),
+            Err(why) => muted(tr::page_database_error(&why)),
         };
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(muted(format!(
-                "Exact, from the page database read at {at}:"
-            )))
+            .child(muted(tr::exact_figures_at(at)))
             .child(figures)
     });
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(heading("Kernel memory in it"))
+        .child(heading(tr::kernel_memory_in_it()))
         .children(extras.map(|e| detail_list(estimate_rows(e))))
         .child(muted(if extras.is_some() {
-            "≈ fast estimates, updated live. Exact figures, with page tables and \
-             kernel stacks, come from the page database, which takes about a second \
-             to read."
+            tr::memory_estimates_note()
         } else {
-            "Page tables, kernel stacks and driver-locked memory come from the page \
-             database, which takes about a second to read."
+            tr::kernel_pages_note()
         }))
         .child(div().flex().items_center().gap_4().child(action))
         .children(read)
@@ -1088,11 +1075,11 @@ fn kernel_in_shared(extras: Option<KernelExtras>, picker: &Picker) -> Div {
 fn estimate_rows(extras: KernelExtras) -> Vec<(String, String)> {
     vec![
         (
-            "Driver locked".to_owned(),
+            tr::driver_locked().to_owned(),
             format!("≈{}", format_bytes(extras.driver_locked)),
         ),
         (
-            "Page database".to_owned(),
+            tr::page_database().to_owned(),
             format_bytes(extras.page_database),
         ),
     ]
@@ -1105,16 +1092,16 @@ fn exact_rows(reading: &Reading) -> Result<Vec<(&'static str, u64)>, String> {
         return Err(memory
             .pages_missing
             .clone()
-            .unwrap_or_else(|| "not read".into()));
+            .unwrap_or_else(|| tr::not_read_lower().into()));
     };
     let mut rows = vec![
-        ("Driver locked", pages.active(USE_DRIVER_LOCKED)),
-        ("Page tables", pages.active(USE_PAGE_TABLE)),
-        ("Kernel stacks", pages.active(USE_KERNEL_STACK)),
+        (tr::driver_locked(), pages.active(USE_DRIVER_LOCKED)),
+        (tr::page_tables(), pages.active(USE_PAGE_TABLE)),
+        (tr::kernel_stacks(), pages.active(USE_KERNEL_STACK)),
     ];
     let other = pages.other_active();
     if other > 0 {
-        rows.push(("Other kernel use", other));
+        rows.push((tr::other_kernel_use(), other));
     }
     Ok(rows)
 }
@@ -1122,58 +1109,15 @@ fn exact_rows(reading: &Reading) -> Result<Vec<(&'static str, u64)>, String> {
 /// What a category holds, for its box.
 fn explanation(kind: Kind) -> &'static str {
     match kind {
-        Kind::Processes => {
-            "Pages only one process uses (its private working set), of every user-mode \
-             process: applications, services, Windows components. Listed by program \
-             file, ×N processes. Pages shared with other processes are under Shared & \
-             other; the Applications view groups processes into applications and \
-             splits shared pages among them."
-        }
-        Kind::Shared => {
-            "Everything in use that no other category accounts for: EXE and DLL images \
-             and mapped files shared by processes, page tables, memory locked by \
-             drivers, the page database (GPU and NPU memory has its own category \
-             where Windows reports it). The kernel's part is listed below; splitting \
-             the rest needs the page-level scan of the Applications view."
-        }
-        Kind::Kernel => {
-            "Kernel-mode memory resident in RAM: pools, drivers, kernel code, and the \
-             private working sets of the kernel's own processes. It is in no process's \
-             working set, so the Applications view's Kernel filter shows far less."
-        }
-        Kind::SystemCache => {
-            "File data the system file cache keeps in the system working set. It \
-             counts as in use until Windows trims it to standby, from where it can be \
-             reused at once."
-        }
-        Kind::Standby => {
-            "Pages that still hold data (file data, pages trimmed from programs) but \
-             can be reused at once, lowest priority first. A program that needs one \
-             again gets it back without a disk read."
-        }
-        Kind::Free => {
-            "Pages holding nothing. Windows zeroes free pages in the background before \
-             handing them out."
-        }
-        Kind::Compression => {
-            "Memory trimmed from programs, compressed in RAM instead of written to \
-             disk. Its size is the working set of the Memory Compression process."
-        }
-        Kind::Graphics => {
-            "RAM GPUs and NPUs hold for their work (textures, window contents, models, \
-             buffers), as the graphics kernel reports it per adapter. Part of it is \
-             mapped into the processes that allocated it, as shared memory; the rest \
-             is held for the device only and is in no process. Memory of a discrete \
-             card's own, or set aside for an integrated GPU (hardware reserved), is \
-             not RAM Windows uses and is not included. Applications › Memory counts \
-             NPU memory per application."
-        }
-        Kind::Modified => {
-            "Pages taken from programs that changed since they were last saved. \
-             Windows saves them (to the compression store or page file, or back to \
-             their file) and then they become standby. Until then they cannot be \
-             reused; a program that touches one gets it back without a disk read."
-        }
+        Kind::Processes => tr::private_tip(),
+        Kind::Shared => tr::shared_tip(),
+        Kind::Kernel => tr::kernel_tip(),
+        Kind::SystemCache => tr::file_cache_tip(),
+        Kind::Standby => tr::standby_tip(),
+        Kind::Free => tr::free_tip(),
+        Kind::Compression => tr::compression_tip(),
+        Kind::Graphics => tr::devices_tip(),
+        Kind::Modified => tr::modified_tip(),
     }
 }
 
@@ -1202,31 +1146,30 @@ fn detail_items(snap: &MemorySnapshot, kind: Kind) -> Vec<(String, u64)> {
                     .skip(TOP_APPS)
                     .map(|a| a.private_working_set)
                     .sum();
-                items.push((format!("{rest} more programs"), rest_bytes));
+                items.push((tr::more_programs(rest), rest_bytes));
             }
             items
         }
         Kind::Kernel => {
             let mut items = vec![
-                ("Paged pool (resident)".to_owned(), c.pool_paged_resident),
-                ("Non-paged pool".to_owned(), c.pool_nonpaged),
-                ("Drivers".to_owned(), c.driver_resident),
-                ("Kernel code".to_owned(), c.system_code_resident),
+                (tr::paged_pool_resident().to_owned(), c.pool_paged_resident),
+                (tr::non_paged_pool().to_owned(), c.pool_nonpaged),
+                (tr::drivers().to_owned(), c.driver_resident),
+                (tr::kernel_code().to_owned(), c.system_code_resident),
             ];
             let mut processes: Vec<_> = snap.kernel_processes.iter().collect();
             processes.sort_by_key(|p| std::cmp::Reverse(p.private_working_set));
-            items.extend(processes.into_iter().map(|p| {
-                (
-                    format!("{} (process, private)", p.name),
-                    p.private_working_set,
-                )
-            }));
+            items.extend(
+                processes
+                    .into_iter()
+                    .map(|p| (tr::process_private(&p.name), p.private_working_set)),
+            );
             items
         }
         Kind::Standby => vec![
-            ("Core (priority 6–7)".to_owned(), c.standby_core),
-            ("Normal (priority 4–5)".to_owned(), c.standby_normal),
-            ("Reserve (priority 0–3)".to_owned(), c.standby_reserve),
+            (tr::core_priority_6_7().to_owned(), c.standby_core),
+            (tr::normal_priority_4_5().to_owned(), c.standby_normal),
+            (tr::reserve_priority_0_3().to_owned(), c.standby_reserve),
         ],
         _ => Vec::new(),
     }
@@ -1242,7 +1185,7 @@ fn compression_details(c: &MemoryCounters) -> Div {
         c.compression_not_in_ram(),
         c.compression_in_ram(),
     ) else {
-        return details.child(muted("What the store holds could not be read."));
+        return details.child(muted(tr::store_unreadable()));
     };
 
     let figure = |label: &'static str, value: String, color: u32| {
@@ -1294,22 +1237,22 @@ fn compression_details(c: &MemoryCounters) -> Div {
                 .flex()
                 .gap_6()
                 .child(figure(
-                    "Data held in RAM",
+                    tr::data_held_in_ram(),
                     format!("≈{}", format_bytes(in_ram.data)),
                     theme::text(),
                 ))
                 .child(figure(
-                    "RAM used",
+                    tr::ram_used(),
                     format_bytes(c.compression_store),
                     theme::text(),
                 ))
                 .child(figure(
-                    "Saved",
+                    tr::saved(),
                     format!("≈{}", format_bytes(in_ram.saved)),
                     theme::good(),
                 ))
                 .child(figure(
-                    "Ratio",
+                    tr::ratio(),
                     format!("{:.1} : 1", in_ram.ratio),
                     theme::text(),
                 )),
@@ -1320,12 +1263,12 @@ fn compression_details(c: &MemoryCounters) -> Div {
                 .flex_col()
                 .gap_1()
                 .child(bar_label(
-                    "All data in the store, uncompressed".into(),
+                    tr::store_uncompressed().into(),
                     format_bytes(stats.data_compressed),
                 ))
                 .child(bar(vec![(stats.data_compressed, color, 0.35)]))
                 .child(bar_label(
-                    "Compressed: in RAM · not in RAM".into(),
+                    tr::store_split().into(),
                     format!(
                         "{} · {}",
                         format_bytes(in_ram_part),
@@ -1337,10 +1280,7 @@ fn compression_details(c: &MemoryCounters) -> Div {
                     (not_in_ram, theme::track(), 1.0),
                 ])),
         )
-        .child(muted(
-            "Data held in RAM is estimated with the store's overall ratio, as Task \
-             Manager does. Compressed data not in RAM has been written to the page file.",
-        ))
+        .child(muted(tr::store_estimate_note()))
 }
 
 /// How fast modified pages are saved, under the Modified box's header (which gives
@@ -1352,7 +1292,7 @@ fn modified_details(c: &MemoryCounters) -> Div {
         .unwrap_or_else(|| "–".into());
     div()
         .w(px(DETAIL_ITEM_WIDTH))
-        .child(kv("Written to disk", written))
+        .child(kv(tr::written_to_disk(), written))
 }
 
 fn commit_panel(snap: &MemorySnapshot) -> Div {
@@ -1367,22 +1307,22 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
                 .flex_col()
                 .gap_3()
                 .child(kv(
-                    "Page file in use",
-                    format!("{} of {}", format_bytes(pf.in_use), format_bytes(pf.size)),
+                    tr::page_file_in_use(),
+                    tr::part_of_total(format_bytes(pf.in_use), format_bytes(pf.size)),
                 ))
-                .child(kv("Page file peak", format_bytes(pf.peak))),
+                .child(kv(tr::page_file_peak(), format_bytes(pf.peak))),
         ),
         None => Some(kv(
-            "Page file (approx.)",
+            tr::page_file_approx(),
             format_bytes(c.commit_limit.saturating_sub(c.total)),
         )),
     };
     panel()
-        .child(heading("Commit"))
+        .child(heading(tr::commit()))
         .child(muted(if no_page_file {
-            "Memory promised to programs (RAM only: there is no page file)"
+            tr::promise_ram_only()
         } else {
-            "Memory promised to programs (RAM + page file)"
+            tr::promise_with_page_file()
         }))
         .child(
             div()
@@ -1397,14 +1337,11 @@ fn commit_panel(snap: &MemorySnapshot) -> Div {
                         .bg(rgb(theme::SERIES[6])),
                 ),
         )
-        .child(kv("Committed", format_bytes(c.commit_total)))
-        .child(kv("Limit", format_bytes(c.commit_limit)))
-        .child(kv("Peak", format_bytes(c.commit_peak)))
+        .child(kv(tr::committed(), format_bytes(c.commit_total)))
+        .child(kv(tr::limit(), format_bytes(c.commit_limit)))
+        .child(kv(tr::peak(), format_bytes(c.commit_peak)))
         .children(page_file)
-        .child(muted(
-            "Committed memory only uses RAM or page file once a program touches it, so \
-             commit is usually far above what is actually in use.",
-        ))
+        .child(muted(tr::commit_note()))
 }
 
 fn pct(part: u64, total: u64) -> f64 {

@@ -1,6 +1,7 @@
 //! NPU view: each NPU's utilization over time with its clock speed, the memory
 //! its work holds, and its description.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -144,9 +145,9 @@ impl Render for NpuView {
             npus: data.npus(),
         };
         let content = if frame.npus.is_empty() {
-            muted("This computer has no NPU that Windows reports.").into_any_element()
+            muted(tr::this_computer_has_no_npu()).into_any_element()
         } else if frame.history.points().is_empty() {
-            muted("Collecting NPU data…").into_any_element()
+            muted(tr::collecting_npu_data()).into_any_element()
         } else {
             let several = frame.npus.len() > 1;
             let mut panels = Vec::new();
@@ -314,13 +315,13 @@ fn percent(value: f32) -> String {
 /// Utilization and clock speed of a point.
 fn utilization_entries(u: &NpuUse) -> Vec<Div> {
     let mut entries = vec![legend_entry(
-        "Utilization",
+        tr::utilization(),
         Some(swatch(UTILIZATION_COLOR)),
         percent(u.utilization),
     )];
     entries.extend(u.frequency.map(|hz| {
         legend_entry(
-            "Speed",
+            tr::speed(),
             Some(line_swatch(SPEED_COLOR)),
             format_frequency(hz),
         )
@@ -343,20 +344,20 @@ fn utilization_panel(
         .flex_wrap()
         .gap_x_10()
         .gap_y_3()
-        .child(stat("Utilization", percent(latest.utilization)))
+        .child(stat(tr::utilization(), percent(latest.utilization)))
         .children(
             latest
                 .frequency
-                .map(|hz| stat("Speed", format_frequency(hz))),
+                .map(|hz| stat(tr::speed(), format_frequency(hz))),
         )
         .children(
             npu.max_frequency
-                .map(|hz| stat("Maximum speed", format_frequency(hz))),
+                .map(|hz| stat(tr::maximum_speed(), format_frequency(hz))),
         )
-        .child(stat("Memory in use", format_bytes(latest.memory())));
+        .child(stat(tr::memory_in_use(), format_bytes(latest.memory())));
     let Some(newest) = frame.history.points().last() else {
         return panel()
-            .child(heading(title("Utilization", npu, several)))
+            .child(heading(title(tr::utilization(), npu, several)))
             .child(stats);
     };
     let chart_id = Chart::Utilization(npu.id);
@@ -405,7 +406,7 @@ fn utilization_panel(
         });
     panel()
         .child(header(
-            title("Utilization", npu, several),
+            title(tr::utilization(), npu, several),
             utilization_entries(&latest),
         ))
         .child(stats)
@@ -414,23 +415,20 @@ fn utilization_panel(
             chart,
         ))
         .when(npu.max_frequency.is_some(), |d| {
-            d.child(muted(
-                "The speed line is drawn as a share of the maximum speed, on the same \
-                 scale as utilization.",
-            ))
+            d.child(muted(tr::npu_speed_note()))
         })
 }
 
 /// Dedicated and shared memory of a point, as stacked (shared on top).
 fn memory_entries(u: &NpuUse, dedicated: bool) -> Vec<Div> {
     let mut entries = vec![legend_entry(
-        "Shared",
+        tr::shared(),
         Some(swatch(SHARED_COLOR)),
         format_bytes(u.shared),
     )];
     if dedicated {
         entries.push(legend_entry(
-            "Dedicated",
+            tr::dedicated(),
             Some(swatch(DEDICATED_COLOR)),
             format_bytes(u.dedicated),
         ));
@@ -451,30 +449,25 @@ fn memory_panel(
     let has_dedicated = npu.dedicated_memory > 0;
     let mut stats = div().flex().flex_wrap().gap_x_10().gap_y_3();
     stats = stats.child(stat(
-        "Shared memory",
+        tr::shared_memory(),
         if npu.shared_memory > 0 {
-            format!(
-                "{} of {}",
-                format_bytes(latest.shared),
-                format_bytes(npu.shared_memory)
-            )
+            tr::part_of_total(format_bytes(latest.shared), format_bytes(npu.shared_memory))
         } else {
             format_bytes(latest.shared)
         },
     ));
     if has_dedicated {
         stats = stats.child(stat(
-            "Dedicated memory",
-            format!(
-                "{} of {}",
+            tr::dedicated_memory(),
+            tr::part_of_total(
                 format_bytes(latest.dedicated),
-                format_bytes(npu.dedicated_memory)
+                format_bytes(npu.dedicated_memory),
             ),
         ));
     }
     let Some(newest) = frame.history.points().last() else {
         return panel()
-            .child(heading(title("Memory", npu, several)))
+            .child(heading(title(tr::memory(), npu, several)))
             .child(stats);
     };
     let chart_id = Chart::Memory(npu.id);
@@ -522,7 +515,7 @@ fn memory_panel(
         });
     panel()
         .child(header(
-            title("Memory", npu, several),
+            title(tr::memory(), npu, several),
             memory_entries(&latest, has_dedicated),
         ))
         .child(stats)
@@ -536,31 +529,31 @@ fn memory_panel(
 fn details_panel(frame: &Frame) -> Div {
     panel()
         .child(heading(if frame.npus.len() > 1 {
-            "NPU details"
+            tr::npu_details()
         } else {
             "NPU"
         }))
         .children(frame.npus.iter().enumerate().map(|(i, npu)| {
-            let mut items = vec![detail("Engines", npu.engines.to_string())];
+            let mut items = vec![detail(tr::engines(), npu.engines.to_string())];
             if let Some(hz) = npu.max_frequency {
-                items.push(detail("Maximum speed", format_frequency(hz)));
+                items.push(detail(tr::maximum_speed(), format_frequency(hz)));
             }
             items.push(detail(
-                "Dedicated memory",
+                tr::dedicated_memory(),
                 if npu.dedicated_memory > 0 {
                     format_bytes(npu.dedicated_memory)
                 } else {
-                    "None (uses system memory)".into()
+                    tr::none_uses_system_memory().into()
                 },
             ));
             if npu.shared_memory > 0 {
                 items.push(detail(
-                    "Shared system memory",
+                    tr::shared_system_memory(),
                     format_bytes(npu.shared_memory),
                 ));
             }
             if let Some(version) = &npu.driver_version {
-                items.push(detail("Driver version", version.clone()));
+                items.push(detail(tr::driver_version(), version.clone()));
             }
             div()
                 .flex()
@@ -577,10 +570,5 @@ fn details_panel(frame: &Frame) -> Div {
                         .children(items),
                 )
         }))
-        .child(muted(
-            "Utilization is the share of time the NPU's engines ran work, averaged over \
-             its engines, as Task Manager shows it. Shared memory is system RAM the \
-             NPU's work holds; \"Shared system memory\" is how much of it Windows lets \
-             the NPU use. See Applications › NPU for what each application uses.",
-        ))
+        .child(muted(tr::npu_usage_note()))
 }

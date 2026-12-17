@@ -4,6 +4,7 @@
 //! Traffic per application is measured only when running as administrator
 //! (Windows reports it to no one else); sockets always.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::net::SocketAddr;
 
@@ -41,16 +42,6 @@ const DETAIL_SOCKETS: usize = 30;
 /// As in the Network view.
 const RECEIVED_COLOR: u32 = theme::SERIES[0];
 const SENT_COLOR: u32 = theme::SERIES[1];
-
-pub(super) const NETWORK_TOOLTIP: &str = "Data received and sent per second over the \
-                                          last update, TCP and UDP, loopback included.";
-const RECEIVED_TOOLTIP: &str = "Data received per second over the last update.";
-const SENT_TOOLTIP: &str = "Data sent per second over the last update.";
-const CONNECTIONS_TOOLTIP: &str = "Open TCP connections, including those being set \
-                                   up or closed.";
-const LISTENING_TOOLTIP: &str = "TCP ports it accepts connections on.";
-const UDP_TOOLTIP: &str = "UDP endpoints: sockets it sends or receives datagrams on \
-                           (DNS, QUIC, streaming, discovery).";
 
 /// The process instance a CPU row describes.
 fn instance(p: &ProcessCpu) -> ProcessId {
@@ -154,18 +145,18 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 /// The columns; traffic only where it is measured (elevated).
 pub(super) fn columns(traffic: bool) -> Vec<ColumnSpec> {
     use super::col;
-    let mut columns = vec![col(Column::Processes, "Proc.", super::COL_PROCESSES)];
+    let mut columns = vec![col(Column::Processes, tr::proc(), super::COL_PROCESSES)];
     if traffic {
         columns.extend([
-            col(Column::Network, "Total", COL_RATE).tip(NETWORK_TOOLTIP),
-            col(Column::Received, "Received", COL_RATE).tip(RECEIVED_TOOLTIP),
-            col(Column::Sent, "Sent", COL_RATE).tip(SENT_TOOLTIP),
+            col(Column::Network, tr::total(), COL_RATE).tip(tr::network_tip()),
+            col(Column::Received, tr::received(), COL_RATE).tip(tr::received_tip()),
+            col(Column::Sent, tr::sent(), COL_RATE).tip(tr::sent_tip()),
         ]);
     }
     columns.extend([
-        col(Column::Connections, "TCP conn.", COL_COUNT).tip(CONNECTIONS_TOOLTIP),
-        col(Column::Listening, "Listening", COL_COUNT).tip(LISTENING_TOOLTIP),
-        col(Column::Udp, "UDP", COL_COUNT).tip(UDP_TOOLTIP),
+        col(Column::Connections, tr::tcp_conn(), COL_COUNT).tip(tr::connections_tip()),
+        col(Column::Listening, tr::listening(), COL_COUNT).tip(tr::listening_tip()),
+        col(Column::Udp, "UDP", COL_COUNT).tip(tr::udp_tip()),
     ]);
     columns
 }
@@ -178,70 +169,51 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let all: Vec<usize> = (0..cpu.processes.len()).collect();
     let total = use_of(cpu, network, &all);
     let counts = total.counts;
-    let mut summary = format!(
-        "{} TCP connections ({} established) · {} listening · {} UDP endpoints",
+    let mut summary = tr::socket_totals(
         format_count(counts.connections.into()),
         format_count(counts.established.into()),
         format_count(counts.listening.into()),
         format_count(counts.udp.into()),
     );
     if network.orphaned > 0 {
-        summary.push_str(&format!(
-            " · {} closed connections owned by no process (waiting out TIME_WAIT)",
-            format_count(network.orphaned.into())
-        ));
+        summary.push_str(&tr::closed_connections(format_count(
+            network.orphaned.into(),
+        )));
     }
-    let short = format!(
-        "{} TCP connections · {} UDP endpoints",
+    let short = tr::tcp_connections_udp_endpoints(
         format_count(counts.connections.into()),
         format_count(counts.udp.into()),
     );
     lines.push(Note::info(summary, short));
     match total.throughput {
         Some(t) => {
-            let mut line = format!(
-                "Processes received {} and sent {} over the {} since the refresh before",
+            let mut line = tr::process_traffic(
                 format_throughput(t.received),
                 format_throughput(t.sent),
                 format_period(network.interval),
             );
             let unseen = network.unattributed.total();
             if unseen > 0. {
-                line.push_str(&format!(
-                    "; {} by processes that started and exited between refreshes",
-                    format_throughput(unseen)
-                ));
+                line.push_str(&tr::unseen_traffic(format_throughput(unseen)));
             }
-            line.push_str(
-                ". Loopback traffic is included; the Network view counts only what the \
-                 adapters carry.",
-            );
-            let short = format!(
-                "In {}, out {}",
-                format_throughput(t.received),
-                format_throughput(t.sent),
-            );
+            line.push_str(tr::loopback_note());
+            let short = tr::in_out(format_throughput(t.received), format_throughput(t.sent));
             lines.push(Note::info(line, short));
             lines.push(Note::legend(&[
-                ("Received", RECEIVED_COLOR),
-                ("Sent", SENT_COLOR),
+                (tr::received(), RECEIVED_COLOR),
+                (tr::sent(), SENT_COLOR),
             ]));
         }
         None if view.elevated => {
-            let text = "Traffic per application could not be measured (the event trace did \
-                        not start; see the log).";
-            lines.push(Note::warning(muted(text), text, "Traffic not measured"));
+            let text = tr::traffic_unavailable();
+            lines.push(Note::warning(muted(text), text, tr::traffic_not_measured()));
         }
-        None => lines.push(
-            view.restart_note(
-                "Windows reports how much each application sends and receives only to \
-             administrators, so only sockets are shown. "
-                    .into(),
-                "to see traffic per application.",
-                "Traffic needs administrator rights",
-                cx,
-            ),
-        ),
+        None => lines.push(view.restart_note(
+            tr::traffic_admin_note().into(),
+            tr::to_see_traffic_per_application(),
+            tr::traffic_needs_administrator_rights(),
+            cx,
+        )),
     }
     lines
 }
@@ -370,8 +342,8 @@ impl SocketRow<'_> {
 
     fn state(&self) -> &'static str {
         match self.socket {
-            Socket::Tcp { state, .. } => state.label(),
-            Socket::Udp { .. } => "Open",
+            Socket::Tcp { state, .. } => tr::tcp_state(state),
+            Socket::Udp { .. } => tr::open(),
         }
     }
 
@@ -382,10 +354,10 @@ impl SocketRow<'_> {
                 "TCP {} → {} · {}",
                 endpoint(local),
                 endpoint(remote),
-                state.label()
+                tr::tcp_state(state)
             ),
-            Socket::Tcp { .. } => format!("TCP, listening on {}", endpoint(local)),
-            Socket::Udp { .. } => format!("UDP on {}", endpoint(local)),
+            Socket::Tcp { .. } => tr::tcp_listening_on(endpoint(local)),
+            Socket::Udp { .. } => tr::udp_on(endpoint(local)),
         };
         format!("{what}\n{} · PID {}", self.process.name, self.process.pid)
     }
@@ -460,14 +432,17 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
 
     let figures = match n.throughput {
         Some(t) => big_numbers()
-            .child(big_number("Received", format_throughput(t.received)))
-            .child(big_number("Sent", format_throughput(t.sent))),
+            .child(big_number(tr::received(), format_throughput(t.received)))
+            .child(big_number(tr::sent(), format_throughput(t.sent))),
         None => big_numbers()
             .child(big_number(
-                "TCP connections",
+                tr::tcp_connections(),
                 format_count(c.connections.into()),
             ))
-            .child(big_number("Listening", format_count(c.listening.into()))),
+            .child(big_number(
+                tr::listening(),
+                format_count(c.listening.into()),
+            )),
     };
     let share = |label: &'static str, color: u32, amount: f64| {
         (label, Part { color, amount }, format_throughput(amount))
@@ -483,64 +458,61 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(figures)
             .when_some(n.throughput, |d, t| {
-                d.child(heading("Received and sent"))
+                d.child(heading(tr::received_and_sent()))
                     .child(breakdown_detail(
                         &[
-                            share("Received", RECEIVED_COLOR, t.received),
-                            share("Sent", SENT_COLOR, t.sent),
+                            share(tr::received(), RECEIVED_COLOR, t.received),
+                            share(tr::sent(), SENT_COLOR, t.sent),
                         ],
                         t.total(),
                     ))
-                    .child(muted(format!(
-                        "{} received and {} sent over the {} since the refresh before.",
+                    .child(muted(tr::traffic_interval(
                         format_bytes(n.traffic.received),
                         format_bytes(n.traffic.sent),
                         format_period(network.interval),
                     )))
             })
-            .child(heading("Sockets"))
+            .child(heading(tr::sockets()))
             .child(kv(
-                "TCP connections",
-                format!(
-                    "{} ({} established)",
+                tr::tcp_connections(),
+                tr::established(
                     format_count(c.connections.into()),
-                    format_count(c.established.into())
+                    format_count(c.established.into()),
                 ),
             ))
-            .child(kv("Listening TCP ports", format_count(c.listening.into())))
-            .child(kv("UDP endpoints", format_count(c.udp.into())))
-            .child(heading("Processes"))
+            .child(kv(
+                tr::listening_tcp_ports(),
+                format_count(c.listening.into()),
+            ))
+            .child(kv(tr::udp_endpoints(), format_count(c.udp.into())))
+            .child(heading(tr::processes()))
             .child(small_header(
-                "Process",
+                tr::process(),
                 if network.traffic {
-                    ["Received", "Sent", "Sockets"]
+                    [tr::received(), tr::sent(), tr::sockets()]
                 } else {
-                    ["TCP conn.", "Listening", "UDP"]
+                    [tr::tcp_conn(), tr::listening(), "UDP"]
                 },
             ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(heading("Connections and ports"))
+            .child(heading(tr::connections_and_ports()))
             .child(small_header(
-                "Remote end, or local port",
-                ["State", "PID", ""],
+                tr::remote_end_or_local_port(),
+                [tr::state(), "PID", ""],
             ))
             .children(socket_rows)
-            .when(sockets.is_empty(), |d| d.child(muted("No open sockets.")))
-            .when(more_sockets > 0, |d| {
-                d.child(muted(format!("{more_sockets} more sockets")))
+            .when(sockets.is_empty(), |d| {
+                d.child(muted(tr::no_open_sockets()))
             })
-            .child(muted(
-                "Remote ends are shown as addresses; names would need a DNS lookup \
-                 for each.",
-            ))
+            .when(more_sockets > 0, |d| {
+                d.child(muted(tr::more_sockets(more_sockets)))
+            })
+            .child(muted(tr::remote_addresses_note()))
             .when(app.kind == AppKind::Kernel, |d| {
-                d.child(muted(
-                    "File sharing (SMB) and other kernel-mode network clients run in \
-                     the System process.",
-                ))
+                d.child(muted(tr::smb_note()))
             }),
     )
 }

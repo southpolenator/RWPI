@@ -1,6 +1,7 @@
 //! Disk view: read and write throughput over time, each physical disk's active
 //! time, and each disk's model, type and volumes.
 
+use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -172,7 +173,7 @@ impl Render for DiskView {
         let content = match &frame {
             Some(frame) if frame.sample.disks.is_empty() => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("No physical disk reports activity.")
+                .child(tr::no_physical_disk_reports_activity())
                 .into_any_element(),
             Some(frame) => div()
                 .flex()
@@ -184,7 +185,7 @@ impl Render for DiskView {
                 .into_any_element(),
             None => div()
                 .text_color(rgb(theme::text_muted()))
-                .child("Collecting disk data…")
+                .child(tr::collecting_disk_data())
                 .into_any_element(),
         };
         scroll_y(
@@ -206,15 +207,15 @@ fn total(p: &DiskUsePoint) -> (f64, f64) {
 fn throughput_entries(read: f64, write: f64, sum: bool) -> Vec<Div> {
     let mut entries = Vec::new();
     if sum {
-        entries.push(legend_entry("Total", None, format_rate(read + write)));
+        entries.push(legend_entry(tr::total(), None, format_rate(read + write)));
     }
     entries.push(legend_entry(
-        "Write",
+        tr::write(),
         Some(swatch(WRITE_COLOR)),
         format_rate(write),
     ));
     entries.push(legend_entry(
-        "Read",
+        tr::read(),
         Some(swatch(READ_COLOR)),
         format_rate(read),
     ));
@@ -285,14 +286,14 @@ fn throughput_panel(view: &DiskView, frame: &Frame, cx: &mut Context<DiskView>) 
         .children(busiest.map(|(info, d)| {
             let name = info
                 .as_ref()
-                .map_or_else(|| format!("Disk {}", d.number), |i| i.name());
-            stat("Busiest disk", format!("{:.0}% · {name}", d.active))
+                .map_or_else(|| tr::disk_index(d.number), |i| i.name());
+            stat(tr::busiest_disk(), format!("{:.0}% · {name}", d.active))
         }))
-        .child(stat("Read", format_rate(read)))
-        .child(stat("Write", format_rate(write)))
-        .child(stat("Disks", frame.sample.disks.len().to_string()));
+        .child(stat(tr::read(), format_rate(read)))
+        .child(stat(tr::write(), format_rate(write)))
+        .child(stat(tr::disks(), frame.sample.disks.len().to_string()));
     let Some(latest) = frame.history.points().last() else {
-        return panel().child(heading("Throughput")).child(stats);
+        return panel().child(heading(tr::throughput())).child(stats);
     };
 
     let chart_runs = runs(&frame.history, None, |p| {
@@ -360,7 +361,7 @@ fn throughput_panel(view: &DiskView, frame: &Frame, cx: &mut Context<DiskView>) 
                 .h(px(HEADER_HEIGHT))
                 .line_height(px(HEADER_HEIGHT))
                 .overflow_hidden()
-                .child(div().flex_1().child(heading("Throughput")))
+                .child(div().flex_1().child(heading(tr::throughput())))
                 .child(
                     div()
                         .flex()
@@ -399,7 +400,7 @@ fn disks_panel(view: &mut DiskView, frame: &Frame, cx: &mut Context<DiskView>) -
             let number = d.number;
             let name = info
                 .as_ref()
-                .map_or_else(|| format!("Disk {number}"), DiskInfo::name);
+                .map_or_else(|| tr::disk_number(number), DiskInfo::name);
             let bounds = view.tile_bounds.entry(number).or_default().clone();
             let chart_runs = runs(&frame.history, Some(span), |p| {
                 let d = p.usage.disk(number)?;
@@ -429,7 +430,7 @@ fn disks_panel(view: &mut DiskView, frame: &Frame, cx: &mut Context<DiskView>) -
                     let from_right = from_right(point, latest);
                     let d = point.usage.disk(number).copied().unwrap_or_default();
                     let mut entries = vec![legend_entry(
-                        "Active",
+                        tr::active(),
                         Some(swatch(ACTIVE_COLOR)),
                         format!("{:.0}%", d.active),
                     )];
@@ -445,7 +446,7 @@ fn disks_panel(view: &mut DiskView, frame: &Frame, cx: &mut Context<DiskView>) -
         })
         .collect();
     panel()
-        .child(heading("Disks (active time)"))
+        .child(heading(tr::disks_active_time()))
         .child(div().flex().flex_wrap().gap_2().children(tiles))
 }
 
@@ -453,12 +454,8 @@ fn disk_tile(info: Option<&DiskInfo>, d: &DiskUse, name: &str, chart: Stateful<D
     let tag = info.and_then(|i| i.kind).map(|k| k.label());
     let details = [
         info.map(|i| i.model.clone()).filter(|m| !m.is_empty()),
-        Some(format!(
-            "Read {}, write {}",
-            format_rate(d.read),
-            format_rate(d.write)
-        )),
-        Some(format!("Response time {}", format_response(d.response))),
+        Some(tr::read_write(format_rate(d.read), format_rate(d.write))),
+        Some(tr::response_time(format_response(d.response))),
     ]
     .into_iter()
     .flatten()
@@ -549,11 +546,10 @@ fn volume_row(v: &rwpi_data::model::disk::Volume) -> Div {
                 .justify_between()
                 .gap_4()
                 .child(label)
-                .child(muted(format!(
-                    "{} free of {} · {}",
+                .child(muted(tr::volume_space(
                     format_bytes(v.free),
                     format_bytes(v.size),
-                    v.file_system
+                    &v.file_system,
                 ))),
         )
         .child(
@@ -576,46 +572,48 @@ fn volume_row(v: &rwpi_data::model::disk::Volume) -> Div {
 fn details_panel(sample: &DiskSample) -> Div {
     panel()
         .child(heading(if sample.disks.len() > 1 {
-            "Disk details"
+            tr::disk_details()
         } else {
-            "Disk"
+            tr::disk()
         }))
         .children(sample.disks.iter().enumerate().map(|(i, (info, d))| {
             let title = match info {
                 Some(info) if !info.model.is_empty() => format!("{} · {}", info.name(), info.model),
                 Some(info) => info.name(),
-                None => format!("Disk {}", d.number),
+                None => tr::disk_index(d.number),
             };
             let mut items = Vec::new();
             if let Some(info) = info {
-                let kind = info.kind.map_or("Unknown", |k| k.label());
+                let kind = info.kind.map_or(tr::unknown(), |k| k.label());
                 items.push(detail(
-                    "Type",
+                    tr::device_type(),
                     match &info.bus {
                         Some(bus) => format!("{kind} ({bus})"),
                         None => kind.to_string(),
                     },
                 ));
                 if info.size > 0 {
-                    items.push(detail("Capacity", format_bytes(info.size)));
+                    items.push(detail(tr::capacity(), format_bytes(info.size)));
                 }
                 if info.removable {
-                    items.push(detail("Removable", "Yes"));
+                    items.push(detail(tr::removable(), tr::yes()));
                 }
             }
-            items.push(detail("Active time", format!("{:.0}%", d.active)));
-            items.push(detail("Read", format_rate(d.read)));
-            items.push(detail("Write", format_rate(d.write)));
+            items.push(detail(tr::active_time(), format!("{:.0}%", d.active)));
+            items.push(detail(tr::read(), format_rate(d.read)));
+            items.push(detail(tr::write(), format_rate(d.write)));
             items.push(detail(
-                "Operations / s",
-                format!(
-                    "{} reads, {} writes",
+                tr::operations_s(),
+                tr::reads_writes(
                     format_count(d.reads.round() as u64),
-                    format_count(d.writes.round() as u64)
+                    format_count(d.writes.round() as u64),
                 ),
             ));
-            items.push(detail("Average response time", format_response(d.response)));
-            items.push(detail("Queue length", format!("{:.1}", d.queue)));
+            items.push(detail(
+                tr::average_response_time(),
+                format_response(d.response),
+            ));
+            items.push(detail(tr::queue_length(), format!("{:.1}", d.queue)));
             let volumes = info.as_ref().map(|i| i.volumes.as_slice()).unwrap_or(&[]);
             div()
                 .flex()
@@ -642,11 +640,7 @@ fn details_panel(sample: &DiskSample) -> Div {
                     )
                 })
         }))
-        .child(muted(
-            "Active time is the share of time the disk was busy with reads or writes, \
-             as Task Manager shows it; response time is the average time an operation \
-             took.",
-        ))
+        .child(muted(tr::disk_activity_note()))
 }
 
 #[cfg(test)]

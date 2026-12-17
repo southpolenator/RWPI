@@ -29,6 +29,7 @@ pub const REFRESH_ICON: &str = "icons/refresh.svg";
 pub const CLOSE_ICON: &str = "icons/close.svg";
 /// gpui-component's (Lucide) icons, served by `gpui_kit_assets`.
 pub const SEARCH_ICON: &str = "icons/search.svg";
+pub const CHEVRON_LEFT_ICON: &str = "icons/chevron-left.svg";
 pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
 
 const ASSETS: &[(&str, &[u8])] = &[

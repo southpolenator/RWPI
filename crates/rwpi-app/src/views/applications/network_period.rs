@@ -2,6 +2,7 @@
 //! the clear, exited processes included. Traffic per application is counted
 //! only when running as administrator; unelevated the page says so instead.
 
+use crate::i18n as tr;
 use std::cmp::Ordering;
 
 use gpui::{prelude::*, px, Context, Div, FontWeight};
@@ -29,10 +30,6 @@ const COL_RATE: f32 = 104.;
 /// As on the Network page's "Last refresh".
 const RECEIVED_COLOR: u32 = theme::SERIES[0];
 const SENT_COLOR: u32 = theme::SERIES[1];
-
-const TOTAL_TOOLTIP: &str = "Data received and sent since the clear, TCP and UDP, \
-                             loopback included.";
-const AVERAGE_TOOLTIP: &str = "Average throughput over the time traffic was counted.";
 
 fn total(t: Traffic) -> u64 {
     t.received + t.sent
@@ -121,11 +118,11 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
 pub(super) fn columns() -> Vec<ColumnSpec> {
     use super::col;
     vec![
-        col(Column::Processes, "Proc.", super::COL_PROCESSES),
-        col(Column::Network, "Total", COL_BYTES).tip(TOTAL_TOOLTIP),
-        col(Column::Received, "Received", COL_BYTES),
-        col(Column::Sent, "Sent", COL_BYTES),
-        col(Column::Average, "Avg rate", COL_RATE).tip(AVERAGE_TOOLTIP),
+        col(Column::Processes, tr::proc(), super::COL_PROCESSES),
+        col(Column::Network, tr::total(), COL_BYTES).tip(tr::period_traffic_tip()),
+        col(Column::Received, tr::received(), COL_BYTES),
+        col(Column::Sent, tr::sent(), COL_BYTES),
+        col(Column::Average, tr::avg_rate(), COL_RATE).tip(tr::average_traffic_tip()),
     ]
 }
 
@@ -133,18 +130,9 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
 /// unelevated, how to get it; elevated, that the trace failed.
 pub(super) fn unavailable(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
     if view.elevated {
-        notice(
-            "Traffic per application could not be counted: the network event trace did \
-             not start (see the log).",
-        )
+        notice(tr::traffic_count_failed())
     } else {
-        view.restart_notice(
-            "Data received and sent per application since the clear is counted by a \
-             kernel event trace, which Windows lets only administrators start. "
-                .into(),
-            "to count it.",
-            cx,
-        )
+        view.restart_notice(tr::traffic_count_note().into(), tr::to_count_it(), cx)
     }
 }
 
@@ -155,17 +143,13 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
         let all = network.total();
         let (received, sent) = (format_bytes(all.received), format_bytes(all.sent));
         lines.push(Note::info(
-            format!(
-                "Counted {received} received and {sent} sent over {}. Loopback traffic is \
-                 included; the Network view counts only what the adapters carry.",
-                format_period(network.covered),
-            ),
-            format!("In {received}, out {sent}"),
+            tr::traffic_counted(&received, &sent, format_period(network.covered)),
+            tr::in_received_out_sent(&received, &sent),
         ));
     }
     lines.push(Note::legend(&[
-        ("Received", RECEIVED_COLOR),
-        ("Sent", SENT_COLOR),
+        (tr::received(), RECEIVED_COLOR),
+        (tr::sent(), SENT_COLOR),
     ]));
     lines
 }
@@ -284,42 +268,34 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(
                 big_numbers()
-                    .child(big_number("Received", format_bytes(t.received)))
-                    .child(big_number("Sent", format_bytes(t.sent))),
+                    .child(big_number(tr::received(), format_bytes(t.received)))
+                    .child(big_number(tr::sent(), format_bytes(t.sent))),
             )
-            .child(heading("Received and sent"))
+            .child(heading(tr::received_and_sent()))
             .child(breakdown_detail(
                 &[
-                    bytes("Received", RECEIVED_COLOR, t.received),
-                    bytes("Sent", SENT_COLOR, t.sent),
+                    bytes(tr::received(), RECEIVED_COLOR, t.received),
+                    bytes(tr::sent(), SENT_COLOR, t.sent),
                 ],
                 total(t) as f64,
             ))
-            .child(kv("Average rate", average(t, network)))
+            .child(kv(tr::average_rate(), average(t, network)))
             .child(kv(
-                "Processes",
-                format!(
-                    "{} seen, {} started, {} exited",
-                    app.processes.len(),
-                    app.started,
-                    app.exited
-                ),
+                tr::processes(),
+                tr::seen_started_exited(app.processes.len(), app.started, app.exited),
             ))
-            .child(heading("Processes"))
-            .child(small_header("Process", ["Received", "Sent", "Total"]))
+            .child(heading(tr::processes()))
+            .child(small_header(
+                tr::process(),
+                [tr::received(), tr::sent(), tr::total()],
+            ))
             .children(process_rows)
             .when(more_processes > 0, |d| {
-                d.child(muted(format!("{more_processes} more processes")))
+                d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(muted(
-                "Connections and ports are shown for the last refresh: Period › Last \
-                 refresh.",
-            ))
+            .child(muted(tr::connections_interval_note()))
             .when(app.kind == AppKind::Kernel, |d| {
-                d.child(muted(
-                    "File sharing (SMB) and other kernel-mode network clients run in \
-                     the System process.",
-                ))
+                d.child(muted(tr::smb_note()))
             }),
     )
 }

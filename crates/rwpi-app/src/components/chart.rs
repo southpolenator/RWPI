@@ -1,6 +1,7 @@
 //! Time-series charts drawn on a canvas. Time runs right to left from the newest
 //! sample at a fixed time per pixel, so a wider chart shows more history.
 
+use crate::i18n as tr;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
@@ -215,7 +216,7 @@ pub fn time_axis(per_px: Duration) -> Canvas<()> {
         move |bounds, (), window, cx| {
             let shown = per_px.mul_f32(f32::from(bounds.size.width));
             paint_label(&format_ago(shown), TextAlign::Left, bounds, window, cx);
-            paint_label("now", TextAlign::Right, bounds, window, cx);
+            paint_label(tr::now(), TextAlign::Right, bounds, window, cx);
         },
     )
 }
@@ -224,11 +225,11 @@ pub fn time_axis(per_px: Duration) -> Canvas<()> {
 fn format_ago(d: Duration) -> String {
     let s = d.as_secs();
     if s < 120 {
-        format!("{s} s ago")
+        tr::seconds_ago(s)
     } else if s < 2 * 3600 {
-        format!("{} min ago", s / 60)
+        tr::minutes_ago(s / 60)
     } else {
-        format!("{} h ago", s / 3600)
+        tr::hours_ago(s / 3600)
     }
 }
 
