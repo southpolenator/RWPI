@@ -2,6 +2,7 @@
 name = "rwpi-app"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.100"
 license.workspace = true
 
 [[bin]]

@@ -2293,10 +2293,14 @@ unreadable by a scan (202), and the driver files only LocalSystem can read.
 
 ## Building and running
 
-```sh
-cargo run --release -p rwpi-app   # build and run the app
-cargo build --workspace           # build everything (quality gate)
-cargo test --workspace            # tests
+For Windows setup and troubleshooting, see [Build and run](README.md#build-and-run).
+`rwpi-app` declares Rust 1.100 as its minimum because `gpui-pre` 0.3.16 uses
+`std::mem::DropGuard`. Recheck this minimum when updating GPUI.
+
+```powershell
+cargo run --release --locked -p rwpi-app   # build and run the app
+cargo build --workspace                    # build everything (quality gate)
+cargo test --workspace                     # tests
 ```
 
 The first build compiles GPUI and takes several minutes (per profile).
@@ -2305,8 +2309,8 @@ Run, evaluate and profile the **release** build: it is what users run, and debug
 builds are unoptimized and much slower (page scans, `attribute()`, GPUI layout), so
 their timings mislead. Debug builds are for debugging only. Timings in this file
 are from release builds; measure new collectors and views the same way.
-Build `rwpi-service` in release mode before running `rwpi-app` so the Service
-page in Settings can install the matching build.
+To install or update the optional service from Settings, build both executables
+with `cargo build --release --locked -p rwpi-app -p rwpi-service` before launch.
 
 ## Status
 

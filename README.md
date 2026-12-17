@@ -15,16 +15,51 @@ and widgets, which demand what they show; see [PROJECT.md](PROJECT.md), "Data pr
 
 ## Build and run
 
-Requires a Rust toolchain (`rustup`) and the Visual Studio C++ build tools.
+### Prerequisites
 
-```sh
-cargo run --release -p rwpi-app
+On **Windows 10 or 11 (x64)**, install the following tools.
+
+1. In [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/),
+   select **Desktop development with C++**. Include the MSVC x64/x86 build
+   tools and a Windows 10 or 11 SDK. The SDK supplies `fxc.exe` for GPUI's
+   shaders and `rc.exe` for the application icon.
+2. Install [Rust via rustup](https://rustup.rs/) using the default x64 MSVC
+   toolchain. RWPI needs **Rust 1.100.0 or newer**.
+
+Open a new PowerShell window in the repository root. If you already have Rust,
+update it first. Check that `rustc` reports at least 1.100.0 and the host
+`x86_64-pc-windows-msvc`.
+
+```powershell
+rustup update stable
+rustc -Vv
 ```
 
-Run and profile the release build; debug builds are much slower and only meant for
-debugging.
+### Run the app
+
+```powershell
+cargo run --release --locked -p rwpi-app
+```
+
+The first build takes several minutes to compile GPUI. To launch RWPI again,
+open `target\release\rwpi.exe`. The app runs without administrator rights or
+the optional service. Use the release build for performance measurements.
+
+**Getting `E0658` for `drop_guard`?** The pinned `gpui-pre` 0.3.16 uses
+[`std::mem::DropGuard`](https://doc.rust-lang.org/stable/std/mem/struct.DropGuard.html),
+which became stable in Rust 1.100.0. If `rustc -Vv` still shows an older
+compiler after the update, check `rustup show` for an override. You can select
+the updated toolchain for just this command with
+`cargo +stable run --release --locked -p rwpi-app`.
 
 ### The RWPI service: elevated data without running the UI as administrator
+
+To install or update the service, close RWPI and build both executables together.
+
+```powershell
+cargo build --release --locked -p rwpi-app -p rwpi-service
+.\target\release\rwpi.exe
+```
 
 Settings › Service › Install installs the RWPI service (one UAC prompt): it copies
 `rwpi-service.exe` from next to `rwpi.exe` to `%ProgramFiles%\RWPI` and starts it
@@ -40,19 +75,21 @@ chart, so the charts are not empty when RWPI starts; Settings › Refresh ›
 While RWPI is closed sets how often it samples them, plugged in (every 5 s by
 default) and on battery (every 15 s), or turns it off. See [PROJECT.md](PROJECT.md), "The RWPI service".
 
-While developing, the service can also run from a console:
+For development, you can run the service without installing it. After building
+both executables, run this in an administrator PowerShell window.
 
-```sh
-cargo build --release -p rwpi-app -p rwpi-service
-target/release/rwpi-service.exe     # in an administrator terminal
-RWPI_SERVICE_CONSOLE=1 target/release/rwpi.exe
+```powershell
+.\target\release\rwpi-service.exe --console
 ```
 
-The UI uses a service it did not find installed only with `RWPI_SERVICE_CONSOLE`
-set.
+Leave it running and start the app from a second, unelevated PowerShell window
+in the repository root. The environment variable lets the UI find the console
+service.
 
-The first build takes several minutes because GPUI and gpui-component are compiled
-(versions pinned in `Cargo.toml`).
+```powershell
+$env:RWPI_SERVICE_CONSOLE = '1'
+.\target\release\rwpi.exe
+```
 
 ### Logs
 
