@@ -345,8 +345,8 @@ impl Choice for ToolbarButtons {
     fn label(self) -> &'static str {
         match self {
             Self::Text => "Icon + text",
-            Self::ShortText => "Icon + short text",
-            Self::TextBelow => "Text under icon",
+            Self::ShortText => "Icon + short",
+            Self::TextBelow => "Under icon",
             Self::IconOnly => "Icon only",
         }
     }

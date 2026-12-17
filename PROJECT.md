@@ -101,7 +101,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Refresh, Scanning, Display, Service), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Appearance, Refresh, Applications, Service; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     build.rs              embeds resources/rwpi.rc into rwpi.exe (embed-resource)
@@ -238,7 +238,7 @@ CPU tab's total load are the same readings.
   (green) when the elevated RWPI service collects what needs administrator
   rights, a red shield (click to restart elevated) otherwise; and a gear button
   opening Settings.
-- The toolbar's look is the user's (Settings › Display › Toolbar,
+- The toolbar's look is the user's (Settings › Appearance › Toolbar and Live usage on tabs,
   `components::toolbar::Layout`), so it can take less room: **position** top
   (default), left, right or bottom; **buttons** icon + text,
   icon + short text (default; `Area::short_label`, at most four letters: "Net", "Apps"),
@@ -293,8 +293,16 @@ CPU tab's total load are the same readings.
   "Close" dismisses it. Its options are button groups (`components::choice::buttons`,
   gpui-component's `ButtonGroup`), the same control as Applications' options, so
   a theme restyles both at once; the other views' controls are still hand-made.
-  Options are grouped into tabs (currently Refresh, Scanning, Display, Service; to be
-  regrouped by view once there are more). The dialog has a fixed size, shrunk to
+  Options are grouped by what they change into tabs (Appearance; Refresh: how
+  often the views read their data, open and, through the service, closed;
+  Applications; Service), each a column of framed groups: a header strip
+  with the group's name, a badge for what it needs ("administrator",
+  "service") and a Reset link shown once something in it differs from the
+  defaults (`Group`; Reset all in the footer). A setting's explanation is in
+  the tooltip of an ⓘ after its label. Choices are button groups, on/off
+  options switches (`choice::switch`), nothing else. One update speed sets
+  every view's; "Per view" opens a row per view the machine has. Advanced
+  options (the memory scan's) start collapsed. The dialog has a fixed size, shrunk to
   fit a small window, and its tab's content scrolls. It is `deferred` above the
   page.
 - Optional hardware and Windows features are hidden where the machine lacks
@@ -321,7 +329,7 @@ CPU tab's total load are the same readings.
   not move the entries after it. Legend values are right-aligned in it, key
   figures left-aligned.
 - Colours and sizes come from `theme.rs`; do not hard-code colours in views.
-- **Theme** (Settings › Display › Theme): As system (default), Dark or Light.
+- **Theme** (Settings › Appearance › Theme): As system (default), Dark or Light.
   Dark is Task Manager's (Windows 11): neutral greys without a tint
   (content `#191919`, toolbar `#202020`), white text, `#c5c5c5` secondary
   text; Light is Windows 11's light look. The neutral colours are functions
@@ -387,8 +395,8 @@ CPU tab's total load are the same readings.
   to 0.45, `heat`), and nothing shows as a faint "·", so heavy users stand
   out. What a column means is in its header's tooltip ("–" in RAM's), not in
   the footer. The totals row (off by default: it may repeat what the RAM and
-  CPU views show) and the shading (on) are Settings › Display › Applications ›
-  Summary (`Settings::totals`, `shading`, a `Switch` each); "·" always.
+  CPU views show) and the shading (on) are Settings › Applications ›
+  Table (`Settings::totals`, `shading`, a `Switch` each); "·" always.
   Summary's detail panel lists the selected row's figures as lines of
   label, value and a "Details" link to that page (`summary::facts`, `Fact`),
   one per page the machine has, Power included ("–" when not measured), the
@@ -482,7 +490,7 @@ view and collector follows these rules (the current mechanism is described under
   RWPI: no visible cost with ordinary traffic, 6 ms of CPU per second at 2.6 GB/s
   of loopback TCP and 32 ms/s under 194,000 UDP datagrams per second (the worst
   case: one event per datagram), under the 50 ms/s limit set for it. Settings ›
-  Scanning › "Count: Only while shown" stops it while no Applications page
+  Applications › Network and disk I/O › "Count: Only while shown" stops it while no Applications page
   shows network data or the period.
 - Deliberate exception: elevated, a second trace session counts physical disk
   reads and writes per process as long as the app runs, for the same
@@ -526,7 +534,7 @@ view and collector follows these rules (the current mechanism is described under
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
 - Deliberate exception, the user's choice: the RWPI service samples every
-  chart's source at Settings › Service › Background refresh (normal, every 5 s,
+  chart's source at Settings › Refresh › While RWPI is closed (normal, every 5 s,
   plugged in; low, every 15 s, on battery; or off) while Windows runs, RWPI
   open or not: ~2.6 ms of CPU per reading, ~0.5 ms/s at 5 s, ~0.2 ms/s at
   15 s, and meanwhile keeps the trace session for Windows' energy estimates
@@ -834,8 +842,8 @@ sample, or, when that is longer than 30 s (sampling was paused) or shorter than
 200 ms (the first sample), over a fresh 200 ms span the collector waits out once.
 PDH now and then cannot compute a rate (`PDH_CALC_NEGATIVE_DENOMINATOR`; seen in
 8 of 600 reads 50 ms apart); such a sample is measured once more over a fresh span.
-The loads and speeds are sampled as long as the app does (`CpuData`), at Settings › Refresh › CPU: update
-speed (as the System view's): full samples while the view is shown, only the
+The loads and speeds are sampled as long as the app does (`CpuData`), at Settings › Refresh › Update speed
+(per view): full samples while the view is shown, only the
 charts' loads and speeds otherwise (see "Battery and CPU use"). `core::history::History` is
 shared with the RAM Usage chart.
 
@@ -910,7 +918,7 @@ chart on its own scale, tagged with its type ("Virtual" for virtual ones) and
 link speed. **Adapter details**: type, link speed, counters since the adapter
 started, MAC, MTU and the IP configuration (addresses one per line). The chart
 history is kept as for CPU and RAM (an hour, `NetworkHistory`; a point is ~90
-bytes plus 24 per adapter). Settings › Refresh › Network: update speed (as the
+bytes plus 24 per adapter). Settings › Refresh › Update speed (per view; as the
 System view's).
 
 **Applications › Network** lists the applications of the CPU sample taken in the
@@ -937,7 +945,7 @@ time, so `AppNetworkCollector` adds up what the trace counts
 app's start, or Clear, which resets it with the CPU period). Every drain of the
 trace feeds both the last-refresh rates and the period; PIDs are resolved by the
 CPU period's processes, which include those that exited during it. With
-Settings › Scanning › "Count: Always" (the default) the session runs as
+Settings › Applications › Network and disk I/O › "Count: Always" (the default) the session runs as
 long as the app does, so the period counts traffic while the pages are hidden;
 with "Only while shown" it stops (`pause`) and the period says for how much of
 it traffic was counted (`NetworkPeriod::covered`). The page then lists the
@@ -995,7 +1003,7 @@ all disks stacked, the scale a power of two of at least 64 KB/s,
 tile per disk charting its active time 0–100 %, tagged SSD or HDD), and **Disk
 details** (type and bus, capacity, current figures, and each volume's space as a
 bar). The history is kept as for the other views (`DiskHistory`). Settings ›
-Refresh › Disk: update speed.
+Refresh › Update speed (per view).
 
 **Applications › Disk** lists the applications of the CPU sample. File I/O
 (read and write per second, from the CPU sample) is always shown; physical disk
@@ -1111,8 +1119,8 @@ took 0.77 s in a fresh process, once, on the Applications worker at startup.
 
 The NPU view (single page, toolbar tab "NPU") and Applications › NPU need no
 elevation. Both, the tab and Summary's NPU column exist only on a machine with an
-NPU (listed once at startup, `npu::adapters`); Settings › Refresh › NPU: update
-speed likewise.
+NPU (listed once at startup, `npu::adapters`); Settings › Refresh › Update speed
+(per view) likewise.
 
 | Data | Source |
 |------|--------|
@@ -1210,7 +1218,7 @@ overlapping. For the NPU they add up exactly
 ### Bluetooth data sources
 
 The Bluetooth view (single page, toolbar tab "Bluetooth") needs no elevation.
-It, the tab and Settings › Refresh › Bluetooth: update speed exist only on a
+It, the tab and Settings › Refresh › Update speed (per view) exist only on a
 machine with a Bluetooth radio (listed once at startup, `bluetooth::radios`).
 
 | Data | Source |
@@ -1284,7 +1292,7 @@ caused by the readings, at a resolution of ~0.05 ms per reading.
 ### Power data sources
 
 The Power view (single page, toolbar tab "Power") needs no elevation. It, the
-tab and Settings › Refresh › Power: update speed exist only on a machine with
+tab and Settings › Refresh › Update speed (per view) exist only on a machine with
 energy meters (an energy meter device interface, `GUID_DEVICE_ENERGY_METER`,
 listed at startup without opening PDH) or a battery.
 
@@ -1598,7 +1606,8 @@ apart: 536 ms per refresh with both, 263 ms without content matching, 244 ms
 without both (the breakdown saves more when fewer processes are reused, i.e. at
 longer intervals):
 
-- **Match shared memory: size and contents / size only.** Contents of shared memory
+- **Match contents: on / off** (was "Match shared memory: size and contents /
+  size only"). Contents of shared memory
   without a file are read only to tell views of different sections of one size
   apart. Size only matches by view size and position: more sharers are estimates
   (*), and unrelated sections of one size can count as shared.
@@ -1639,7 +1648,8 @@ refreshes rarely and lets the user choose (Settings, `settings.rs`):
   re-renders it).
 - **On battery**: same as plugged in, or manual only (default). The power source
   (`rwpi_data::collectors::power`, `GetSystemPowerStatus`) is checked every 30 s.
-- **Recheck all**, **Match shared memory** and **Content breakdown**: see "Scan
+- **Recheck all**, **Match contents** and **Content breakdown** (Settings ›
+  Applications › Memory scan): see "Scan
   performance".
 
 Provider workers (`rwpi-data/src/provider/worker.rs`) sleep on a condition variable until a
@@ -2105,7 +2115,7 @@ does not use it (another build: the protocol version differs), or uses one of
 another build. The toolbar's
 indicator shows the service icon (green) when the data comes from the elevated service.
 
-**Chart history** (Settings › Service › Background refresh;
+**Chart history** (Settings › Refresh › While RWPI is closed;
 `service/history.rs`). The service samples what every chart is drawn from
 (CPU loads, RAM usage, network, disk, GPU, NPU, Bluetooth and power) from
 Windows' start, RWPI open or not, and keeps the last hour (`HistoryKeeper`, a

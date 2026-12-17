@@ -1,7 +1,7 @@
 //! One of a few options, as gpui-component draws them: a group of buttons, the
 //! chosen one selected, or, where there is no room, a button naming the choice
-//! that opens a menu of them. Every view's options use it, so they look alike
-//! (and change look together, with the theme).
+//! that opens a menu of them; an on/off option as a switch. Every view's options
+//! use it, so they look alike (and change look together, with the theme).
 
 use std::rc::Rc;
 
@@ -14,6 +14,7 @@ use crate::theme;
 use gpui_component::{
     button::{Button, ButtonGroup},
     menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
     Selectable as _, Sizable as _,
 };
 
@@ -89,6 +90,24 @@ pub fn menu<V: 'static, T: Copy + PartialEq + 'static>(
                         }),
                 )
             })
+        })
+        .into_any_element()
+}
+
+/// An on/off option as gpui-component's switch, with "On" or "Off" after it.
+pub fn switch<V: 'static>(
+    id: &'static str,
+    on: bool,
+    cx: &mut Context<V>,
+    pick: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let view = cx.entity().downgrade();
+    Switch::new(id)
+        .checked(on)
+        .small()
+        .label(if on { "On" } else { "Off" })
+        .on_change(move |&on, _, cx| {
+            let _ = view.update(cx, |this, cx| pick(this, on, cx));
         })
         .into_any_element()
 }

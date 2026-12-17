@@ -1,28 +1,34 @@
-//! The Settings dialog: a modal panel over the window with one tab per group of
-//! options. Changes apply and are saved immediately; Escape, a click outside or
-//! "Close" dismisses it. The dialog shrinks with the window and its tab's content
-//! scrolls, so every option stays reachable.
+//! The Settings dialog: a modal panel over the window with one tab per area
+//! (Appearance, Refresh, Applications, Service), each a column of framed groups.
+//! Changes apply and are saved immediately; a group's Reset (shown once it
+//! differs from the defaults) and the footer's Reset all restore them. Escape, a
+//! click outside or "Close" dismisses it. The dialog shrinks with the window and
+//! its tab's content scrolls, so every option stays reachable.
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, AnyElement, Context, Div, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Stateful, Window,
+    div, prelude::*, px, rgb, rgba, svg, AnyElement, Context, Div, ElementId, EventEmitter,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Stateful, Window,
 };
 use rwpi_data::collectors::elevation;
 use rwpi_data::collectors::service_control::{self, Status};
-use rwpi_data::model::attribution::Noticeable;
 use rwpi_data::service::client::Refused;
 use rwpi_data::service::history::{Background, BackgroundSpeed};
 use rwpi_data::service::protocol;
 use rwpi_data::service::source::{with_running_service, Origin};
 
 use crate::{
+    assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON},
     components::{
         choice,
         scrollbar::{scroll_y, ScrollState},
-        widgets::{heading, muted},
+        tooltip,
+        widgets::muted,
     },
     provider::{DataProvider, Present, ServiceCheck},
-    settings::{Choice, Settings},
+    settings::{
+        Choice, ContentBreakdown, FigureOutline, Settings, SharedMatching, Switch, ToolbarUsage,
+        UpdateSpeed,
+    },
     theme,
 };
 
@@ -40,31 +46,200 @@ const BYTES_CHOICES: [(u64, &str); 4] = [
 const BACKDROP: u32 = 0x0000_0099;
 /// Size of the dialog when the window has room for it. Fixed, so switching tabs
 /// does not resize it.
-const WIDTH: f32 = 560.;
-const HEIGHT: f32 = 480.;
+const WIDTH: f32 = 600.;
+const HEIGHT: f32 = 540.;
 /// Least space kept between the dialog and the window edges.
 const MARGIN: f32 = 16.;
+/// Width of a row's label; the controls line up after it.
+const LABEL_WIDTH: f32 = 150.;
 
-/// A group of options, shown as one tab.
+/// A tab of the dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Appearance,
     Refresh,
-    Scanning,
-    Display,
+    Applications,
     Service,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Refresh, Tab::Scanning, Tab::Display, Tab::Service];
+    const ALL: [Tab; 4] = [
+        Tab::Appearance,
+        Tab::Refresh,
+        Tab::Applications,
+        Tab::Service,
+    ];
 
     fn label(self) -> &'static str {
         match self {
+            Tab::Appearance => "Appearance",
             Tab::Refresh => "Refresh",
-            Tab::Scanning => "Scanning",
-            Tab::Display => "Display",
+            Tab::Applications => "Applications",
             Tab::Service => "Service",
         }
     }
+}
+
+/// A group of the app's own settings, which its Reset restores to the defaults.
+/// Every setting the dialog shows is in exactly one (`tests`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    Theme,
+    Toolbar,
+    Usage,
+    Speeds,
+    AppsRefresh,
+    Table,
+    Counting,
+    Scan,
+}
+
+impl Group {
+    const ALL: [Group; 8] = [
+        Group::Theme,
+        Group::Toolbar,
+        Group::Usage,
+        Group::Speeds,
+        Group::AppsRefresh,
+        Group::Table,
+        Group::Counting,
+        Group::Scan,
+    ];
+
+    fn reset(self, s: &mut Settings) {
+        let d = Settings::default();
+        match self {
+            Group::Theme => s.theme = d.theme,
+            Group::Toolbar => {
+                s.toolbar_position = d.toolbar_position;
+                s.toolbar_buttons = d.toolbar_buttons;
+            }
+            Group::Usage => {
+                s.toolbar_usage = d.toolbar_usage;
+                s.meter_color = d.meter_color;
+                s.figure_outline = d.figure_outline;
+            }
+            Group::Speeds => {
+                for view in VIEWS {
+                    (view.set)(s, (view.get)(&d));
+                }
+            }
+            Group::AppsRefresh => {
+                s.refresh = d.refresh;
+                s.on_battery = d.on_battery;
+            }
+            Group::Table => {
+                s.totals = d.totals;
+                s.shading = d.shading;
+                s.uncertainty_marks = d.uncertainty_marks;
+            }
+            Group::Counting => s.traces = d.traces,
+            Group::Scan => {
+                s.recheck = d.recheck;
+                s.shared_matching = d.shared_matching;
+                s.content_breakdown = d.content_breakdown;
+            }
+        }
+    }
+
+    /// Whether anything in the group differs from the defaults.
+    fn changed(self, s: &Settings) -> bool {
+        let mut reset = s.clone();
+        self.reset(&mut reset);
+        reset != *s
+    }
+}
+
+/// A view with an update speed of its own.
+struct ViewSpeed {
+    id: &'static str,
+    label: &'static str,
+    /// What a reading costs, in the label's tooltip.
+    tip: &'static str,
+    shown: fn(Present) -> bool,
+    get: fn(&Settings) -> UpdateSpeed,
+    set: fn(&mut Settings, UpdateSpeed),
+}
+
+const VIEWS: [ViewSpeed; 8] = [
+    ViewSpeed {
+        id: "speed-ram",
+        label: "RAM",
+        tip: "Memory counters, ~0.1 ms a reading; the System view's snapshot (~4 ms) only \
+              while it is shown. One pixel of its chart is half a second, the fastest speed.",
+        shown: |_| true,
+        get: |s| s.system_update,
+        set: |s, v| s.system_update = v,
+    },
+    ViewSpeed {
+        id: "speed-cpu",
+        label: "CPU",
+        tip: "Processor counters, ~0.3 ms a reading; process counts only while the view is \
+              shown.",
+        shown: |_| true,
+        get: |s| s.cpu_update,
+        set: |s, v| s.cpu_update = v,
+    },
+    ViewSpeed {
+        id: "speed-network",
+        label: "Network",
+        tip: "Adapter counters, ~0.6 ms a reading; IP configuration is read again only when \
+              Windows reports a change.",
+        shown: |_| true,
+        get: |s| s.network_update,
+        set: |s, v| s.network_update = v,
+    },
+    ViewSpeed {
+        id: "speed-disk",
+        label: "Disk",
+        tip: "Disk counters, ~0.2 ms a reading; free space only while the view is shown.",
+        shown: |_| true,
+        get: |s| s.disk_update,
+        set: |s, v| s.disk_update = v,
+    },
+    ViewSpeed {
+        id: "speed-gpu",
+        label: "GPU",
+        tip: "GPU statistics, ~0.1 ms a reading.",
+        shown: |p| p.gpu,
+        get: |s| s.gpu_update,
+        set: |s, v| s.gpu_update = v,
+    },
+    ViewSpeed {
+        id: "speed-npu",
+        label: "NPU",
+        tip: "NPU statistics, ~20 µs a reading.",
+        shown: |p| p.npu,
+        get: |s| s.npu_update,
+        set: |s, v| s.npu_update = v,
+    },
+    ViewSpeed {
+        id: "speed-bluetooth",
+        label: "Bluetooth",
+        tip: "Bluetooth counters, ~0.2 ms a reading; which devices are connected only when \
+              the connections change.",
+        shown: |p| p.bluetooth,
+        get: |s| s.bluetooth_update,
+        set: |s, v| s.bluetooth_update = v,
+    },
+    ViewSpeed {
+        id: "speed-power",
+        label: "Power",
+        tip: "Energy counters, the battery's state and thermal zones, ~1 ms a reading.",
+        shown: |p| p.power,
+        get: |s| s.power_update,
+        set: |s, v| s.power_update = v,
+    },
+];
+
+/// The speed every shown view updates at, or `None` when they differ.
+fn common_speed(settings: &Settings, present: Present) -> Option<UpdateSpeed> {
+    let mut speeds = VIEWS
+        .iter()
+        .filter(|view| (view.shown)(present))
+        .map(|view| (view.get)(settings));
+    let first = speeds.next()?;
+    speeds.all(|speed| speed == first).then_some(first)
 }
 
 /// Emitted when the dialog should close; `RootView` owns it.
@@ -73,12 +248,19 @@ pub struct Dismissed;
 pub struct SettingsDialog {
     focus: FocusHandle,
     tab: Tab,
-    /// The RWPI service's state, read when the Service tab is shown and after
-    /// each action.
+    /// The per-view update speeds are shown (opened when they differ).
+    per_view: bool,
+    /// The memory scan's options are shown (opened when they are not the
+    /// defaults).
+    scan_options: bool,
+    /// The RWPI service's state, read when the Refresh or Service tab is shown
+    /// and after each action.
     service: Option<Status>,
     /// How often the running service samples the charts in the background;
     /// `None` until read (or without a running service).
     background: Option<Background>,
+    /// Why the background speeds could not be set.
+    background_error: Option<String>,
     /// The running service refused this user: it serves administrators only.
     refused: bool,
     /// The service hands other users' command lines to clients that are not
@@ -102,11 +284,17 @@ impl Focusable for SettingsDialog {
 
 impl SettingsDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let settings = cx.global::<Settings>();
+        let per_view = common_speed(settings, Present::of(cx)).is_none();
+        let scan_options = Group::Scan.changed(settings);
         Self {
             focus: cx.focus_handle(),
-            tab: Tab::Refresh,
+            tab: Tab::Appearance,
+            per_view,
+            scan_options,
             service: None,
             background: None,
+            background_error: None,
             refused: false,
             command_lines_unelevated: false,
             busy: None,
@@ -128,7 +316,7 @@ impl SettingsDialog {
     fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            if tab == Tab::Service {
+            if matches!(tab, Tab::Refresh | Tab::Service) {
                 self.read_service();
                 self.read_background(cx);
             }
@@ -157,58 +345,532 @@ impl SettingsDialog {
             }))
     }
 
-    /// The shown tab's options, followed by their defaults.
+    /// The shown tab's groups.
     fn content(&self, cx: &mut Context<Self>) -> Div {
-        let (section, defaults) = match self.tab {
-            Tab::Refresh => (
-                self.refresh_section(cx),
-                "Defaults: System, CPU, Network, Disk, GPU, NPU, Bluetooth and Power normal (1 s); \
-                 Applications every 15 s, manual only on battery."
-                    .to_owned(),
-            ),
-            Tab::Scanning => (
-                self.scanning_section(cx),
-                "Defaults: never recheck, size and contents, content breakdown on, network \
-                 and disk I/O counted always."
-                    .to_owned(),
-            ),
-            Tab::Service => (
-                self.service_section(cx),
-                "Defaults: background refresh normal (5 s), low (15 s) on battery; other users' \
-                 command lines for administrator RWPI only. Installing \
-                 and removing the service ask for administrator rights once. The service \
-                 program is copied to Program Files and starts with Windows."
-                    .to_owned(),
-            ),
-            Tab::Display => {
-                let marks = Noticeable::default();
-                (
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(self.theme_section(cx))
-                        .child(self.toolbar_section(cx))
-                        .child(self.summary_section(cx))
-                        .child(self.uncertainty_section(cx)),
-                    format!(
-                        "Defaults: theme as system; toolbar at the top, icon + short text, usage \
-                         on the next line, meters by usage, no outline; Summary without totals, \
-                         shaded; marks on, {}% and {} MiB.",
-                        marks.fraction * 100.,
-                        marks.min_bytes / MIB
-                    ),
-                )
+        let groups = match self.tab {
+            Tab::Appearance => vec![
+                self.theme_group(cx),
+                self.toolbar_group(cx),
+                self.usage_group(cx),
+            ],
+            Tab::Refresh => vec![self.speeds_group(cx), self.background_group(cx)],
+            Tab::Applications => vec![
+                self.apps_refresh_group(cx),
+                self.table_group(cx),
+                self.counting_group(cx),
+                self.scan_group(cx),
+            ],
+            Tab::Service => {
+                let mut groups = vec![self.service_group(cx)];
+                if self.installed() && self.busy.is_none() {
+                    groups.push(self.privacy_group(cx));
+                }
+                groups
             }
         };
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .px_5()
             .py_4()
-            .child(section)
-            .child(muted(defaults))
+            .children(groups)
+    }
+
+    /// Restores `group`'s defaults; shown only when something in it differs.
+    fn reset_link(&self, group: Group, cx: &mut Context<Self>) -> Option<AnyElement> {
+        group.changed(cx.global::<Settings>()).then(|| {
+            link(("reset", group as usize), "Reset")
+                .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |s| group.reset(s))))
+                .into_any_element()
+        })
+    }
+
+    fn theme_group(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.global::<Settings>().theme;
+        group(
+            "Theme",
+            None,
+            self.reset_link(Group::Theme, cx),
+            body().child(row(
+                "Colors",
+                Some(
+                    "\"As system\" follows Windows' app mode (Settings › Personalization › \
+                     Colors) and switches with it.",
+                ),
+                self.choices(cx, "theme", theme, |s, v| s.theme = v),
+            )),
+        )
+    }
+
+    fn toolbar_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        group(
+            "Toolbar",
+            None,
+            self.reset_link(Group::Toolbar, cx),
+            body()
+                .child(row(
+                    "Position",
+                    None,
+                    self.choices(cx, "toolbar-position", settings.toolbar_position, |s, v| {
+                        s.toolbar_position = v
+                    }),
+                ))
+                .child(row(
+                    "Buttons",
+                    Some("Short text and icons alone leave the full name in the tab's tooltip."),
+                    self.choices(cx, "toolbar-buttons", settings.toolbar_buttons, |s, v| {
+                        s.toolbar_buttons = v
+                    }),
+                )),
+        )
+    }
+
+    fn usage_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        let off = settings.toolbar_usage == ToolbarUsage::Off;
+        group(
+            "Live usage on tabs",
+            None,
+            self.reset_link(Group::Usage, cx),
+            body()
+                .child(row(
+                    "Show usage",
+                    Some(
+                        "The live figure on the CPU, RAM, Network, Disk, GPU, NPU, Bluetooth \
+                         and Power tabs. \"Background\" shows it only as a meter filling the \
+                         tab, with the figure in the tab's tooltip.",
+                    ),
+                    self.choices(cx, "toolbar-usage", settings.toolbar_usage, |s, v| {
+                        s.toolbar_usage = v
+                    }),
+                ))
+                .child(
+                    row(
+                        "Meter color",
+                        Some(
+                            "\"By usage\" colours a meter from green when idle through yellow \
+                             and orange to red when full.",
+                        ),
+                        self.choices(cx, "toolbar-meter-color", settings.meter_color, |s, v| {
+                            s.meter_color = v
+                        }),
+                    )
+                    .when(off, dimmed),
+                )
+                .child(
+                    row(
+                        "Outline the figure",
+                        Some("A 1 px outline sets the figure apart from any meter colour."),
+                        choice::switch(
+                            "toolbar-figure-outline",
+                            settings.figure_outline == FigureOutline::On,
+                            cx,
+                            |this: &mut Self, on, cx| {
+                                this.update(cx, |s| {
+                                    s.figure_outline = if on {
+                                        FigureOutline::On
+                                    } else {
+                                        FigureOutline::Off
+                                    }
+                                })
+                            },
+                        ),
+                    )
+                    .when(off, dimmed),
+                ),
+        )
+    }
+
+    fn speeds_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        let present = Present::of(cx);
+        let common = common_speed(&settings, present);
+        let all = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(choice::buttons(
+                "update-speed",
+                UpdateSpeed::ALL
+                    .iter()
+                    .map(|&speed| (Some(speed), speed.label())),
+                common,
+                cx,
+                |this: &mut Self, speed, cx| {
+                    if let Some(speed) = speed {
+                        this.update(cx, |s| {
+                            for view in VIEWS {
+                                (view.set)(s, speed);
+                            }
+                        })
+                    }
+                },
+            ))
+            .when(common.is_none(), |d| d.child(muted("per view")));
+        let expander = expander(
+            "per-view",
+            "Per view",
+            self.per_view,
+            (common.is_none() && !self.per_view).then_some("set separately"),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.per_view = !this.per_view;
+            cx.notify();
+        }));
+        let per_view = self.per_view.then(|| {
+            body().gap_2().children(
+                VIEWS
+                    .iter()
+                    .filter(|view| (view.shown)(present))
+                    .map(|view| {
+                        let set = view.set;
+                        sub_row(
+                            view.label,
+                            Some(view.tip),
+                            choice::buttons(
+                                view.id,
+                                UpdateSpeed::ALL.iter().map(|&speed| (speed, speed.label())),
+                                (view.get)(&settings),
+                                cx,
+                                move |this: &mut Self, speed, cx| {
+                                    this.update(cx, |s| set(s, speed))
+                                },
+                            ),
+                        )
+                    }),
+            )
+        });
+        group(
+            "While RWPI is open",
+            None,
+            self.reset_link(Group::Speeds, cx),
+            body()
+                .child(row(
+                    "Update speed",
+                    Some(
+                        "How often the views read their counters, as Task Manager's update \
+                         speed. The charts and the toolbar's figures are read while their view \
+                         is hidden too, so they show the app's whole history; the rest only \
+                         while the view is shown.",
+                    ),
+                    all,
+                ))
+                .child(expander)
+                .children(per_view)
+                .child(muted(
+                    "Cheap counters, at most about a millisecond a reading. Applications \
+                     refresh on their own schedule (Applications tab).",
+                )),
+        )
+    }
+
+    fn background_group(&self, cx: &mut Context<Self>) -> Div {
+        let reset =
+            self.background
+                .filter(|&b| b != Background::default())
+                .map(|_| {
+                    link("reset-background", "Reset")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_background(Background::default(), cx)
+                        }))
+                        .into_any_element()
+                });
+        let content = match self.background {
+            Some(background) => {
+                let mut speeds =
+                    |id: &'static str,
+                     current: BackgroundSpeed,
+                     with: fn(Background, BackgroundSpeed) -> Background| {
+                        choice::buttons(
+                            id,
+                            BackgroundSpeed::ALL
+                                .into_iter()
+                                .map(|speed| (speed, background_label(speed))),
+                            current,
+                            cx,
+                            move |this: &mut Self, speed, cx| {
+                                this.set_background(with(background, speed), cx)
+                            },
+                        )
+                    };
+                body()
+                    .child(row(
+                        "Plugged in",
+                        None,
+                        speeds("background-plugged", background.plugged, |b, speed| {
+                            Background {
+                                plugged: speed,
+                                ..b
+                            }
+                        }),
+                    ))
+                    .child(row(
+                        "On battery",
+                        None,
+                        speeds("background-battery", background.battery, |b, speed| {
+                            Background {
+                                battery: speed,
+                                ..b
+                            }
+                        }),
+                    ))
+            }
+            None if self.refused => body().child(muted(
+                "The service serves administrators only, and this user is not one.",
+            )),
+            None => body().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(muted("Needs the RWPI service running."))
+                    .child(
+                        link("open-service", "Service settings ›")
+                            .on_click(cx.listener(|this, _, _, cx| this.show(Tab::Service, cx))),
+                    ),
+            ),
+        };
+        group(
+            "While RWPI is closed",
+            Some(badge("service", theme::good())),
+            reset,
+            content
+                .when_some(self.background_error.clone(), |d, e| d.child(muted(e)))
+                .child(muted(
+                    "The service samples every view's charts from Windows' start and keeps \
+                     the last hour, which RWPI shows when it opens; about 2.6 ms of CPU a \
+                     reading. Off on both forgets the history.",
+                )),
+        )
+    }
+
+    fn apps_refresh_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        group(
+            "Refresh",
+            None,
+            self.reset_link(Group::AppsRefresh, cx),
+            body()
+                .child(row(
+                    "Refresh every",
+                    None,
+                    self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
+                ))
+                .child(row(
+                    "On battery",
+                    None,
+                    self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
+                ))
+                .child(muted(
+                    "One refresh for every Applications page, of what the shown page needs. \
+                     A memory scan reads every process's memory pages, which costs CPU time \
+                     and battery. The page's Refresh button refreshes on demand.",
+                )),
+        )
+    }
+
+    fn table_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        let marks = settings.uncertainty_marks;
+        // Thresholds stay visible, and editable, while marks are off.
+        let thresholds = marks.unwrap_or_default();
+        let on_off = |on| if on { Switch::On } else { Switch::Off };
+
+        // By index: the shares are floats, matched to the setting within rounding.
+        let percent = choice::buttons(
+            "percent",
+            PERCENT_CHOICES
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, label))| (Some(i), label)),
+            PERCENT_CHOICES
+                .iter()
+                .position(|&(percent, _)| (thresholds.fraction * 100. - percent).abs() < 1e-6),
+            cx,
+            |this: &mut Self, i, cx| {
+                let Some(&(percent, _)) = i.and_then(|i| PERCENT_CHOICES.get(i)) else {
+                    return;
+                };
+                this.update(cx, |s| {
+                    let mut t = s.uncertainty_marks.unwrap_or_default();
+                    t.fraction = percent / 100.;
+                    s.uncertainty_marks = Some(t);
+                })
+            },
+        );
+        let bytes = choice::buttons(
+            "bytes",
+            BYTES_CHOICES.iter().map(|&(bytes, label)| (bytes, label)),
+            thresholds.min_bytes,
+            cx,
+            |this: &mut Self, bytes, cx| {
+                this.update(cx, |s| {
+                    let mut t = s.uncertainty_marks.unwrap_or_default();
+                    t.min_bytes = bytes;
+                    s.uncertainty_marks = Some(t);
+                })
+            },
+        );
+        group(
+            "Table",
+            None,
+            self.reset_link(Group::Table, cx),
+            body()
+                .child(row(
+                    "Totals row",
+                    Some(
+                        "Summary: what the listed applications use together, at the top of \
+                         the table.",
+                    ),
+                    choice::switch(
+                        "summary-totals",
+                        settings.totals.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| this.update(cx, |s| s.totals = on_off(on)),
+                    ),
+                ))
+                .child(row(
+                    "Shading",
+                    Some(
+                        "Summary: each figure shaded by its share of the column's largest, \
+                         so heavy users stand out.",
+                    ),
+                    choice::switch(
+                        "summary-shading",
+                        settings.shading.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| this.update(cx, |s| s.shading = on_off(on)),
+                    ),
+                ))
+                .child(row(
+                    "Mark uncertain *",
+                    Some(
+                        "Windows does not say which processes share memory without a file, \
+                         so its sharers are inferred. Values that could be off because of \
+                         that are marked with *; almost every application has a little such \
+                         memory, so only values it could change noticeably are.",
+                    ),
+                    choice::switch("marks", marks.is_some(), cx, |this: &mut Self, on, cx| {
+                        this.update(cx, |s| {
+                            s.uncertainty_marks =
+                                on.then_some(s.uncertainty_marks.unwrap_or_default());
+                        })
+                    }),
+                ))
+                .child(sub_row("Off by at least", None, percent).when(marks.is_none(), dimmed))
+                .child(sub_row("and at least", None, bytes).when(marks.is_none(), dimmed)),
+        )
+    }
+
+    fn counting_group(&self, cx: &mut Context<Self>) -> Div {
+        let traces = cx.global::<Settings>().traces;
+        let elevated = matches!(
+            DataProvider::global(cx).apps.read(cx).origin(),
+            Origin::Service { elevated: true, .. } | Origin::Local { elevated: true }
+        );
+        group(
+            "Network and disk I/O",
+            (!elevated).then(|| badge("administrator", theme::warning())),
+            self.reset_link(Group::Counting, cx),
+            body()
+                .child(row(
+                    "Count",
+                    Some(
+                        "Network traffic and physical disk I/O per application come from \
+                         kernel event traces, which only administrators can start. Their \
+                         cost grows with activity; see PROJECT.md for measurements.",
+                    ),
+                    self.choices(cx, "traces", traces, |s, v| s.traces = v),
+                ))
+                .child(muted(
+                    "Windows keeps no running total of either, so \"Since clear\" includes \
+                     only what the traces counted: always, or only while an Applications \
+                     page shows them.",
+                )),
+        )
+    }
+
+    fn scan_group(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>().clone();
+        let expander = expander(
+            "scan-options",
+            if self.scan_options {
+                "Hide options"
+            } else {
+                "Show options"
+            },
+            self.scan_options,
+            Some("faster scans; private, total and \"freed if closed\" stay exact"),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.scan_options = !this.scan_options;
+            cx.notify();
+        }));
+        let options = self.scan_options.then(|| {
+            body()
+                .p_0()
+                .child(row(
+                    "Recheck all",
+                    Some(
+                        "Scans reuse what they found for processes that have not changed. \
+                         \"Recheck all\" also reads those again; only a file renamed while a \
+                         completely idle process maps it (as updaters do with DLLs) needs it.",
+                    ),
+                    self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
+                ))
+                .child(row(
+                    "Match contents",
+                    Some(
+                        "Reads shared memory without a file to tell sections of one size \
+                         apart. Off matches by view size and position only: faster, but more \
+                         sharers are estimates (*), and unrelated memory of one size can count \
+                         as shared.",
+                    ),
+                    choice::switch(
+                        "matching",
+                        settings.shared_matching == SharedMatching::Contents,
+                        cx,
+                        |this: &mut Self, on, cx| {
+                            this.update(cx, |s| {
+                                s.shared_matching = if on {
+                                    SharedMatching::Contents
+                                } else {
+                                    SharedMatching::SizeOnly
+                                }
+                            })
+                        },
+                    ),
+                ))
+                .child(row(
+                    "Content breakdown",
+                    Some(
+                        "Splits private memory into code, data and heap. Off is faster; \
+                         private memory then counts as \"Private, not classified\".",
+                    ),
+                    choice::switch(
+                        "breakdown",
+                        settings.content_breakdown == ContentBreakdown::On,
+                        cx,
+                        |this: &mut Self, on, cx| {
+                            this.update(cx, |s| {
+                                s.content_breakdown = if on {
+                                    ContentBreakdown::On
+                                } else {
+                                    ContentBreakdown::Off
+                                }
+                            })
+                        },
+                    ),
+                ))
+        });
+        group(
+            "Memory scan",
+            None,
+            self.reset_link(Group::Scan, cx),
+            body().child(expander).children(options),
+        )
     }
 
     /// Asks the running service, off the UI thread, for its background speeds.
@@ -235,6 +897,7 @@ impl SettingsDialog {
     /// Sets the service's background speeds, off the UI thread.
     fn set_background(&mut self, background: Background, cx: &mut Context<Self>) {
         self.background = Some(background);
+        self.background_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let set = cx
@@ -244,7 +907,7 @@ impl SettingsDialog {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = set {
-                    this.outcome = Some(format!("Background refresh: {e:#}"));
+                    this.background_error = Some(format!("Cannot set: {e:#}"));
                 }
                 this.read_background(cx);
             });
@@ -263,9 +926,16 @@ impl SettingsDialog {
         };
     }
 
+    fn installed(&self) -> bool {
+        matches!(
+            self.service,
+            Some(Status::Stopped | Status::Running { .. } | Status::Changing)
+        )
+    }
+
     /// The RWPI service: its state, where the data comes from, and what can be
     /// done with it.
-    fn service_section(&self, cx: &mut Context<Self>) -> Div {
+    fn service_group(&self, cx: &mut Context<Self>) -> Div {
         let origin = DataProvider::global(cx).apps.read(cx).origin();
         let state = match self.service {
             None => "Unknown".to_string(),
@@ -300,10 +970,6 @@ impl SettingsDialog {
             }
             Some(Status::Changing) | None => {}
         }
-        let installed = matches!(
-            self.service,
-            Some(Status::Stopped | Status::Running { .. } | Status::Changing)
-        );
         // Running but not used: most likely another build of RWPI installed it.
         let mismatch = matches!(self.service, Some(Status::Running { .. }))
             && matches!(origin, Origin::Local { .. })
@@ -329,108 +995,78 @@ impl SettingsDialog {
                     }))
             }
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("RWPI service"))
-            .child(muted(
-                "Collects what needs administrator rights (memory of every process, network and \
-                 disk use per process, short-lived processes), so this app runs without them.",
-            ))
-            .child(row("State", div().text_sm().child(state)))
-            .child(row("Data from", div().text_sm().child(used)))
-            .when(mismatch, |d| {
-                d.child(muted(
-                    "The service runs but this app does not use it: it may be from another \
-                     build of RWPI. Update it.",
+        group(
+            "RWPI service",
+            None,
+            None,
+            body()
+                .child(muted(
+                    "Collects what needs administrator rights (memory of every process, \
+                     network and disk use per process, short-lived processes), so this app \
+                     runs without them. Installing and removing it ask for administrator \
+                     rights once; it is copied to Program Files and starts with Windows.",
                 ))
-            })
-            .when(self.refused, |d| {
-                d.child(muted(
-                    "The service serves administrators only, and this user is not one: this app \
-                     collects its data itself.",
-                ))
-            })
-            .when(other_build, |d| {
-                d.child(muted(
-                    "The service is from another build of RWPI: this app uses it, but without \
-                     this build's changes. Update it.",
-                ))
-            })
-            .child(row("Service", controls))
-            .when_some(self.background, |d, background| {
-                let mut speeds =
-                    |id: &'static str,
-                     current: BackgroundSpeed,
-                     with: fn(Background, BackgroundSpeed) -> Background| {
-                        choice::buttons(
-                            id,
-                            BackgroundSpeed::ALL
-                                .into_iter()
-                                .map(|speed| (speed, background_label(speed))),
-                            current,
-                            cx,
-                            move |this: &mut Self, speed, cx| {
-                                this.set_background(with(background, speed), cx)
-                            },
-                        )
-                    };
-                d.child(heading("Background refresh"))
-                    .child(row(
-                        "Plugged in",
-                        speeds("background-plugged", background.plugged, |b, speed| {
-                            Background {
-                                plugged: speed,
-                                ..b
+                .child(row("State", None, div().text_sm().child(state)))
+                .child(row("Data from", None, div().text_sm().child(used)))
+                .when(mismatch, |d| {
+                    d.child(muted(
+                        "The service runs but this app does not use it: it may be from \
+                         another build of RWPI. Update it.",
+                    ))
+                })
+                .when(self.refused, |d| {
+                    d.child(muted(
+                        "The service serves administrators only, and this user is not one: \
+                         this app collects its data itself.",
+                    ))
+                })
+                .when(other_build, |d| {
+                    d.child(muted(
+                        "The service is from another build of RWPI: this app uses it, but \
+                         without this build's changes. Update it.",
+                    ))
+                })
+                .child(row("Service", None, controls))
+                .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome))),
+        )
+    }
+
+    fn privacy_group(&self, cx: &mut Context<Self>) -> Div {
+        group(
+            "Privacy",
+            None,
+            None,
+            body().child(row(
+                "Command lines",
+                Some(
+                    "Other users' command lines can hold passwords and tokens. The service \
+                     gives them only to RWPI running as administrator, unless allowed for any \
+                     RWPI here; any program you run could then read them through the \
+                     service. Changing it asks for administrator rights. Your own \
+                     processes' command lines are always read.",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(choice::buttons(
+                        "command-lines",
+                        [(false, "Administrator RWPI only"), (true, "Any RWPI")],
+                        self.command_lines_unelevated,
+                        cx,
+                        |this: &mut Self, on, cx| {
+                            if on != this.command_lines_unelevated {
+                                this.run_service_action(
+                                    ServiceAction::CommandLines(on),
+                                    "Command lines",
+                                    cx,
+                                );
                             }
-                        }),
+                        },
                     ))
-                    .child(row(
-                        "On battery",
-                        speeds("background-battery", background.battery, |b, speed| {
-                            Background {
-                                battery: speed,
-                                ..b
-                            }
-                        }),
-                    ))
-                    .child(muted(
-                        "How often the service samples the charts, from Windows' start, \
-                         whether RWPI is open or not; it keeps the last hour, which RWPI shows \
-                         when it starts. A reading of every chart costs the service about \
-                         4 ms of CPU. Off on both forgets the history.",
-                    ))
-            })
-            .when(installed && self.busy.is_none(), |d| {
-                d.child(heading("Command lines"))
-                    .child(row(
-                        "Other users'",
-                        choice::buttons(
-                            "command-lines",
-                            [(false, "Administrator RWPI only"), (true, "Any RWPI")],
-                            self.command_lines_unelevated,
-                            cx,
-                            |this: &mut Self, on, cx| {
-                                if on != this.command_lines_unelevated {
-                                    this.run_service_action(
-                                        ServiceAction::CommandLines(on),
-                                        "Command lines",
-                                        cx,
-                                    );
-                                }
-                            },
-                        ),
-                    ))
-                    .child(muted(
-                        "Command lines can hold passwords and tokens. The service gives other \
-                         users' processes' command lines only to RWPI running as administrator, \
-                         unless allowed for any RWPI here; any program you run could then read \
-                         them through the service. Changing it asks for administrator rights. \
-                         Your own processes' command lines are always read.",
-                    ))
-            })
-            .when_some(self.outcome.clone(), |d, outcome| d.child(muted(outcome)))
+                    .child(badge("UAC", theme::warning())),
+            )),
+        )
     }
 
     /// Runs `action` off the UI thread (installing waits for the UAC prompt),
@@ -473,346 +1109,12 @@ impl SettingsDialog {
         .detach();
     }
 
-    fn refresh_section(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>().clone();
-        let present = Present::of(cx);
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("System: update speed"))
-            .child(row(
-                "Update every",
-                self.choices(cx, "system-update", settings.system_update, |s, v| {
-                    s.system_update = v
-                }),
-            ))
-            .child(muted(
-                "Memory counters are cheap to read; the view samples only while it is \
-                 shown. One pixel of its chart is half a second, the fastest speed.",
-            ))
-            .child(heading("CPU: update speed"))
-            .child(row(
-                "Update every",
-                self.choices(cx, "cpu-update", settings.cpu_update, |s, v| {
-                    s.cpu_update = v
-                }),
-            ))
-            .child(muted(
-                "Processor counters are cheap to read. The charts are sampled even \
-                 while the view is hidden (about 0.2 ms each time), so they show the \
-                 app's whole history; speeds and process counts only while it is shown.",
-            ))
-            .child(heading("Network: update speed"))
-            .child(row(
-                "Update every",
-                self.choices(cx, "network-update", settings.network_update, |s, v| {
-                    s.network_update = v
-                }),
-            ))
-            .child(muted(
-                "Adapter counters are cheap to read. The charts are sampled even while \
-                 the view is hidden (well under a millisecond each time), so they show \
-                 the app's whole history; IP configuration is read again only when \
-                 Windows reports a change.",
-            ))
-            .child(heading("Disk: update speed"))
-            .child(row(
-                "Update every",
-                self.choices(cx, "disk-update", settings.disk_update, |s, v| {
-                    s.disk_update = v
-                }),
-            ))
-            .child(muted(
-                "Disk counters are cheap to read (about 0.2 ms each time) and are \
-                 sampled even while the view is hidden, so the charts show the app's \
-                 whole history; disk models and volumes are read once, free space with \
-                 every update while the view is shown.",
-            ))
-            .when(present.gpu, |d| {
-                d.child(heading("GPU: update speed"))
-                    .child(row(
-                        "Update every",
-                        self.choices(cx, "gpu-update", settings.gpu_update, |s, v| {
-                            s.gpu_update = v
-                        }),
-                    ))
-                    .child(muted(
-                        "GPU statistics are cheap to read (microseconds per engine) and \
-                         are sampled even while the view is hidden, so the charts show \
-                         the app's whole history.",
-                    ))
-            })
-            .when(present.npu, |d| {
-                d.child(heading("NPU: update speed"))
-                    .child(row(
-                        "Update every",
-                        self.choices(cx, "npu-update", settings.npu_update, |s, v| {
-                            s.npu_update = v
-                        }),
-                    ))
-                    .child(muted(
-                        "NPU statistics are cheap to read (microseconds each time) and are \
-                         sampled even while the view is hidden, so the charts show the \
-                         app's whole history.",
-                    ))
-            })
-            .when(present.bluetooth, |d| {
-                d.child(heading("Bluetooth: update speed"))
-                    .child(row(
-                        "Update every",
-                        self.choices(cx, "bluetooth-update", settings.bluetooth_update, |s, v| {
-                            s.bluetooth_update = v
-                        }),
-                    ))
-                    .child(muted(
-                        "Bluetooth counters and which devices are connected are cheap to \
-                         read (about a millisecond each time) and are sampled even while the \
-                         view is hidden, so the charts show the app's whole history.",
-                    ))
-            })
-            .when(present.power, |d| {
-                d.child(heading("Power: update speed"))
-                    .child(row(
-                        "Update every",
-                        self.choices(cx, "power-update", settings.power_update, |s, v| {
-                            s.power_update = v
-                        }),
-                    ))
-                    .child(muted(
-                        "Energy counters, the battery's state and thermal zones are cheap \
-                         to read (well under a millisecond each time) and are sampled even \
-                         while the view is hidden, so the charts show the app's whole \
-                         history.",
-                    ))
-            })
-            .child(heading("Applications: refresh"))
-            .child(muted(
-                "One refresh for the Applications views: the memory scan and the CPU \
-                 sample, each only when the shown page needs it. A memory scan reads \
-                 every process's memory pages, which costs CPU time and battery; CPU \
-                 is the average since the previous refresh. The Refresh button \
-                 refreshes on demand.",
-            ))
-            .child(row(
-                "Refresh every",
-                self.choices(cx, "refresh", settings.refresh, |s, v| s.refresh = v),
-            ))
-            .child(row(
-                "On battery",
-                self.choices(cx, "battery", settings.on_battery, |s, v| s.on_battery = v),
-            ))
-    }
-
-    fn scanning_section(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>().clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Applications: scan detail"))
-            .child(row(
-                "Recheck all",
-                self.choices(cx, "recheck", settings.recheck, |s, v| s.recheck = v),
-            ))
-            .child(muted(
-                "Scans reuse what they found for processes that have not changed. \
-                 \"Recheck all\" also reads those again; only a file renamed while a \
-                 completely idle process maps it (as updaters do with DLLs) needs it.",
-            ))
-            .child(row(
-                "Match shared memory",
-                self.choices(cx, "matching", settings.shared_matching, |s, v| {
-                    s.shared_matching = v
-                }),
-            ))
-            .child(row(
-                "Content breakdown",
-                self.choices(cx, "breakdown", settings.content_breakdown, |s, v| {
-                    s.content_breakdown = v
-                }),
-            ))
-            .child(muted(
-                "Faster options leave private, total and \"freed if closed\" figures \
-                 exact. \"Size only\" matches shared memory without a file by view size \
-                 and position, without reading it: more sharers are estimates (*), and \
-                 unrelated memory of one size can count as shared. Without the content \
-                 breakdown, private memory is not split into code, data and heap.",
-            ))
-            .child(heading(
-                "Applications: network and disk I/O (administrator)",
-            ))
-            .child(row(
-                "Count",
-                self.choices(cx, "traces", settings.traces, |s, v| s.traces = v),
-            ))
-            .child(muted(
-                "Network traffic and physical disk I/O per application come from \
-                 kernel event traces, which only administrators can start. Windows \
-                 keeps no running total of either, so \"Since clear\" includes only what \
-                 the traces counted: always, or only while an Applications page shows \
-                 them. Their cost grows with activity; see PROJECT.md for measurements.",
-            ))
-    }
-
-    fn theme_section(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.global::<Settings>().theme;
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Theme"))
-            .child(row(
-                "Colors",
-                self.choices(cx, "theme", theme, |s, v| s.theme = v),
-            ))
-            .child(muted(
-                "\"As system\" follows Windows' app mode (Settings › Personalization › \
-                 Colors) and switches with it.",
-            ))
-    }
-
-    fn summary_section(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>().clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Applications › Summary"))
-            .child(row(
-                "Totals row",
-                self.choices(cx, "summary-totals", settings.totals, |s, v| s.totals = v),
-            ))
-            .child(row(
-                "Shading",
-                self.choices(cx, "summary-shading", settings.shading, |s, v| {
-                    s.shading = v
-                }),
-            ))
-            .child(muted(
-                "The totals row adds up what the listed applications use, at the top of \
-                 the table. Shading colours each figure by its share of the column's \
-                 largest, so heavy users stand out.",
-            ))
-    }
-
-    fn toolbar_section(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>().clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Toolbar"))
-            .child(row(
-                "Position",
-                self.choices(cx, "toolbar-position", settings.toolbar_position, |s, v| {
-                    s.toolbar_position = v
-                }),
-            ))
-            .child(row(
-                "Buttons",
-                self.choices(cx, "toolbar-buttons", settings.toolbar_buttons, |s, v| {
-                    s.toolbar_buttons = v
-                }),
-            ))
-            .child(row(
-                "Usage",
-                self.choices(cx, "toolbar-usage", settings.toolbar_usage, |s, v| {
-                    s.toolbar_usage = v
-                }),
-            ))
-            .child(row(
-                "Meter color",
-                self.choices(cx, "toolbar-meter-color", settings.meter_color, |s, v| {
-                    s.meter_color = v
-                }),
-            ))
-            .child(row(
-                "Figure outline",
-                self.choices(
-                    cx,
-                    "toolbar-figure-outline",
-                    settings.figure_outline,
-                    |s, v| s.figure_outline = v,
-                ),
-            ))
-            .child(muted(
-                "Usage is the live figure on the CPU, RAM, Network, Disk, GPU, NPU, \
-                 Bluetooth and Power tabs. \"Background\" shows it only as a meter filling \
-                 the tab, with the figure in the tab's tooltip. \"By usage\" colours a meter from \
-                 green when idle through yellow and orange to red when full; the outline sets \
-                 the figure apart from any meter colour. Short text and icons alone leave the \
-                 full name in the tooltip.",
-            ))
-    }
-
-    fn uncertainty_section(&self, cx: &mut Context<Self>) -> Div {
-        let marks = cx.global::<Settings>().uncertainty_marks;
-        let on = marks.is_some();
-        // Thresholds stay visible, and editable, while marks are off.
-        let thresholds = marks.unwrap_or_default();
-
-        let marks_on = choice::buttons(
-            "marks",
-            [(true, "On"), (false, "Off")],
-            on,
-            cx,
-            |this: &mut Self, value, cx| {
-                this.update(cx, |s| {
-                    s.uncertainty_marks = value.then_some(s.uncertainty_marks.unwrap_or_default());
-                })
-            },
-        );
-        // By index: the shares are floats, matched to the setting within rounding.
-        let percent = choice::buttons(
-            "percent",
-            PERCENT_CHOICES
-                .iter()
-                .enumerate()
-                .map(|(i, &(_, label))| (Some(i), label)),
-            PERCENT_CHOICES
-                .iter()
-                .position(|&(percent, _)| (thresholds.fraction * 100. - percent).abs() < 1e-6),
-            cx,
-            |this: &mut Self, i, cx| {
-                let Some(&(percent, _)) = i.and_then(|i| PERCENT_CHOICES.get(i)) else {
-                    return;
-                };
-                this.update(cx, |s| {
-                    let mut t = s.uncertainty_marks.unwrap_or_default();
-                    t.fraction = percent / 100.;
-                    s.uncertainty_marks = Some(t);
-                })
-            },
-        );
-        let bytes = choice::buttons(
-            "bytes",
-            BYTES_CHOICES.iter().map(|&(bytes, label)| (bytes, label)),
-            thresholds.min_bytes,
-            cx,
-            |this: &mut Self, bytes, cx| {
-                this.update(cx, |s| {
-                    let mut t = s.uncertainty_marks.unwrap_or_default();
-                    t.min_bytes = bytes;
-                    s.uncertainty_marks = Some(t);
-                })
-            },
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Applications: uncertain values"))
-            .child(muted(
-                "Windows does not say which processes share memory without a file, so \
-                 its sharers are inferred. Values that could be off because of that can \
-                 be marked with *. Almost every application has a little such memory, \
-                 so only values it could change noticeably are marked.",
-            ))
-            .child(row("Mark with *", marks_on))
-            .child(row("When off by at least", percent).when(!on, |d| d.opacity(0.5)))
-            .child(row("and at least", bytes).when(!on, |d| d.opacity(0.5)))
+    /// Restores every group's defaults, the service's background speeds too.
+    fn reset_all(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, |s| Group::ALL.iter().for_each(|g| g.reset(s)));
+        if self.background.is_some_and(|b| b != Background::default()) {
+            self.set_background(Background::default(), cx);
+        }
     }
 
     /// One button per value of `C`, the current one selected.
@@ -848,11 +1150,12 @@ impl Render for SettingsDialog {
             .py_2()
             .border_t_1()
             .border_color(rgb(theme::border()))
+            .child(div().flex_1().min_w(px(0.)).child(muted(
+                "Changes apply at once; saved in %APPDATA%\\RWPI\\settings.txt.",
+            )))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(muted("Saved in %APPDATA%\\RWPI\\settings.txt.")),
+                link("settings-reset-all", "Reset all")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_all(cx))),
             )
             .child(
                 button("settings-close", "Close")
@@ -898,9 +1201,7 @@ impl Render for SettingsDialog {
     }
 }
 
-/// A label and its control; the control moves under the label when the dialog
-/// is too narrow for both.
-/// A background speed as the Service tab offers it.
+/// A background speed as the Refresh tab offers it.
 fn background_label(speed: BackgroundSpeed) -> &'static str {
     match speed {
         BackgroundSpeed::High => "High (1 s)",
@@ -910,15 +1211,174 @@ fn background_label(speed: BackgroundSpeed) -> &'static str {
     }
 }
 
-fn row(label: &'static str, control: impl IntoElement) -> Div {
+/// A framed group: a header strip with the title, an optional badge (what it
+/// needs) and an optional Reset link, over its rows.
+fn group(title: &'static str, badge: Option<Div>, reset: Option<AnyElement>, content: Div) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3p5()
+                .py_1p5()
+                .bg(rgb(theme::chrome()))
+                .border_b_1()
+                .border_color(rgb(theme::border()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text_muted()))
+                        .child(title.to_uppercase()),
+                )
+                .children(badge)
+                .child(div().flex_1())
+                .children(reset),
+        )
+        .child(content)
+}
+
+/// A group's rows.
+fn body() -> Div {
+    div().flex().flex_col().gap_2().px_3p5().py_2p5()
+}
+
+/// A label, with its explanation in an ⓘ tooltip, and its control; the control
+/// moves under the label when the dialog is too narrow for both.
+fn row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_x_3()
         .gap_y_1()
-        .child(div().w(px(150.)).text_sm().child(label))
+        .child(
+            div()
+                .w(px(LABEL_WIDTH))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_sm()
+                .child(label)
+                .when_some(tip, |d, tip| d.child(info(label, tip))),
+        )
         .child(control)
+}
+
+/// A row that refines the one above it: indented, its label muted.
+fn sub_row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_1()
+        .child(
+            div()
+                .w(px(LABEL_WIDTH))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .pl_4()
+                .text_sm()
+                .text_color(rgb(theme::text_muted()))
+                .child(label)
+                .when_some(tip, |d, tip| d.child(info(label, tip))),
+        )
+        .child(control)
+}
+
+/// A row that does nothing in the current state (its parent option is off).
+fn dimmed(row: Div) -> Div {
+    row.opacity(0.5)
+}
+
+/// An "i" in a circle whose tooltip explains the setting.
+fn info(label: &'static str, tip: &'static str) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(format!("info-{label}"))))
+        .size(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(theme::text_muted()))
+        .text_color(rgb(theme::text_muted()))
+        .text_size(px(9.))
+        .child("i")
+        .tooltip(tooltip::text(tip))
+}
+
+/// A small outlined label in a group's header: what the group needs.
+fn badge(text: &'static str, color: u32) -> Div {
+    div()
+        .px_1p5()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(color))
+        .text_color(rgb(color))
+        .text_xs()
+        .child(text)
+}
+
+/// A chevron and a label that show or hide the options under it.
+fn expander(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    hint: Option<&'static str>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(theme::accent()))
+        .child(
+            svg()
+                .path(if open {
+                    CHEVRON_DOWN_ICON
+                } else {
+                    CHEVRON_RIGHT_ICON
+                })
+                .size(px(12.))
+                .text_color(rgb(theme::accent())),
+        )
+        .child(label)
+        .when_some(hint, |d, hint| {
+            d.child(
+                div()
+                    .text_color(rgb(theme::text_muted()))
+                    .child(format!("· {hint}")),
+            )
+        })
+}
+
+/// Text that acts when clicked.
+fn link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .text_xs()
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(theme::accent()))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.8))
+        .child(label)
 }
 
 fn tab_button(
@@ -1027,4 +1487,92 @@ pub(crate) fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> Sta
         .bg(rgb(theme::selected()))
         .hover(|s| s.bg(rgb(theme::track())))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{
+        MeterColor, OnBattery, Recheck, RefreshInterval, ThemeChoice, ToolbarButtons,
+        ToolbarPosition, Traces,
+    };
+    use rwpi_data::model::attribution::Noticeable;
+
+    /// Every setting differs from its default, but the detail panel's width,
+    /// which the dialog does not show.
+    fn changed() -> Settings {
+        Settings {
+            uncertainty_marks: Some(Noticeable {
+                fraction: 0.25,
+                min_bytes: 4 << 20,
+            }),
+            refresh: RefreshInterval::Manual,
+            on_battery: OnBattery::AsPluggedIn,
+            recheck: Recheck::TenMinutes,
+            shared_matching: SharedMatching::SizeOnly,
+            content_breakdown: ContentBreakdown::Off,
+            traces: Traces::WhileShown,
+            system_update: UpdateSpeed::High,
+            cpu_update: UpdateSpeed::Low,
+            network_update: UpdateSpeed::High,
+            disk_update: UpdateSpeed::Low,
+            gpu_update: UpdateSpeed::Low,
+            npu_update: UpdateSpeed::High,
+            bluetooth_update: UpdateSpeed::Low,
+            power_update: UpdateSpeed::High,
+            toolbar_position: ToolbarPosition::Right,
+            toolbar_buttons: ToolbarButtons::TextBelow,
+            toolbar_usage: ToolbarUsage::Background,
+            meter_color: MeterColor::Accent,
+            figure_outline: FigureOutline::On,
+            theme: ThemeChoice::Light,
+            totals: Switch::On,
+            shading: Switch::Off,
+            detail_share: None,
+        }
+    }
+
+    #[test]
+    fn every_setting_is_in_a_group_that_resets_it() {
+        let mut s = changed();
+        for group in Group::ALL {
+            assert!(group.changed(&s), "{group:?}");
+            group.reset(&mut s);
+            assert!(!group.changed(&s), "{group:?}");
+        }
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn a_reset_restores_only_its_own_group() {
+        for group in Group::ALL {
+            let mut s = changed();
+            group.reset(&mut s);
+            for other in Group::ALL.into_iter().filter(|&g| g != group) {
+                assert!(other.changed(&s), "{group:?} reset {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_speed_for_all_views_only_when_the_shown_ones_agree() {
+        let all = Present {
+            gpu: true,
+            npu: true,
+            bluetooth: true,
+            power: true,
+        };
+        let none = Present {
+            gpu: false,
+            npu: false,
+            bluetooth: false,
+            power: false,
+        };
+        let mut s = Settings::default();
+        assert_eq!(common_speed(&s, all), Some(UpdateSpeed::Normal));
+        s.npu_update = UpdateSpeed::High;
+        assert_eq!(common_speed(&s, all), None);
+        // A view the machine lacks is not shown, so it does not count.
+        assert_eq!(common_speed(&s, none), Some(UpdateSpeed::Normal));
+    }
 }
