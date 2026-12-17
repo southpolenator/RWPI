@@ -42,6 +42,7 @@ const OUTLINE_KEY: &str = "toolbar_figure_outline";
 const THEME_KEY: &str = "theme";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
+const DETAIL_KEY: &str = "applications_detail_percent";
 
 /// A setting with a fixed set of values, saved by key and shown by label.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -548,6 +549,9 @@ pub struct Settings {
     pub totals: Switch,
     /// Applications › Summary's figures shaded by their share of the column's largest.
     pub shading: Switch,
+    /// The Applications detail panel's width as a share of the page's, as
+    /// last dragged; `None` until it is (its usual width in pixels).
+    pub detail_share: Option<f32>,
 }
 
 impl Default for Settings {
@@ -580,6 +584,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             totals: Switch::Off,
             shading: Switch::On,
+            detail_share: None,
         }
     }
 }
@@ -665,6 +670,9 @@ impl Settings {
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
+                (DETAIL_KEY, Some(percent)) if percent > 0. && percent < 100. => {
+                    settings.detail_share = Some((percent / 100.) as f32);
+                }
                 _ => {}
             }
         }
@@ -701,7 +709,8 @@ impl Settings {
              {OUTLINE_KEY} = {}\n\
              {THEME_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
-             {SHADING_KEY} = {}\n",
+             {SHADING_KEY} = {}\n\
+             {DETAIL_KEY} = {}\n",
             if self.uncertainty_marks.is_some() {
                 "on"
             } else {
@@ -731,6 +740,8 @@ impl Settings {
             self.theme.key(),
             self.totals.key(),
             self.shading.key(),
+            self.detail_share
+                .map_or_else(|| "default".to_string(), |s| (s * 100.).to_string()),
         )
     }
 }
@@ -785,6 +796,7 @@ mod tests {
             theme: ThemeChoice::Light,
             totals: Switch::On,
             shading: Switch::Off,
+            detail_share: Some(0.375),
         };
         assert_eq!(Settings::parse(&settings.format()), settings);
         let off = Settings {
@@ -807,6 +819,13 @@ mod tests {
                     applications_refresh = 7s\napplications_recheck = sometimes\n\
                     applications_shared_matching = maybe\n";
         assert_eq!(Settings::parse(text), Settings::default());
+        // The detail panel's share: only between 0 and 100 %.
+        for value in ["default", "0", "100", "150", "-20", "wide"] {
+            let text = format!("applications_detail_percent = {value}\n");
+            assert_eq!(Settings::parse(&text).detail_share, None, "{value}");
+        }
+        let text = "applications_detail_percent = 40\n";
+        assert_eq!(Settings::parse(text).detail_share, Some(0.4));
     }
 
     #[test]

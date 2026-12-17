@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, Context, Div, FontWeight};
+use gpui::{prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
 use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::memory::format_bytes;
@@ -14,9 +14,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
-    Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, big_number, big_numbers, cell, exited_row, process_label, process_row,
+    small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -233,9 +233,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 &app.services,
             ))
             .child(
-                div()
-                    .flex()
-                    .gap_8()
+                big_numbers()
                     .child(big_number("NPU", format_share(npu.share(u.busy))))
                     .child(big_number("NPU memory", format_bytes(u.memory))),
             )

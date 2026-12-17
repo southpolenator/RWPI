@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight};
+use gpui::{prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::cpu_period::{CpuPeriod, CpuTotals, ProcessTotals};
 use rwpi_data::model::disk::{DiskBytes, DiskPeriod};
 use rwpi_data::model::memory::format_bytes;
@@ -15,10 +15,10 @@ use super::disk::{READ_COLOR, WRITE_COLOR};
 use super::summary_period::instance;
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
-    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
+    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
+    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -322,9 +322,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 &app.services,
             ))
             .child(
-                div()
-                    .flex()
-                    .gap_8()
+                big_numbers()
                     .child(big_number(
                         if disk_shown { "Disk read" } else { "File read" },
                         format_bytes(read),

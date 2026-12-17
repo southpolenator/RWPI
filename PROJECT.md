@@ -352,7 +352,15 @@ CPU tab's total load are the same readings.
   of its processes' image names, case-insensitive) and Show (kind), on the
   right Summary's Values, Memory's Shared pages and Bars, and the Period with
   Clear (always buttons: it changes what the figures mean); the table, which
-  takes the height left (and the detail panel beside it); a footer with what
+  takes the height left (and the detail panel beside it, 360 px wide until
+  its left edge is dragged, gpui-component's `resize_handle`: at least
+  280 px, leaving the table at least 300 px; a double click on the edge
+  restores 360 px). A dragged width is kept as a share of the page's width,
+  so the panel keeps its proportion when the window is resized, and saved
+  in the settings (`applications_detail_percent`, `Settings::detail_share`)
+  half a second after the drag's last move, not in `window.txt`: an
+  elevated restart reads the settings, but the closing window alone writes
+  `window.txt`; a footer with what
   the figures cover, warnings and legends (`notes.rs`, `Note`): one line of
   their short forms, each in full in its tooltip ("ⓘ Processors 24% busy" on
   the left, warning chips, which open the footer, and the legend on the
@@ -380,6 +388,10 @@ CPU tab's total load are the same readings.
   the footer. The totals row (off by default: it may repeat what the RAM and
   CPU views show) and the shading (on) are Settings › Display › Applications ›
   Summary (`Settings::totals`, `shading`, a `Switch` each); "·" always.
+  Summary's detail panel lists the selected row's figures as lines of
+  label, value and a "Details" link to that page (`summary::facts`, `Fact`),
+  one per page the machine has, Power included ("–" when not measured), the
+  values the table's own (`figures_of`); "Since clear" shows the period's.
 
 ### Overview
 

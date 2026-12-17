@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight};
+use gpui::{prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::attribution::{
     AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, ProcessAttribution, SharedMode,
@@ -12,9 +12,9 @@ use rwpi_data::model::memory::format_bytes;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, process_label,
-    process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column,
-    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
+    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
     DETAIL_PROCESSES,
 };
 use crate::{
@@ -530,9 +530,7 @@ pub(super) fn detail(
                 )))
             })
             .child(
-                div()
-                    .flex()
-                    .gap_8()
+                big_numbers()
                     .child(big_number("Freed if closed", freed(app, marks)))
                     .child(big_number(
                         match mode {

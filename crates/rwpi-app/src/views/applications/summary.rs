@@ -21,9 +21,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, big_number, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
-    ProcessIdentity, RowCells, Rows, ShowPage, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, exited_row, process_label, process_row, small_header, small_row, table_rows,
+    AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells,
+    Rows, ShowPage, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -109,16 +109,6 @@ impl Units {
         match self.values {
             Values::Percent => format_share(share),
             Values::Exact => format_cores(share * self.logical_processors as f64),
-        }
-    }
-}
-
-impl Units {
-    /// [`Units::cpu`] with its unit, for figures without a column header.
-    pub(super) fn cpu_with_unit(self, share: f64) -> String {
-        match self.values {
-            Values::Percent => self.cpu(share),
-            Values::Exact => format!("{} cores", self.cpu(share)),
         }
     }
 }
@@ -428,33 +418,8 @@ pub(super) fn row(
     let memory = view.memory.as_ref();
     let marks = cx.global::<Settings>().uncertainty_marks;
     let units = Units::of(view, cpu);
-    let figures = |ram: Fig, usage: &CpuUse, processes: &[usize]| Figures {
-        ram,
-        cpu: Fig::of(units.cpu(usage.total()), usage.total()),
-        network: source.network.map(|_| {
-            let bytes = source.traffic(processes);
-            Fig::of(format_throughput(bytes), bytes)
-        }),
-        io: {
-            let rate = super::disk::io_rate(cpu, source.disk, usage, processes);
-            Fig::of(format_rate(rate), rate)
-        },
-        gpu: source.gpu.map(|_| {
-            let share = source.gpu_share(processes);
-            Fig::of(format_share(share), share)
-        }),
-        npu: source.npu.map(|n| {
-            let share = n.share(source.npu_busy(processes));
-            Fig::of(format_share(share), share)
-        }),
-        // Windows' estimate, where it can be read; "–" where it names none of
-        // the processes (or has not arrived yet).
-        power: view
-            .elevated
-            .then(|| match power_of(cpu, source.energy, processes) {
-                Some(watts) => Fig::of(format_watts(watts), watts),
-                None => Fig::unknown(),
-            }),
+    let figures = |ram: Fig, usage: &CpuUse, processes: &[usize]| {
+        figures_of(view, &source, units, ram, usage, processes)
     };
     // Without shading, no cell is shaded: nothing to scale against.
     let scale = view
@@ -499,6 +464,47 @@ pub(super) fn row(
             )
         }
     })
+}
+
+/// The figures of an application or process using `usage` with `processes`,
+/// as the table and the detail panel show them; `ram` is the caller's.
+fn figures_of(
+    view: &ApplicationsView,
+    source: &Source,
+    units: Units,
+    ram: Fig,
+    usage: &CpuUse,
+    processes: &[usize],
+) -> Figures {
+    let cpu = source.cpu;
+    Figures {
+        ram,
+        cpu: Fig::of(units.cpu(usage.total()), usage.total()),
+        network: source.network.map(|_| {
+            let bytes = source.traffic(processes);
+            Fig::of(format_throughput(bytes), bytes)
+        }),
+        io: {
+            let rate = super::disk::io_rate(cpu, source.disk, usage, processes);
+            Fig::of(format_rate(rate), rate)
+        },
+        gpu: source.gpu.map(|_| {
+            let share = source.gpu_share(processes);
+            Fig::of(format_share(share), share)
+        }),
+        npu: source.npu.map(|n| {
+            let share = n.share(source.npu_busy(processes));
+            Fig::of(format_share(share), share)
+        }),
+        // Windows' estimate, where it can be read; "–" where it names none of
+        // the processes (or has not arrived yet).
+        power: view
+            .elevated
+            .then(|| match power_of(cpu, source.energy, processes) {
+                Some(watts) => Fig::of(format_watts(watts), watts),
+                None => Fig::unknown(),
+            }),
+    }
 }
 
 /// The page's data as a [`TableSource`]; `None` before the first CPU sample.
@@ -801,20 +807,86 @@ fn cells(row: RowCells, figures: Figures, scale: Option<&Totals>) -> RowCells {
     .children(power.map(|f| super::amount_cell(f.text, f.amount, max(s.power), POWER_COLOR)))
 }
 
-/// A link to another page, for the selected application.
-pub(super) fn page_link(
-    label: &'static str,
-    page: Page,
-    cx: &mut Context<ApplicationsView>,
-) -> impl IntoElement {
+/// A link to `page`, for the selected application.
+fn page_link(page: Page, cx: &mut Context<ApplicationsView>) -> impl IntoElement {
     div()
-        .id(label)
-        .text_sm()
+        .id(("page-link", page as usize))
         .text_color(gpui::rgb(theme::accent()))
         .cursor_pointer()
         .hover(|s| s.underline())
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowPage(page))))
-        .child(label)
+        .child("Details")
+}
+
+/// One line of a detail panel's figures: what it is, its value, and the
+/// page that says more about it.
+#[derive(Debug, PartialEq)]
+pub(super) struct Fact {
+    pub label: &'static str,
+    pub value: String,
+    pub page: Page,
+}
+
+/// A detail panel's figures, a line each: the label, the value and a link
+/// to its page. The table beside it has the same figures; here they serve
+/// as the way to the pages, so they take little room.
+pub(super) fn facts(facts: Vec<Fact>, cx: &mut Context<ApplicationsView>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_sm()
+        .children(facts.into_iter().map(|f| {
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(gpui::px(0.))
+                        .truncate()
+                        .text_color(gpui::rgb(theme::text_muted()))
+                        .child(f.label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(f.value),
+                )
+                .child(div().flex_none().child(page_link(f.page, cx)))
+        }))
+}
+
+/// The detail panel's lines for the last refresh: one for every page the
+/// machine has, the value as in the table ("–" where it is not measured).
+fn summary_facts(
+    figures: Figures,
+    cpu_label: &'static str,
+    disk_measured: bool,
+    present: super::Present,
+) -> Vec<Fact> {
+    let text = |f: Option<Fig>| f.map_or_else(|| UNKNOWN.to_string(), |f| f.text);
+    let fact = |label, value, page| Fact { label, value, page };
+    let mut facts = vec![
+        fact("RAM freed if closed", figures.ram.text, Page::Memory),
+        fact(cpu_label, figures.cpu.text, Page::Cpu),
+        fact("Network", text(figures.network), Page::Network),
+        fact(
+            if disk_measured { "Disk" } else { "File I/O" },
+            figures.io.text,
+            Page::Disk,
+        ),
+    ];
+    if present.gpu {
+        facts.push(fact("GPU", text(figures.gpu), Page::Gpu));
+    }
+    if present.npu {
+        facts.push(fact("NPU", text(figures.npu), Page::Npu));
+    }
+    facts.push(fact("Power", text(figures.power), Page::Power));
+    facts
 }
 
 pub(super) fn detail(
@@ -845,6 +917,19 @@ pub(super) fn detail(
             )
         })
         .collect();
+    // The same figures as the application's row in the table.
+    let source = source(view)?;
+    let ram = Fig {
+        text: app_ram(memory, app, marks, units),
+        amount: None,
+    };
+    let figures = figures_of(view, &source, units, ram, &app.usage, &app.processes);
+    let lines = summary_facts(
+        figures,
+        units_label(view.values),
+        source.disk.is_some(),
+        view.present,
+    );
     Some(
         crate::components::widgets::panel()
             .child(app_header(
@@ -854,50 +939,7 @@ pub(super) fn detail(
                 app.path.as_deref(),
                 &app.services,
             ))
-            .child(
-                div()
-                    .flex()
-                    .gap_8()
-                    .child(big_number(
-                        "RAM freed if closed",
-                        app_ram(memory, app, marks, units),
-                    ))
-                    .child(big_number("CPU", units.cpu_with_unit(app.usage.total())))
-                    .children(traffic_data(view).map(|n| {
-                        let t = super::network::use_of(cpu, n, &app.processes).throughput;
-                        big_number("Network", format_throughput(t.unwrap_or_default().total()))
-                    }))
-                    .children(
-                        power_of(cpu, view.energy.as_deref(), &app.processes)
-                            .map(|watts| big_number("Power", format_watts(watts))),
-                    )
-                    // Only for applications with an NPU open: most have none.
-                    .children(view.npu.as_deref().and_then(|n| {
-                        let opened = app
-                            .processes
-                            .iter()
-                            .any(|&i| n.processes.contains_key(&instance(&cpu.processes[i])));
-                        let busy = super::npu::npu_of(cpu, n, &app.processes).busy;
-                        opened.then(|| big_number("NPU", format_share(n.share(busy))))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_6()
-                    .gap_y_1()
-                    .child(page_link("Memory details", Page::Memory, cx))
-                    .child(page_link("CPU and kernel time", Page::Cpu, cx))
-                    .child(page_link("Network", Page::Network, cx))
-                    .child(page_link("Disk", Page::Disk, cx))
-                    .when(view.present.gpu, |d| {
-                        d.child(page_link("GPU", Page::Gpu, cx))
-                    })
-                    .when(view.present.npu, |d| {
-                        d.child(page_link("NPU", Page::Npu, cx))
-                    }),
-            )
+            .child(facts(lines, cx))
             .child(heading("Processes"))
             .child(small_header(
                 "Process",
@@ -921,6 +963,84 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    /// The detail panel has a line for every page the machine has, with the
+    /// table's figure, "–" where it is not measured, and the link to the page.
+    #[test]
+    fn the_detail_lines_link_every_page_with_the_tables_figures() {
+        let figures = |network: Option<Fig>, power: Option<Fig>| Figures {
+            ram: Fig::of("540 MB".into(), 0.),
+            cpu: Fig::of("0.18".into(), 0.),
+            network,
+            io: Fig::of("12 KB/s".into(), 0.),
+            gpu: Some(Fig::of("4.4%".into(), 0.)),
+            npu: None,
+            power,
+        };
+        let pages = |facts: &[Fact]| facts.iter().map(|f| f.page).collect::<Vec<_>>();
+        let all = super::super::Present {
+            gpu: true,
+            npu: true,
+            bluetooth: false,
+            power: false,
+        };
+        let facts = summary_facts(
+            figures(
+                Some(Fig::of("1 Kbps".into(), 0.)),
+                Some(Fig::of("855 mW".into(), 0.)),
+            ),
+            "CPU (cores)",
+            true,
+            all,
+        );
+        assert_eq!(
+            pages(&facts),
+            [
+                Page::Memory,
+                Page::Cpu,
+                Page::Network,
+                Page::Disk,
+                Page::Gpu,
+                Page::Npu,
+                Page::Power
+            ]
+        );
+        let values: Vec<_> = facts.iter().map(|f| (f.label, f.value.as_str())).collect();
+        assert_eq!(
+            values,
+            [
+                ("RAM freed if closed", "540 MB"),
+                ("CPU (cores)", "0.18"),
+                ("Network", "1 Kbps"),
+                ("Disk", "12 KB/s"),
+                ("GPU", "4.4%"),
+                // No NPU reading yet.
+                ("NPU", UNKNOWN),
+                ("Power", "855 mW"),
+            ]
+        );
+        // Unelevated, on a machine without GPU or NPU: file I/O, and the
+        // pages without figures still linked.
+        let neither = super::super::Present {
+            gpu: false,
+            npu: false,
+            ..all
+        };
+        let facts = summary_facts(figures(None, None), "CPU", false, neither);
+        assert_eq!(
+            pages(&facts),
+            [
+                Page::Memory,
+                Page::Cpu,
+                Page::Network,
+                Page::Disk,
+                Page::Power
+            ]
+        );
+        assert_eq!(facts[2].value, UNKNOWN);
+        assert_eq!(facts[3].label, "File I/O");
+        assert_eq!(facts[4].value, UNKNOWN);
+    }
 
     /// A column's total adds every figure; its largest is what the cells are
     /// shaded against.
@@ -953,7 +1073,6 @@ mod tests {
         assert_eq!(exact.ram(4 * GB), format_bytes(4 * GB));
         // An eighth of 8 processors is one core.
         assert_eq!(exact.cpu(0.125), "1.00");
-        assert_eq!(exact.cpu_with_unit(0.125), "1.00 cores");
         assert_eq!(units_label(Values::Exact), "CPU (cores)");
         let percent = units(Values::Percent, Some(32 * GB));
         assert_eq!(percent.ram(4 * GB), "12.5%");

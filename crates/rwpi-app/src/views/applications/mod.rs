@@ -31,16 +31,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Context, Div, ElementId, Entity,
-    EventEmitter, HighlightStyle, InteractiveText, Pixels, ScrollHandle, SharedString, Stateful,
-    StyledText, Task, UnderlineStyle, WeakEntity, Window,
+    div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Axis, Context, Div, DragMoveEvent,
+    ElementId, Entity, EventEmitter, HighlightStyle, InteractiveText, Pixels, ScrollHandle,
+    SharedString, Stateful, StyledText, Task, UnderlineStyle, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    resizable::{resize_handle, HandleEdge},
     tab::{Tab, TabBar},
     table::TableState,
-    Icon, Sizable as _,
+    Icon, InteractiveElementExt as _, Sizable as _,
 };
 use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
@@ -91,7 +92,16 @@ const NAME_MIN: f32 = 220.;
 const EXPANDER: f32 = 16.;
 /// Kind icon tile in front of an application's name.
 const KIND_ICON: f32 = 22.;
+/// The detail panel's width until the user drags its edge, and after a double
+/// click on it.
 const DETAIL_WIDTH: f32 = 360.;
+/// The least the detail panel can be dragged to.
+const DETAIL_MIN: f32 = 280.;
+/// What the detail panel leaves the table, at least, when it is widened.
+const DETAIL_TABLE_MIN: f32 = 300.;
+/// How long after the last move of a drag of the detail panel's edge its
+/// width is saved: once per drag, not on every move, wherever it is released.
+const DETAIL_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Page width below which the options become menus and the refresh time is
 /// shortened.
 const COMPACT_WIDTH: f32 = 1100.;
@@ -836,6 +846,11 @@ pub struct ApplicationsView {
     /// The footer shows its notes in full rather than a line each.
     footer_open: bool,
     detail_scroll: ScrollState,
+    /// The detail panel's width as a share of the page's, as the user dragged
+    /// it; `None`: `DETAIL_WIDTH`. Saved in the settings once a drag settles.
+    detail_share: Option<f32>,
+    /// Saves `detail_share` shortly after the last move of a drag.
+    save_detail: Option<Task<()>>,
     /// Running as administrator; changes what the "could not be read" notices say.
     elevated: bool,
     /// How the Summary page shows amounts.
@@ -965,6 +980,8 @@ impl ApplicationsView {
             tabs_scroll: ScrollHandle::new(),
             footer_open: false,
             detail_scroll: ScrollState::default(),
+            detail_share: cx.global::<Settings>().detail_share,
+            save_detail: None,
             elevated,
             values: Values::Exact,
             // Static; read once.
@@ -1110,6 +1127,27 @@ impl ApplicationsView {
         }
         self.selected = Some(key);
         cx.notify();
+    }
+
+    /// Sizes the detail panel to `share` of the page (`None`: its usual
+    /// width) and saves it in the settings after `delay`, unless it changes
+    /// again before.
+    fn set_detail_share(&mut self, share: Option<f32>, delay: Duration, cx: &mut Context<Self>) {
+        self.detail_share = share;
+        cx.notify();
+        self.save_detail = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |_, cx| {
+                cx.update_global::<Settings, _>(|settings, _| {
+                    if settings.detail_share != share {
+                        settings.detail_share = share;
+                        if let Err(e) = settings.save() {
+                            tracing::warn!("cannot save settings: {e:#}");
+                        }
+                    }
+                });
+            });
+        }));
     }
 
     /// Unselects the selected application, closing the detail panel.
@@ -1610,6 +1648,36 @@ fn name_width(table: f32, others: f32) -> f32 {
     crate::components::table::fill_width(table, others, NAME_MIN)
 }
 
+/// The detail panel's width on a page `page` wide: `wanted` (as dragged),
+/// leaving the table at least `DETAIL_TABLE_MIN`, but never under
+/// `DETAIL_MIN`, however narrow the page.
+fn detail_width(wanted: f32, page: f32) -> f32 {
+    wanted.min(page - DETAIL_TABLE_MIN).max(DETAIL_MIN)
+}
+
+/// The detail panel's width on a page `page` wide, `share` of it (as last
+/// dragged), or `DETAIL_WIDTH` when it was never dragged; within the limits
+/// of [`detail_width`].
+fn detail_width_of(share: Option<f32>, page: f32) -> f32 {
+    detail_width(share.map_or(DETAIL_WIDTH, |s| s * page), page)
+}
+
+/// The share of a page `page` wide that a panel dragged to `wanted` takes,
+/// within the limits of [`detail_width`]; `None` before the page was laid out.
+fn detail_share(wanted: f32, page: f32) -> Option<f32> {
+    (page > 0.).then(|| detail_width(wanted, page) / page)
+}
+
+/// What a drag of the detail panel's edge carries; it draws nothing.
+#[derive(Clone, Copy)]
+struct ResizeDetail;
+
+impl Render for ResizeDetail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
 /// Records in the view the width its parent was laid out at, and re-renders
 /// the view when it changed (the layout depends on it).
 fn measure(
@@ -1852,11 +1920,22 @@ impl Render for ApplicationsView {
         });
 
         let body = div()
+            .id("app-body")
             .flex_1()
             .min_h(px(0.))
             .flex()
             .border_t_1()
             .border_color(rgb(theme::border()))
+            // Dragging the detail panel's edge: the panel ends at the body's
+            // right edge, so it is as wide as from the pointer to there.
+            // The share is of the page's width, as the panel is drawn.
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeDetail>, _, cx| {
+                let wanted = f32::from(e.bounds.right() - e.event.position.x);
+                let share = detail_share(wanted, f32::from(this.width));
+                if share.is_some() && share != this.detail_share {
+                    this.set_detail_share(share, DETAIL_SAVE_DELAY, cx);
+                }
+            }))
             .child(
                 div()
                     .relative()
@@ -1869,13 +1948,32 @@ impl Render for ApplicationsView {
             .children(detail.map(|panel| {
                 // Part of the frame: no box of its own.
                 let panel = panel.border_0().rounded_none();
-                scroll_y("app-detail", &self.detail_scroll, panel)
-                    .w(px(DETAIL_WIDTH))
+                let width = detail_width_of(self.detail_share, f32::from(self.width));
+                div()
+                    .relative()
+                    .w(px(width))
                     .flex_none()
                     .h_full()
-                    .border_l_1()
-                    .border_color(rgb(theme::border()))
-                    .child(self.close_detail(cx))
+                    .child(
+                        scroll_y("app-detail", &self.detail_scroll, panel)
+                            .size_full()
+                            .child(self.close_detail(cx)),
+                    )
+                    // Its hairline is the border between table and panel.
+                    .child(
+                        resize_handle::<ResizeDetail, ResizeDetail>(
+                            "detail-edge",
+                            Axis::Horizontal,
+                        )
+                        .inside(HandleEdge::Leading)
+                        .on_drag(ResizeDetail, |drag, _, _, cx| cx.new(|_| *drag))
+                        .on_double_click(cx.listener(|this, _, _, cx| {
+                            this.set_detail_share(None, Duration::ZERO, cx);
+                        }))
+                        .tooltip(tooltip::text(
+                            "Drag to resize; double-click for the usual width",
+                        )),
+                    )
             }));
         root.child(
             frame
@@ -2167,6 +2265,12 @@ fn kind_description(kind: AppKind) -> &'static str {
         AppKind::Kernel => "Part of the Windows kernel; has no program file.",
         AppKind::Application | AppKind::Service | AppKind::Windows => "Program file unknown.",
     }
+}
+
+/// A detail panel's row of [`big_number`]s: those that do not fit the panel's
+/// width go on to the next line.
+fn big_numbers() -> Div {
+    div().flex().flex_wrap().gap_x_8().gap_y_3()
 }
 
 fn big_number(label: &'static str, value: String) -> Div {
@@ -2463,6 +2567,34 @@ mod tests {
         // Never narrower than its minimum: the table scrolls sideways instead.
         assert_eq!(name_width(500., 600.), NAME_MIN);
         assert_eq!(name_width(0., 600.), NAME_MIN);
+    }
+
+    #[test]
+    fn the_detail_panel_takes_its_dragged_width_within_limits() {
+        assert_eq!(detail_width(500., 1600.), 500.);
+        // Widened, it leaves the table its least width.
+        assert_eq!(detail_width(1500., 1600.), 1600. - DETAIL_TABLE_MIN);
+        // Narrowed, or on a narrow page, it keeps its own least width.
+        assert_eq!(detail_width(100., 1600.), DETAIL_MIN);
+        assert_eq!(detail_width(DETAIL_WIDTH, 400.), DETAIL_MIN);
+    }
+
+    #[test]
+    fn the_detail_panel_keeps_its_share_of_the_page() {
+        // Never dragged: its usual width, whatever the page's.
+        assert_eq!(detail_width_of(None, 1600.), DETAIL_WIDTH);
+        assert_eq!(detail_width_of(None, 2400.), DETAIL_WIDTH);
+        // Dragged to 500 of 1000 px: half of a page twice as wide.
+        let share = detail_share(500., 1000.);
+        assert_eq!(share, Some(0.5));
+        assert_eq!(detail_width_of(share, 2000.), 1000.);
+        // Dragged past the limits: the share of the limited width.
+        assert_eq!(detail_share(900., 1000.), Some(0.7));
+        assert_eq!(detail_share(100., 1000.), Some(0.28));
+        // Before the page is laid out, nothing to take a share of.
+        assert_eq!(detail_share(500., 0.), None);
+        // On a narrower page, the limits still hold.
+        assert_eq!(detail_width_of(Some(0.7), 800.), 800. - DETAIL_TABLE_MIN);
     }
 
     #[test]

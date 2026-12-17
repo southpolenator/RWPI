@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use gpui::{div, prelude::*, Context, Div, FontWeight};
+use gpui::{prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu_period::{CpuPeriod, ProcessTotals};
@@ -17,14 +17,14 @@ use rwpi_data::model::npu::NpuPeriod;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::summary::{
-    disk_column, page_link, ram_of_app, ram_of_process, Units, Values, COL_CPU, COL_DISK, COL_GPU,
-    COL_NETWORK, COL_NPU, COL_RAM, UNKNOWN,
+    disk_column, facts, ram_of_app, ram_of_process, Fact, Units, Values, COL_CPU, COL_DISK,
+    COL_GPU, COL_NETWORK, COL_NPU, COL_RAM, UNKNOWN,
 };
 use super::Note;
 use super::{
-    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page,
-    ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, cell, exited_row, process_label, process_row, small_header, small_row, table_rows,
+    AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells,
+    Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -409,6 +409,59 @@ pub(super) fn detail(
             )
         })
         .collect();
+    // The same figures as the application's row in the table; power has no
+    // figure over a period (each estimate covers the minute before it).
+    let fact = |label, value, page| Fact { label, value, page };
+    let mut lines = vec![
+        fact(
+            "RAM freed if closed",
+            ram_of_app(memory, &app.key, app.ended(), marks, units),
+            Page::Memory,
+        ),
+        fact(
+            average_label(view),
+            units.cpu(period.share(app.totals.time())),
+            Page::Cpu,
+        ),
+        fact(
+            "Data",
+            network.map_or_else(
+                || UNKNOWN.to_string(),
+                |n| format_bytes(total(traffic_of(period, n, &app.processes))),
+            ),
+            Page::Network,
+        ),
+        fact(
+            if disk(view).is_some() {
+                "Disk"
+            } else {
+                "File I/O"
+            },
+            format_bytes(io_bytes(period, disk(view), &app.processes)),
+            Page::Disk,
+        ),
+    ];
+    if view.present.gpu {
+        let value = gpu(view).map_or_else(
+            || UNKNOWN.to_string(),
+            |g| {
+                let busy = super::gpu_period::busy_of(period, g, &app.processes);
+                format_share(super::gpu_period::average(period, &busy))
+            },
+        );
+        lines.push(fact("Avg GPU", value, Page::Gpu));
+    }
+    if view.present.npu {
+        let value = npu(view).map_or_else(
+            || UNKNOWN.to_string(),
+            |n| {
+                let busy = super::npu_period::busy_of(period, n, &app.processes);
+                format_share(n.share(busy, period.measured))
+            },
+        );
+        lines.push(fact("Avg NPU", value, Page::Npu));
+    }
+    lines.push(fact("Power", UNKNOWN.to_string(), Page::Power));
     Some(
         crate::components::widgets::panel()
             .child(app_header(
@@ -418,42 +471,7 @@ pub(super) fn detail(
                 app.path.as_deref(),
                 &app.services,
             ))
-            .child(
-                div()
-                    .flex()
-                    .gap_8()
-                    .child(big_number(
-                        "RAM freed if closed",
-                        ram_of_app(memory, &app.key, app.ended(), marks, units),
-                    ))
-                    .child(big_number(
-                        "Avg CPU",
-                        units.cpu_with_unit(period.share(app.totals.time())),
-                    ))
-                    .children(network.map(|n| {
-                        big_number(
-                            "Data",
-                            format_bytes(total(traffic_of(period, n, &app.processes))),
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_6()
-                    .gap_y_1()
-                    .child(page_link("Memory details", Page::Memory, cx))
-                    .child(page_link("CPU and kernel time", Page::Cpu, cx))
-                    .child(page_link("Network", Page::Network, cx))
-                    .child(page_link("Disk", Page::Disk, cx))
-                    .when(view.present.gpu, |d| {
-                        d.child(page_link("GPU", Page::Gpu, cx))
-                    })
-                    .when(view.present.npu, |d| {
-                        d.child(page_link("NPU", Page::Npu, cx))
-                    }),
-            )
+            .child(facts(lines, cx))
             .child(heading("Processes"))
             .child(small_header(
                 "Process",

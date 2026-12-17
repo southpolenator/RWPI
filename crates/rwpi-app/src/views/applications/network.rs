@@ -20,10 +20,10 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, breakdown_detail, cell, composition_bar, exited_row,
-    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
+    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
+    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -459,14 +459,10 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
         });
 
     let figures = match n.throughput {
-        Some(t) => div()
-            .flex()
-            .gap_8()
+        Some(t) => big_numbers()
             .child(big_number("Received", format_throughput(t.received)))
             .child(big_number("Sent", format_throughput(t.sent))),
-        None => div()
-            .flex()
-            .gap_8()
+        None => big_numbers()
             .child(big_number(
                 "TCP connections",
                 format_count(c.connections.into()),

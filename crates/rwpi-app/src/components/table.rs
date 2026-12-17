@@ -134,13 +134,24 @@ pub fn measure<V: 'static>(
 ) -> impl IntoElement {
     canvas(
         move |bounds, _, cx| {
-            let _ = view.update(cx, |view, cx| {
-                let width = slot(view);
-                if *width != bounds.size.width {
+            let changed = view
+                .update(cx, |view, _| {
+                    let width = slot(view);
+                    let changed = *width != bounds.size.width;
                     *width = bounds.size.width;
-                    cx.notify();
-                }
-            });
+                    changed
+                })
+                .unwrap_or(false);
+            // GPUI drops a notify made while the window draws (it does not
+            // mark the window dirty), so the frame with the new width would
+            // wait for some other redraw: a reading, the mouse. Deferred, it
+            // runs once the draw is done and schedules the next frame.
+            if changed {
+                let view = view.clone();
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
         },
         |_, _, _, _| {},
     )

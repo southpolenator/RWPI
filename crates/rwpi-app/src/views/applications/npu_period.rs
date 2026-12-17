@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, Context, Div, FontWeight};
+use gpui::{prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::npu::{format_busy, NpuPeriod};
@@ -17,9 +17,9 @@ use super::npu::COL_NPU;
 use super::summary_period::instance;
 use super::Note;
 use super::{
-    app_header, big_number, cell, exited_row, process_label, process_row, small_header, small_row,
-    table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows,
-    Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, big_number, big_numbers, cell, exited_row, process_label, process_row,
+    small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -212,9 +212,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 &app.services,
             ))
             .child(
-                div()
-                    .flex()
-                    .gap_8()
+                big_numbers()
                     .child(big_number("NPU time", format_busy(busy)))
                     .child(big_number(
                         "Average",
