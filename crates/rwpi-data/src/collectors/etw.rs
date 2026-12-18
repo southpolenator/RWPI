@@ -8,7 +8,9 @@
 //! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
 //!   ([`NetworkEvents`]);
 //! - Windows' energy estimates per application and component, from
-//!   `Microsoft-Windows-Energy-Estimation-Engine` ([`EnergyEvents`]).
+//!   `Microsoft-Windows-Energy-Estimation-Engine` ([`EnergyEvents`]);
+//! - GPU and NPU allocations, users and segment placements from
+//!   `Microsoft-Windows-DxgKrnl` ([`gpu_allocations`]).
 //!
 //! Real-time sessions hand events to their consumer in buffers, at least once a
 //! second (`FlushTimer`) or when `flush` asks; the consumer runs `ProcessTrace` on
@@ -110,13 +112,14 @@ pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, P
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::mem::size_of;
     use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
     use crate::model::disk::DiskBytes;
+    use crate::model::gpu::GpuAllocation;
     use crate::model::network::Traffic;
     use crate::model::power::{EnergyCycle, EnergyEvent, EnergyRecord, UnknownEnergy};
     use anyhow::{bail, Context as _};
@@ -950,26 +953,163 @@ mod imp {
     /// A process's (device's) replayed reference to an allocation
     /// (`DeviceAllocation`), shared ones opened by other processes included.
     const DXG_DEVICE_ALLOCATION: u16 = 38;
-    /// A replayed resident allocation (`VidMmMakeResident`).
-    const DXG_MAKE_RESIDENT: u16 = 374;
+    const DXG_REPORT_SEGMENT: u16 = 78;
+    /// Segment placements. `ReportCommittedAllocation` names a device allocation
+    /// and has the Info opcode even during rundown. The other two name globals.
+    const DXG_COMMITTED_ALLOCATION: u16 = 80;
+    const DXG_COMMITTED_GLOBAL_ALLOCATION: u16 = 227;
+    const DXG_MARKED_GLOBAL_ALLOCATION: u16 = 391;
     /// An adapter's pointer and LUID (`DpiReportAdapter`).
     const DXG_REPORT_ADAPTER: u16 = 110;
     /// `win:DC_Start`: the opcode of replayed (rundown) events.
     const OPCODE_DC_START: u8 = 3;
 
+    /// Segment IDs start at one. A missing or out-of-range ID has no known bit.
+    fn segment_bit(id: Option<u64>) -> u32 {
+        match id {
+            Some(i @ 1..=32) => 1 << (i - 1),
+            _ => 0,
+        }
+    }
+
+    #[derive(Default)]
+    struct Placement {
+        segments: u32,
+        pinned: u32,
+    }
+
+    struct Allocation {
+        size: u64,
+        creator: u32,
+        adapter: u64,
+        supported: u32,
+    }
+
     /// What the graphics kernel's replay says about allocations.
     #[derive(Default)]
     struct GpuState {
-        /// By global allocation handle: size, creator PID, adapter pointer.
-        allocations: HashMap<u64, (u64, u32, u64)>,
+        /// By global allocation handle.
+        allocations: HashMap<u64, Allocation>,
         /// By global allocation handle: the PIDs referencing it.
-        users: HashMap<u64, std::collections::BTreeSet<u32>>,
+        users: HashMap<u64, BTreeSet<u32>>,
         /// A device's allocation handle and the global one it stands for.
         device_allocations: HashMap<u64, u64>,
-        /// Handles (device or global) reported resident.
-        resident: std::collections::HashSet<u64>,
+        /// A segment can be reported before the device-to-global mapping.
+        committed_devices: HashMap<u64, Placement>,
+        resident_globals: HashMap<u64, Placement>,
+        /// Dedicated segment mask per adapter pointer.
+        dedicated: HashMap<u64, u32>,
         /// Adapter pointer to LUID.
         adapters: HashMap<u64, u64>,
+    }
+
+    impl GpuState {
+        fn into_allocations(mut self) -> Vec<GpuAllocation> {
+            // Several devices can report the same bytes. Resolve them only after
+            // rundown and count each global allocation once, including marked
+            // pages still occupying a segment after the residency request ended.
+            for (device, placement) in self.committed_devices {
+                if let Some(&global) = self.device_allocations.get(&device) {
+                    let p = self.resident_globals.entry(global).or_default();
+                    p.segments |= placement.segments;
+                    p.pinned |= placement.pinned;
+                }
+            }
+            self.allocations
+                .into_iter()
+                .map(|(global, a)| {
+                    let dedicated = self.dedicated.get(&a.adapter).copied().unwrap_or(0);
+                    let placement = self.resident_globals.get(&global);
+                    GpuAllocation {
+                        adapter: self.adapters.get(&a.adapter).copied().unwrap_or(0),
+                        size: a.size,
+                        creator: a.creator,
+                        users: self
+                            .users
+                            .get(&global)
+                            .map(|u| u.iter().copied().collect())
+                            .unwrap_or_default(),
+                        resident: placement.is_some(),
+                        pinned_vram: placement.is_some_and(|p| p.pinned & dedicated != 0),
+                        vram_only: a.supported != 0
+                            && a.supported & !dedicated == 0
+                            && placement.is_some_and(|p| p.segments & dedicated != 0),
+                    }
+                })
+                .collect()
+        }
+
+        /// Returns whether this event is part of the allocation replay.
+        fn record(&mut self, id: u16, opcode: u8, u64_of: impl Fn(&str) -> Option<u64>) -> bool {
+            let replayed = opcode == OPCODE_DC_START;
+            match id {
+                DXG_ADAPTER_ALLOCATION if replayed => {
+                    if let (Some(global), Some(size)) =
+                        (u64_of("hVidMmGlobalAlloc"), u64_of("allocSize"))
+                    {
+                        let creator = u64_of("hProcessId").unwrap_or(0) as u32;
+                        let adapter = u64_of("pDxgAdapter").unwrap_or(0);
+                        // WDDM 2+ uses SupportedWriteSegmentSet for both reads
+                        // and writes. Preferred and eviction segments differ.
+                        let supported = u64_of("dwWriteSegment").unwrap_or(0) as u32;
+                        self.allocations.insert(
+                            global,
+                            Allocation {
+                                size,
+                                creator,
+                                adapter,
+                                supported,
+                            },
+                        );
+                    }
+                }
+                DXG_DEVICE_ALLOCATION if replayed => {
+                    if let Some(global) = u64_of("hVidMmGlobalAlloc") {
+                        let pid = u64_of("hProcessId").unwrap_or(0) as u32;
+                        self.users.entry(global).or_default().insert(pid);
+                        if let Some(device) = u64_of("hVidMmAlloc") {
+                            self.device_allocations.insert(device, global);
+                        }
+                    }
+                }
+                DXG_REPORT_SEGMENT => {
+                    if let (Some(adapter), Some(flags)) = (u64_of("pDxgAdapter"), u64_of("Flags")) {
+                        // DXGK_SEGMENTFLAGS: exclude apertures and segments
+                        // populated from system memory.
+                        if flags & (0x1 | 0x40) == 0 {
+                            *self.dedicated.entry(adapter).or_default() |=
+                                segment_bit(u64_of("ulSegmentId"));
+                        }
+                    }
+                }
+                DXG_COMMITTED_ALLOCATION => {
+                    if let Some(handle) = u64_of("hAllocationHandle") {
+                        let segment = segment_bit(u64_of("ulSegmentId"));
+                        let p = self.committed_devices.entry(handle).or_default();
+                        p.segments |= segment;
+                        if u64_of("Pinned").is_some_and(|v| v != 0) {
+                            p.pinned |= segment;
+                        }
+                    }
+                }
+                DXG_COMMITTED_GLOBAL_ALLOCATION | DXG_MARKED_GLOBAL_ALLOCATION if replayed => {
+                    if let Some(global) = u64_of("hGlobalAllocationHandle") {
+                        self.resident_globals.entry(global).or_default().segments |=
+                            segment_bit(u64_of("ulSegmentId"));
+                    }
+                }
+                DXG_REPORT_ADAPTER => {
+                    if let (Some(pointer), Some(luid)) =
+                        (u64_of("pDxgAdapter"), u64_of("AdapterLuid"))
+                    {
+                        self.adapters.insert(pointer, luid);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+            true
+        }
     }
 
     #[derive(Default)]
@@ -985,45 +1125,11 @@ mod imp {
             if header.ProviderId != DXGKRNL {
                 return;
             }
-            let id = header.EventDescriptor.Id;
-            let replayed = header.EventDescriptor.Opcode == OPCODE_DC_START;
+            let event = &header.EventDescriptor;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let u64_of = |name| property::<u64>(record, name);
-            match id {
-                DXG_ADAPTER_ALLOCATION if replayed => {
-                    if let (Some(global), Some(size)) =
-                        (u64_of("hVidMmGlobalAlloc"), u64_of("allocSize"))
-                    {
-                        let creator = u64_of("hProcessId").unwrap_or(0) as u32;
-                        let adapter = u64_of("pDxgAdapter").unwrap_or(0);
-                        state.allocations.insert(global, (size, creator, adapter));
-                    }
-                }
-                DXG_DEVICE_ALLOCATION if replayed => {
-                    if let Some(global) = u64_of("hVidMmGlobalAlloc") {
-                        let pid = u64_of("hProcessId").unwrap_or(0) as u32;
-                        state.users.entry(global).or_default().insert(pid);
-                        if let Some(device) = u64_of("hVidMmAlloc") {
-                            state.device_allocations.insert(device, global);
-                        }
-                    }
-                }
-                DXG_MAKE_RESIDENT if replayed => {
-                    if let Some(handle) = u64_of("pVidMmAlloc") {
-                        state.resident.insert(handle);
-                    }
-                }
-                DXG_REPORT_ADAPTER => {
-                    if let (Some(pointer), Some(luid)) =
-                        (u64_of("pDxgAdapter"), u64_of("AdapterLuid"))
-                    {
-                        state.adapters.insert(pointer, luid);
-                    }
-                    return;
-                }
-                _ => return,
+            if state.record(event.Id, event.Opcode, |name| number(record, name)) {
+                self.events.fetch_add(1, Ordering::Relaxed);
             }
-            self.events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1035,7 +1141,7 @@ mod imp {
     pub(crate) fn gpu_allocations(
         quiet: std::time::Duration,
         limit: std::time::Duration,
-    ) -> anyhow::Result<Vec<crate::model::gpu::GpuAllocation>> {
+    ) -> anyhow::Result<Vec<GpuAllocation>> {
         let provider = Provider {
             guid: DXGKRNL,
             keywords: u64::MAX,
@@ -1070,30 +1176,7 @@ mod imp {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        let mut resident_globals: std::collections::HashSet<u64> = state
-            .resident
-            .iter()
-            .filter_map(|h| state.device_allocations.get(h))
-            .copied()
-            .collect();
-        resident_globals.extend(state.resident.iter().copied());
-        Ok(state
-            .allocations
-            .iter()
-            .map(
-                |(global, &(size, creator, adapter))| crate::model::gpu::GpuAllocation {
-                    adapter: state.adapters.get(&adapter).copied().unwrap_or(0),
-                    size,
-                    creator,
-                    users: state
-                        .users
-                        .get(global)
-                        .map(|u| u.iter().copied().collect())
-                        .unwrap_or_default(),
-                    resident: resident_globals.contains(global),
-                },
-            )
-            .collect())
+        Ok(state.into_allocations())
     }
 
     fn started(record: &EVENT_RECORD) -> Option<ProcessEvent> {
@@ -1208,6 +1291,92 @@ mod imp {
         use super::*;
         use std::io::{Read, Write};
         use std::time::{Duration, Instant};
+
+        #[test]
+        fn gpu_pinning_and_supported_segments_are_independent() {
+            let mut state = GpuState::default();
+            for (id, flags) in [(1, 1), (2, 0), (3, 0x40), (32, 0)] {
+                state.record(78, 0, |key| match key {
+                    "ulSegmentId" => Some(id),
+                    "Flags" => Some(flags),
+                    "pDxgAdapter" => Some(9),
+                    _ => None,
+                });
+            }
+            for (id, segment, supported, pin, expected) in [
+                (1, 2, 2, 1, (true, true)),
+                (2, 2, 3, 1, (true, false)),
+                (3, 2, 2, 0, (false, true)),
+                (4, 1, 1, 1, (false, false)),
+                (5, 3, 4, 1, (false, false)),
+                (6, 2, 0, 0, (false, false)),
+                (7, 32, 1 << 31, 1, (true, true)),
+                (8, 33, 2, 1, (false, false)),
+            ] {
+                let mut sample = GpuState {
+                    dedicated: state.dedicated.clone(),
+                    ..Default::default()
+                };
+                sample.record(35, 3, |key| match key {
+                    "pDxgAdapter" => Some(9),
+                    "hVidMmGlobalAlloc" => Some(id),
+                    "allocSize" => Some(4096),
+                    "dwWriteSegment" => Some(supported),
+                    _ => None,
+                });
+                sample.device_allocations.insert(100, id);
+                sample.record(80, 0, |key| match key {
+                    "ulSegmentId" => Some(segment),
+                    "Pinned" => Some(pin),
+                    "hAllocationHandle" => Some(100),
+                    _ => None,
+                });
+                let a = &sample.into_allocations()[0];
+                assert_eq!((a.pinned_vram, a.vram_only), expected, "case {id}");
+            }
+        }
+
+        #[test]
+        fn gpu_residency_counts_each_segment_placement_once() {
+            let mut state = GpuState::default();
+            // ReportCommittedAllocation uses Info, even during capture state.
+            // The two devices refer to the same shared surface, mapped later.
+            for device in [10, 11] {
+                state.record(80, 0, |key| (key == "hAllocationHandle").then_some(device));
+            }
+            state.record(227, 3, |key| {
+                (key == "hGlobalAllocationHandle").then_some(2)
+            });
+            state.record(391, 3, |key| {
+                (key == "hGlobalAllocationHandle").then_some(3)
+            });
+            // A MakeResident reference alone does not prove physical placement.
+            state.record(374, 3, |key| (key == "pVidMmAlloc").then_some(12));
+            for (device, global, pid) in [(10, 1, 7), (11, 1, 8), (12, 4, 7)] {
+                state.record(38, 3, |key| match key {
+                    "hVidMmAlloc" => Some(device),
+                    "hVidMmGlobalAlloc" => Some(global),
+                    "hProcessId" => Some(pid),
+                    _ => None,
+                });
+            }
+            for (global, size) in [(1, 100), (2, 20), (3, 300), (4, 400)] {
+                state.allocations.insert(
+                    global,
+                    Allocation {
+                        size,
+                        creator: 7,
+                        adapter: 1,
+                        supported: 0,
+                    },
+                );
+            }
+            let allocations = state.into_allocations();
+            let shares = crate::model::gpu::split(&allocations, |a| a.resident);
+            assert_eq!(shares[&7].fair, 50 + 20 + 300);
+            assert_eq!(shares[&8].fair, 50);
+            assert_eq!(allocations.iter().map(|a| a.size).sum::<u64>(), 820);
+        }
 
         #[test]
         fn a_split_tells_events_by_their_time_not_their_arrival() {

@@ -1011,3 +1011,7 @@ kernel_stack = Kernestak
 instruction_cache = L{0}-instruktioner
 data_cache = L{0}-data
 trace_cache = L{0}-sporing
+pinned_vram = Fastlåst VRAM
+vram_only = Kun VRAM
+pinned_vram_tip = Dedikeret hukommelse, der er låst fast lige nu. Kan overlappe med Kun VRAM.
+vram_only_tip = Hukommelse i brug, som GPU'en kun kan bruge i VRAM. Windows kan flytte den ud, når den ikke er fastlåst.

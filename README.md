@@ -57,6 +57,14 @@ compiler after the update, check `rustup show` for an override. You can select
 the updated toolchain for just this command with
 `cargo +stable run --release --locked -p rwpi-app`.
 
+### Read GPU sensors
+
+Open **GPU** to see the temperature, power as a percentage of the card's
+limit, main fan speed and memory clock that the driver reports. RWPI shows
+**0 rpm** for a stopped fan if the driver specifies a maximum speed or RWPI
+has seen the fan running. Otherwise a zero reading stays hidden. See the
+[sensor measurements](PROJECT.md#gpu-sensor-measurements) for driver details.
+
 ### Inspect individual processes
 
 Open **Apps** and choose **Processes** beside the resource tabs. This lists
@@ -78,7 +86,23 @@ column counts the applications or processes matching the current filters.
 Expanding an application leaves the totals unchanged.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
 multiple entries because closing them together can free additional pages.
-GPU memory totals require an allocation trace to count shared allocations once.
+
+On **GPU › Last refresh**, the service or an elevated app can trace GPU
+allocations. **Memory** splits each resident allocation among the processes
+using it. With all processes shown, compare the total with **Dedicated**
+plus **Shared** on the GPU screen across all GPUs. **Allocated** includes
+allocations that currently occupy neither VRAM nor shared system memory.
+Without a trace, Windows counts shared surfaces in each process that uses
+them, so the per-process figures overlap.
+
+For discrete GPUs, the trace adds two sortable columns to Applications and
+two lines to the GPU memory graph. **Pinned VRAM** is dedicated memory
+Windows reports as pinned in place right now. **VRAM-only** is resident
+memory the GPU can use only in VRAM. Windows can still evict it when
+unpinned. A pinned allocation can support shared memory once released from
+its pin. The two figures can overlap and are already included in
+**Dedicated**, so don't add them to the total. The lines follow the
+Applications refresh schedule and have gaps when no recent trace is available.
 
 To hide **Type** in both lists, turn off **Settings › Applications › Table ›
 Type column**. The icon beside the name stays visible. If you were sorting by

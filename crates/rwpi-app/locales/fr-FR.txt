@@ -1011,3 +1011,7 @@ kernel_stack = Pile du noyau
 instruction_cache = L{0} instructions
 data_cache = L{0} données
 trace_cache = L{0} traces
+pinned_vram = VRAM épinglée
+vram_only = VRAM seule
+pinned_vram_tip = Mémoire dédiée actuellement épinglée. Elle peut aussi être comptée dans VRAM seule.
+vram_only_tip = Mémoire résidente que le GPU ne peut utiliser que dans la VRAM. Windows peut l’en évincer si elle n’est pas épinglée.

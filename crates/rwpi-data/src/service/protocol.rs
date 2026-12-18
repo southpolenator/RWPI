@@ -27,7 +27,7 @@ use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a

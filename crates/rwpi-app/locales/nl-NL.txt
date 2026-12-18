@@ -1011,3 +1011,7 @@ kernel_stack = Kernelstack
 instruction_cache = L{0}-instructies
 data_cache = L{0}-gegevens
 trace_cache = L{0}-tracering
+pinned_vram = Vastgezet VRAM
+vram_only = Alleen VRAM
+pinned_vram_tip = Toegewezen geheugen dat nu is vastgezet. Kan overlappen met Alleen VRAM.
+vram_only_tip = Geheugen in gebruik dat de GPU alleen in VRAM kan gebruiken. Windows kan het verplaatsen als het niet is vastgezet.

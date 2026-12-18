@@ -1011,3 +1011,7 @@ kernel_stack = Stivă nucleu
 instruction_cache = Instrucțiuni L{0}
 data_cache = Date L{0}
 trace_cache = Urmărire L{0}
+pinned_vram = VRAM fixată
+vram_only = Doar VRAM
+pinned_vram_tip = Memorie dedicată fixată momentan. Se poate suprapune cu categoria Doar VRAM.
+vram_only_tip = Memorie rezidentă pe care GPU o poate utiliza doar în VRAM. Windows o poate evacua dacă nu este fixată.

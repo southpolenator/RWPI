@@ -1011,3 +1011,7 @@ kernel_stack = Ytimen pino
 instruction_cache = L{0}-käskyt
 data_cache = L{0}-data
 trace_cache = L{0}-jäljitys
+pinned_vram = Lukittu VRAM
+vram_only = Vain VRAM
+pinned_vram_tip = Tällä hetkellä lukittu erillismuisti. Voi sisältyä myös Vain VRAM -luokkaan.
+vram_only_tip = Käytössä oleva muisti, jota grafiikkasuoritin voi käyttää vain VRAMissa. Windows voi siirtää sen pois, jos sitä ei ole lukittu.

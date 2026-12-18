@@ -1011,3 +1011,7 @@ kernel_stack = Sklad jedra
 instruction_cache = Ukazi L{0}
 data_cache = Podatki L{0}
 trace_cache = Sledi L{0}
+pinned_vram = Pripet VRAM
+vram_only = Samo VRAM
+pinned_vram_tip = Trenutno pripeti namenski pomnilnik. Lahko se prekriva s kategorijo Samo VRAM.
+vram_only_tip = Zasedeni pomnilnik, ki ga GPU lahko uporablja le v VRAM-u. Windows ga lahko premakne, če ni pripet.

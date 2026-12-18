@@ -1011,3 +1011,7 @@ kernel_stack = مكدس النواة
 instruction_cache = تعليمات L{0}
 data_cache = بيانات L{0}
 trace_cache = تتبع L{0}
+pinned_vram = VRAM مثبتة
+vram_only = VRAM فقط
+pinned_vram_tip = ذاكرة مخصصة مثبتة حاليًا. قد تُحتسب أيضًا ضمن فئة VRAM فقط.
+vram_only_tip = ذاكرة مقيمة لا يستطيع المعالج الرسومي استخدامها إلا في VRAM. يمكن لنظام Windows إخلاؤها إذا لم تكن مثبتة.

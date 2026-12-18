@@ -268,6 +268,8 @@ enum Column {
     GpuMemory,
     /// GPU memory allocated per application, shared allocations split (elevated).
     GpuAllocated,
+    GpuPinned,
+    GpuVramOnly,
     Npu,
     /// Power from Windows' energy estimate (W).
     Power,
@@ -859,8 +861,6 @@ pub struct ApplicationsView {
     /// How Applications › Memory labels the GPU and NPU memory it counts ("GPU &
     /// NPU"); `None` where it counts none.
     device_memory: Option<&'static str>,
-    /// The GPUs' adapter LUIDs, to tell their allocations from the NPUs'.
-    gpu_ids: Vec<u64>,
     /// GPU memory per PID from the latest allocation trace (elevated): in RAM and
     /// allocated, shared allocations split between their users.
     gpu_memory: Option<gpu::GpuMemoryShares>,
@@ -949,7 +949,6 @@ impl ApplicationsView {
         // Collected with administrator rights: by this process, or by the helper.
         let elevated = data.read(cx).elevated();
         let device_memory = device_memory_label(elevated, integrated_gpu, present.npu);
-        let gpu_ids = gpus.iter().map(|g| g.id).collect();
         let view = cx.entity().downgrade();
         let table = cx.new(|cx| {
             // Rows select through the view (a click on the selected one
@@ -1043,7 +1042,6 @@ impl ApplicationsView {
             discrete_gpu,
             integrated_gpu,
             device_memory,
-            gpu_ids,
             gpu_memory: None,
             period_data: None,
             page: Page::Summary,
@@ -1131,8 +1129,11 @@ impl ApplicationsView {
                 npu: part.value.npu.clone(),
             });
         }
-        if let Some(part) = data.gpu_memory().filter(|p| p.seq > seen) {
-            self.gpu_memory = Some(gpu::GpuMemoryShares::of(&part.value, &self.gpu_ids));
+        if !elevated {
+            self.gpu_memory = None;
+        } else if let Some(part) = data.gpu_memory().filter(|p| p.seq > seen) {
+            let gpus = DataProvider::global(cx).gpu.read(cx).gpus();
+            self.gpu_memory = Some(gpu::GpuMemoryShares::of(&part.value, &gpus));
         }
         if let Some(part) = data.gpu().filter(|p| p.seq > seen) {
             self.gpu = Some(part.value.clone());

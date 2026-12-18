@@ -715,6 +715,8 @@ impl RootView {
         });
         self.disk
             .update(cx, |view, cx| view.set_active(screen == Screen::Disk, cx));
+        self.gpu
+            .update(cx, |view, cx| view.set_active(screen == Screen::Gpu, cx));
         self.power
             .update(cx, |view, cx| view.set_active(screen == Screen::Power, cx));
         cx.notify();
@@ -885,6 +887,7 @@ impl RootView {
                                 .update(cx, |view, cx| view.set_active(false, cx));
                             this.disk.update(cx, |view, cx| view.set_active(false, cx));
                             this.cpu.update(cx, |view, cx| view.set_active(false, cx));
+                            this.gpu.update(cx, |view, cx| view.set_active(false, cx));
                             this.network
                                 .update(cx, |view, cx| view.set_active(false, cx));
                             this.disk.update(cx, |view, cx| view.set_active(false, cx));

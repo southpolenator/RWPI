@@ -1011,3 +1011,7 @@ kernel_stack = Kjernestakk
 instruction_cache = L{0}-instruksjoner
 data_cache = L{0}-data
 trace_cache = L{0}-sporing
+pinned_vram = Låst VRAM
+vram_only = Kun VRAM
+pinned_vram_tip = Dedikert minne som er låst nå. Kan overlappe med Kun VRAM.
+vram_only_tip = Minne i bruk som GPU-en bare kan bruke i VRAM. Windows kan flytte det ut når det ikke er låst.

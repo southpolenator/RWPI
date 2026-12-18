@@ -7,7 +7,7 @@
 //! its running time, a running total (`D3DKMTQueryStatistics`, see
 //! [`crate::collectors::graphics`]), so utilization per engine is computed between readings.
 //! Sensors come from `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)`; drivers
-//! that do not report them leave zeros (the integrated Intel GPU here).
+//! can leave zeros for unsupported sensors. A fan can also be stopped.
 
 #[cfg(all(windows, test))]
 pub(crate) use imp::running_totals;
@@ -24,11 +24,11 @@ mod imp {
     use anyhow::Context;
     use tracing::{debug, warn};
     use windows::Wdk::Graphics::Direct3D::{
-        D3DKMT_ADAPTER_PERFDATA, D3DKMT_NODEMETADATA, DXGK_ENGINE_TYPE, DXGK_ENGINE_TYPE_3D,
-        DXGK_ENGINE_TYPE_COPY, DXGK_ENGINE_TYPE_CRYPTO, DXGK_ENGINE_TYPE_OVERLAY,
-        DXGK_ENGINE_TYPE_SCENE_ASSEMBLY, DXGK_ENGINE_TYPE_VIDEO_DECODE,
+        D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_NODEMETADATA,
+        DXGK_ENGINE_TYPE, DXGK_ENGINE_TYPE_3D, DXGK_ENGINE_TYPE_COPY, DXGK_ENGINE_TYPE_CRYPTO,
+        DXGK_ENGINE_TYPE_OVERLAY, DXGK_ENGINE_TYPE_SCENE_ASSEMBLY, DXGK_ENGINE_TYPE_VIDEO_DECODE,
         DXGK_ENGINE_TYPE_VIDEO_ENCODE, DXGK_ENGINE_TYPE_VIDEO_PROCESSING,
-        KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_NODEMETADATA,
+        KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_NODEMETADATA,
     };
     use windows::Win32::Graphics::DXCore::{
         DedicatedAdapterMemory, IDXCoreAdapter, IsIntegrated, SharedSystemMemory,
@@ -123,24 +123,43 @@ mod imp {
         .collect()
     }
 
-    /// Sensor readings of an open adapter; zeros (not reported) become `None`.
-    fn sensors(handle: &AdapterHandle) -> GpuSensors {
-        let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
-        if !handle.query(KMTQAITYPE_ADAPTERPERFDATA, &mut perf) {
-            return GpuSensors::default();
+    struct SensorReader {
+        handle: AdapterHandle,
+        has_fan: bool,
+    }
+
+    impl SensorReader {
+        fn open(id: u64) -> anyhow::Result<Self> {
+            let handle = AdapterHandle::open(id)?;
+            let mut caps = D3DKMT_ADAPTER_PERFDATACAPS::default();
+            let has_fan =
+                handle.query(KMTQAITYPE_ADAPTERPERFDATA_CAPS, &mut caps) && caps.MaxFanRPM > 0;
+            Ok(Self { handle, has_fan })
         }
-        // Copied out first: the structure is packed.
-        let (temperature, power, fan, memory) =
-            ({ perf.Temperature }, { perf.Power }, { perf.FanRPM }, {
-                perf.MemoryFrequency
-            });
+
+        fn performance_data(&self) -> Option<D3DKMT_ADAPTER_PERFDATA> {
+            let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
+            self.handle
+                .query(KMTQAITYPE_ADAPTERPERFDATA, &mut perf)
+                .then_some(perf)
+        }
+
+        fn read(&mut self) -> GpuSensors {
+            sensor_values(self.performance_data(), &mut self.has_fan)
+        }
+    }
+
+    fn sensor_values(perf: Option<D3DKMT_ADAPTER_PERFDATA>, has_fan: &mut bool) -> GpuSensors {
+        let Some(perf) = perf else {
+            return GpuSensors::default();
+        };
+        // Even without a maximum, a running fan establishes support for later stops.
+        *has_fan |= perf.FanRPM > 0;
         GpuSensors {
-            // Tenths of a degree Celsius.
-            temperature: (temperature > 0).then(|| temperature as f32 / 10.),
-            // Tenths of a percent of the power limit.
-            power: (power > 0).then(|| power as f32 / 10.),
-            fan_rpm: (fan > 0).then_some(fan),
-            memory_frequency: (memory > 0).then_some(memory),
+            temperature: (perf.Temperature > 0).then_some(perf.Temperature as f32 / 10.),
+            power: (perf.Power > 0).then_some(perf.Power as f32 / 10.),
+            fan_rpm: has_fan.then_some(perf.FanRPM),
+            memory_frequency: (perf.MemoryFrequency > 0).then_some(perf.MemoryFrequency),
         }
     }
 
@@ -164,17 +183,17 @@ mod imp {
     pub struct GpuCollector {
         gpus: Vec<GpuInfo>,
         /// Kept open for the sensors; `None` where opening failed.
-        handles: Vec<Option<AdapterHandle>>,
+        sensors: Vec<Option<SensorReader>>,
         /// The previous reading of each GPU's engines, and when.
         previous: Option<(Instant, Vec<Vec<i64>>)>,
         /// The GPUs were listed again since [`take_relisted`](Self::take_relisted).
         relisted: bool,
     }
 
-    fn open_all(gpus: &[GpuInfo]) -> Vec<Option<AdapterHandle>> {
+    fn open_all(gpus: &[GpuInfo]) -> Vec<Option<SensorReader>> {
         gpus.iter()
             .map(|g| {
-                AdapterHandle::open(g.id)
+                SensorReader::open(g.id)
                     .inspect_err(|e| debug!("GPU sensors unavailable: {e:#}"))
                     .ok()
             })
@@ -185,7 +204,7 @@ mod imp {
         /// Samples `gpus`, from [`adapters`].
         pub fn new(gpus: Vec<GpuInfo>) -> Self {
             Self {
-                handles: open_all(&gpus),
+                sensors: open_all(&gpus),
                 gpus,
                 previous: None,
                 relisted: false,
@@ -207,7 +226,7 @@ mod imp {
                 Err(e) => {
                     debug!("GPU statistics unavailable, listing GPUs again: {e:#}");
                     self.gpus = adapters();
-                    self.handles = open_all(&self.gpus);
+                    self.sensors = open_all(&self.gpus);
                     self.previous = None;
                     self.relisted = true;
                     self.try_usage()
@@ -215,11 +234,11 @@ mod imp {
             }
         }
 
-        fn read_all(&self) -> anyhow::Result<Vec<Reading>> {
+        fn read_all(&mut self) -> anyhow::Result<Vec<Reading>> {
             self.gpus
                 .iter()
-                .zip(&self.handles)
-                .map(|(gpu, handle)| {
+                .zip(&mut self.sensors)
+                .map(|(gpu, sensors)| {
                     let busy = (0..gpu.engines.len() as u32)
                         .map(|n| node(gpu.id, n).map(|(time, _, _)| time))
                         .collect::<anyhow::Result<_>>()?;
@@ -228,7 +247,7 @@ mod imp {
                         busy,
                         dedicated,
                         shared,
-                        sensors: handle.as_ref().map(sensors).unwrap_or_default(),
+                        sensors: sensors.as_mut().map(SensorReader::read).unwrap_or_default(),
                     })
                 })
                 .collect()
@@ -288,6 +307,46 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sensor_units_and_stopped_fan() {
+            let zero = Some(D3DKMT_ADAPTER_PERFDATA::default());
+            let mut has_fan = false;
+            assert_eq!(sensor_values(zero, &mut has_fan), GpuSensors::default());
+
+            let running = D3DKMT_ADAPTER_PERFDATA {
+                Temperature: 667,
+                Power: 1004,
+                FanRPM: 1857,
+                MemoryFrequency: 10_801_000_000,
+                ..Default::default()
+            };
+            assert_eq!(
+                sensor_values(Some(running), &mut has_fan),
+                GpuSensors {
+                    temperature: Some(66.7),
+                    power: Some(100.4),
+                    fan_rpm: Some(1857),
+                    memory_frequency: Some(10_801_000_000),
+                }
+            );
+            assert_eq!(sensor_values(None, &mut has_fan), GpuSensors::default());
+            assert_eq!(sensor_values(zero, &mut has_fan).fan_rpm, Some(0));
+        }
+
+        #[test]
+        #[ignore = "manual comparison with the card vendor's monitoring tool"]
+        fn sensor_readings() -> anyhow::Result<()> {
+            for gpu in adapters() {
+                let mut reader = SensorReader::open(gpu.id)?;
+                println!("{} {:?}", gpu.name, gpu.driver_version);
+                println!("Fan advertised: {}", reader.has_fan);
+                let perf = reader.performance_data();
+                println!("{perf:?}");
+                println!("{:?}", sensor_values(perf, &mut reader.has_fan));
+            }
+            Ok(())
+        }
 
         /// Live: every GPU listed has its engines named and can be sampled, with
         /// sensible figures.

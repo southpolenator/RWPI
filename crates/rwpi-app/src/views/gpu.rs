@@ -3,7 +3,7 @@
 //! sensors where the driver reports them, and its description.
 
 use crate::i18n as tr;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,22 +12,29 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseMoveEvent, Pixels, Point,
     Stateful, Window,
 };
-use rwpi_data::model::gpu::{format_temperature, GpuHistory, GpuInfo, GpuUse, GpuUsePoint};
+use rwpi_data::collectors::power::power_source;
+use rwpi_data::model::gpu::{
+    format_temperature, GpuAllocation, GpuHistory, GpuInfo, GpuUse, GpuUsePoint,
+};
 use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::npu::{format_frequency, memory_scale};
 
 use super::cpu::{
-    detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
-    CHART_PER_PX, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
+    detail, legend_entry, line_swatch, marker, separated, stat, tile_tooltip, tooltip_box,
+    CHART_HEIGHT, CHART_PER_PX, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
 };
 use crate::{
     components::{
-        chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
+        chart::{
+            line_overlay, stacked_area, time_axis, ChartBounds, LinePoint, StackedPoint,
+            GRID_DIVISIONS,
+        },
         scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
-    provider::{DataProvider, GpuData},
+    provider::{apps::AppPart, worker::Demand, DataProvider, GpuData, Schedule},
+    settings::Settings,
     theme,
 };
 
@@ -37,6 +44,8 @@ const Y_LABEL_WIDTH: f32 = 56.;
 const UTILIZATION_COLOR: u32 = theme::SERIES[0];
 const DEDICATED_COLOR: u32 = theme::SERIES[3];
 const SHARED_COLOR: u32 = theme::SERIES[2];
+const PINNED_COLOR: u32 = theme::SERIES[4];
+const ONLY_COLOR: u32 = theme::SERIES[0];
 /// Utilization is drawn in hundredths of a percent.
 const SCALE: f32 = 100.;
 const UTILIZATION_MAX: u64 = 100 * SCALE as u64;
@@ -50,8 +59,50 @@ enum Chart {
     Memory(u64),
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Vram {
+    pinned: u64,
+    only: u64,
+}
+
+impl Vram {
+    fn totals(allocations: &[GpuAllocation]) -> HashMap<u64, Self> {
+        let mut totals = HashMap::<u64, Self>::new();
+        for a in allocations {
+            let v = totals.entry(a.adapter).or_default();
+            if a.pinned_vram {
+                v.pinned += a.size;
+            }
+            if a.vram_only {
+                v.only += a.size;
+            }
+        }
+        totals
+    }
+}
+
+/// Allocation traces run less often than the chart. Keep just their totals
+/// and leave gaps when no recent trace covers a chart point.
+#[derive(Default)]
+struct VramHistory {
+    samples: BTreeMap<Instant, (Duration, HashMap<u64, Vram>)>,
+}
+
+impl VramHistory {
+    fn at(&self, id: u64, at: Instant) -> Option<Vram> {
+        let (taken, (valid_for, totals)) = self.samples.range(..=at).next_back()?;
+        if at.duration_since(*taken) > *valid_for {
+            return None;
+        }
+        totals.get(&id).copied()
+    }
+}
+
 pub struct GpuView {
     data: Entity<GpuData>,
+    active: bool,
+    trace: Option<(Schedule, Demand)>,
+    vram: VramHistory,
     scroll: ScrollState,
     /// Where each chart was painted.
     bounds: HashMap<Chart, ChartBounds>,
@@ -60,16 +111,79 @@ pub struct GpuView {
 }
 
 impl GpuView {
-    /// The GPUs' use is sampled as long as the app runs, for the charts and the
-    /// toolbar's tab; the view demands nothing of its own.
     pub fn new(cx: &mut Context<Self>) -> Self {
         let data = DataProvider::global(cx).gpu.clone();
-        cx.observe(&data, |_, _, cx| cx.notify()).detach();
+        cx.observe(&data, |view, _, cx| {
+            if view.active {
+                view.update_trace(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let apps = DataProvider::global(cx).apps.clone();
+        cx.observe(&apps, |view, apps, cx| {
+            let data = apps.read(cx);
+            let Some(part) = data.gpu_memory().filter(|_| data.elevated()) else {
+                return;
+            };
+            let samples = &mut view.vram.samples;
+            if samples.contains_key(&part.taken) {
+                return;
+            }
+            let span = view.data.read(cx).history().span();
+            samples.retain(|at, _| part.taken.saturating_duration_since(*at) <= span);
+            let valid_for = match cx
+                .global::<Settings>()
+                .applications_schedule(power_source())
+            {
+                Schedule::Every(interval) => interval * 2,
+                Schedule::Manual => Duration::from_secs(5),
+            };
+            samples.insert(part.taken, (valid_for, Vram::totals(&part.value)));
+        })
+        .detach();
         Self {
             data,
+            active: false,
+            trace: None,
+            vram: VramHistory::default(),
             scroll: ScrollState::default(),
             bounds: HashMap::new(),
             hover: None,
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.active = active;
+        self.update_trace(cx);
+        cx.notify();
+    }
+
+    fn update_trace(&mut self, cx: &gpui::App) {
+        let apps = DataProvider::global(cx).apps.read(cx);
+        if !self.active
+            || !apps.elevated()
+            || !self.data.read(cx).gpus().iter().any(|g| !g.integrated)
+        {
+            self.trace = None;
+            return;
+        }
+        let schedule = cx
+            .global::<Settings>()
+            .applications_schedule(power_source());
+        match &mut self.trace {
+            Some((old, demand)) if *old != schedule => {
+                demand.set_schedule(schedule);
+                *old = schedule;
+            }
+            Some(_) => {}
+            None => {
+                let demand = apps.demand(AppPart::GpuMemory, schedule);
+                if schedule == Schedule::Manual {
+                    demand.refresh();
+                }
+                self.trace = Some((schedule, demand));
+            }
         }
     }
 
@@ -518,7 +632,7 @@ fn engine_tile(
 }
 
 /// Dedicated and shared memory of a point, as stacked (shared on top).
-fn memory_entries(u: &GpuUse, dedicated: bool) -> Vec<Div> {
+fn memory_entries(u: &GpuUse, dedicated: bool, vram: Option<Vram>) -> Vec<Div> {
     let mut entries = vec![legend_entry(
         tr::shared(),
         Some(swatch(SHARED_COLOR)),
@@ -530,6 +644,18 @@ fn memory_entries(u: &GpuUse, dedicated: bool) -> Vec<Div> {
             Some(swatch(DEDICATED_COLOR)),
             format_bytes(u.dedicated),
         ));
+        if let Some(v) = vram {
+            entries.push(legend_entry(
+                tr::vram_only(),
+                Some(line_swatch(ONLY_COLOR)),
+                format_bytes(v.only),
+            ));
+            entries.push(legend_entry(
+                tr::pinned_vram(),
+                Some(line_swatch(PINNED_COLOR)),
+                format_bytes(v.pinned),
+            ));
+        }
     }
     entries
 }
@@ -547,6 +673,12 @@ fn memory_panel(
     // An integrated GPU's own memory is set aside by the firmware and holds
     // nothing worth charting; only a discrete card's is its working memory.
     let has_dedicated = !gpu.integrated && gpu.dedicated_memory > 0;
+    let vram = frame
+        .history
+        .points()
+        .last()
+        .filter(|_| has_dedicated && view.trace.is_some())
+        .and_then(|p| view.vram.at(gpu.id, p.at));
     let of = |used: u64, size: u64| {
         if size > 0 {
             tr::part_of_total(format_bytes(used), format_bytes(size))
@@ -568,7 +700,21 @@ fn memory_panel(
         .child(stat(
             tr::shared_memory(),
             of(latest.shared, gpu.shared_memory),
-        ));
+        ))
+        .when_some(vram, |d, v| {
+            d.child(
+                div()
+                    .id(("vram-only", gpu.id as usize))
+                    .tooltip(tooltip::text(tr::vram_only_tip()))
+                    .child(stat(tr::vram_only(), format_bytes(v.only))),
+            )
+            .child(
+                div()
+                    .id(("pinned-vram", gpu.id as usize))
+                    .tooltip(tooltip::text(tr::pinned_vram_tip()))
+                    .child(stat(tr::pinned_vram(), format_bytes(v.pinned))),
+            )
+        });
     let Some(newest) = frame.history.points().last() else {
         return panel()
             .child(heading(title(tr::memory(), gpu, several)))
@@ -590,6 +736,34 @@ fn memory_panel(
         .max()
         .unwrap_or(0);
     let max = memory_scale(highest);
+    // Both lines are subsets of dedicated memory and may overlap each other.
+    // Neither contributes a band to the sum.
+    let mut overlays = Vec::new();
+    if has_dedicated && !view.vram.samples.is_empty() {
+        let traces = runs(&frame.history, shown, |p| {
+            p.usage.gpu(id)?;
+            let v = view.vram.at(id, p.at)?;
+            Some([v.only, v.pinned])
+        });
+        for (index, color) in [ONLY_COLOR, PINNED_COLOR].into_iter().enumerate() {
+            let lines = traces
+                .iter()
+                .map(|run| {
+                    run.iter()
+                        .map(|p| LinePoint {
+                            age: p.age,
+                            value: p.values[index] as f32 / max as f32,
+                        })
+                        .collect()
+                })
+                .collect();
+            overlays.push(
+                line_overlay(lines, color, theme::panel(), CHART_PER_PX)
+                    .absolute()
+                    .inset_0(),
+            );
+        }
+    }
     let hovered = view.hovered_point(chart_id, &frame.history);
     let chart = div()
         .id(("gpu-memory", gpu.id as usize))
@@ -607,12 +781,13 @@ fn memory_panel(
             )
             .size_full(),
         )
+        .children(overlays)
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, newest.at);
             let u = p.usage.gpu(id).cloned().unwrap_or_default();
             chart.child(marker(from_right)).child(chart_tooltip(
                 p,
-                memory_entries(&u, has_dedicated),
+                memory_entries(&u, has_dedicated, view.vram.at(id, p.at)),
                 from_right,
                 bounds.width(),
             ))
@@ -620,7 +795,7 @@ fn memory_panel(
     panel()
         .child(header(
             title(tr::memory(), gpu, several),
-            memory_entries(&latest, has_dedicated),
+            memory_entries(&latest, has_dedicated, vram),
         ))
         .child(stats)
         .child(chart_with_axes(
@@ -684,4 +859,68 @@ fn details_panel(frame: &Frame) -> Div {
                 )
         }))
         .child(muted(tr::gpu_memory_note()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_counts_an_allocation_once_per_adapter_and_measure() {
+        let allocation = |adapter, size, pinned_vram, vram_only| GpuAllocation {
+            adapter,
+            size,
+            creator: 7,
+            users: vec![7, 8],
+            resident: true,
+            pinned_vram,
+            vram_only,
+        };
+        let totals = Vram::totals(&[
+            allocation(1, 100, true, true),
+            allocation(1, 20, false, true),
+            allocation(2, 40, true, false),
+            allocation(3, 10, false, false),
+        ]);
+        assert_eq!(
+            totals[&1],
+            Vram {
+                pinned: 100,
+                only: 120
+            }
+        );
+        assert_eq!(
+            totals[&2],
+            Vram {
+                pinned: 40,
+                only: 0
+            }
+        );
+        assert_eq!(totals[&3], Vram::default());
+    }
+
+    #[test]
+    fn chart_leaves_gaps_for_future_stale_and_missing_traces() {
+        let mut history = VramHistory::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let valid = Duration::from_secs(10);
+        let value = Vram {
+            pinned: 40,
+            only: 100,
+        };
+        history
+            .samples
+            .insert(at(1), (valid, HashMap::from([(1, value)])));
+        history
+            .samples
+            .insert(at(15), (valid, HashMap::from([(1, Vram::default())])));
+        history.samples.insert(at(16), (valid, HashMap::new()));
+        assert_eq!(history.at(1, start), None);
+        assert_eq!(history.at(1, at(1)), Some(value));
+        assert_eq!(history.at(1, at(11)), Some(value));
+        assert_eq!(history.at(1, at(12)), None);
+        assert_eq!(history.at(1, at(15)), Some(Vram::default()));
+        assert_eq!(history.at(1, at(16)), None);
+    }
 }

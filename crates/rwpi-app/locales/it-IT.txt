@@ -1011,3 +1011,7 @@ kernel_stack = Stack del kernel
 instruction_cache = Istruzioni L{0}
 data_cache = Dati L{0}
 trace_cache = Traccia L{0}
+pinned_vram = VRAM bloccata
+vram_only = Solo VRAM
+pinned_vram_tip = Memoria dedicata attualmente bloccata. Può essere inclusa anche in Solo VRAM.
+vram_only_tip = Memoria residente che la GPU può usare solo nella VRAM. Windows può rimuoverla se non è bloccata.

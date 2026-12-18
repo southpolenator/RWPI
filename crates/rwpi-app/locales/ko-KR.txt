@@ -1011,3 +1011,7 @@ kernel_stack = 커널 스택
 instruction_cache = L{0} 명령어
 data_cache = L{0} 데이터
 trace_cache = L{0} 추적
+pinned_vram = 고정 VRAM
+vram_only = VRAM 전용
+pinned_vram_tip = 현재 고정된 전용 메모리입니다. VRAM 전용과 겹칠 수 있습니다.
+vram_only_tip = GPU가 VRAM에서만 사용할 수 있는 상주 메모리입니다. 고정되지 않은 경우 Windows가 내보낼 수 있습니다.

@@ -453,7 +453,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   Details show the parent PID. The context menu resolves the application key
   and parent instance against the displayed sample before any refresh can
   reorder rows. A parent's lifetime must include the child's creation time.
-  Service protocol 11 carries the parent PID in memory scan results.
+  Since service protocol 11, memory scan results include the parent PID.
 - **Applications layout**:
   one framed panel. A header with the page tabs (a menu for those that do not
   fit, shown only then) and, at their end, a chip with the schedule (and "On
@@ -1154,7 +1154,7 @@ a machine with a GPU (`Present`).
 | Engines and their names | `D3DKMTQueryAdapterInfo(KMTQAITYPE_NODEMETADATA)` per node: engine type (3D, video decode, copy, …) and, for type "other", the driver's name ("Compute", "Neural", "GSC"; some are unnamed: "Engine 8"). Node order is PDH's `eng_<n>` |
 | Utilization per engine | `D3DKMTQueryStatistics(NODE)` `GlobalInformation.RunningTime`, a running total in 100 ns units, between readings |
 | Memory in use | segments, as for the NPU: aperture segments (RAM) and the GPU's own |
-| Temperature, power, fan, memory clock | `KMTQAITYPE_ADAPTERPERFDATA` (tenths of a degree, tenths of a percent of the power limit); the integrated Intel GPU here reports zeros, so they are shown only where non-zero |
+| Temperature, power, fan, memory clock | `KMTQAITYPE_ADAPTERPERFDATA` per sample and `KMTQAITYPE_ADAPTERPERFDATA_CAPS` once per open adapter (see [GPU sensor measurements](#gpu-sensor-measurements)) |
 | Running time per process and engine, GPU memory per process | PDH `\GPU Engine(*luid_<gpu>*)\Running Time` (read raw: see below) and `\GPU Process Memory(*luid_<gpu>*)\Dedicated Usage`, `Shared Usage` |
 
 **Running totals can be negative.** Measured: the 3D engine's total, and the
@@ -1186,45 +1186,117 @@ for the NPU, and shows the busiest engine's time and average share. Summary has
 a GPU column (the share, or "Avg GPU").
 
 **GPU memory split between processes (elevated).** Windows'
-per-process counters overlap and do not say which allocations a process uses.
-The graphics kernel's event provider (`Microsoft-Windows-DxgKrnl`) does: asked
-for a capture state, it replays every allocation (`AdapterAllocation`, event 35:
-global handle, size, creator, adapter), every process's reference to one
-(`DeviceAllocation`, 38, shared allocations opened by other processes
-included), the resident ones (`VidMmMakeResident`, 374) and each adapter's LUID
-(`DpiReportAdapter`, 110). `graphics::allocations` takes such a snapshot (a
-session that runs ~0.5 s, until the replay goes quiet) and
-`rwpi_data::model::gpu::split` shares the allocations out as for RAM: fair (each
-allocation ÷ its users), full, owned and exclusive. Measured on the development
-machine: the trace's resident total matches the kernel's statistics (GPU 1,428
-against 1,456 MiB, NPU 2,280 against 2,285 MiB), so fair resident shares add up
-to the RAM view's GPU & NPU; Windows' counter is neither allocated nor resident
-memory (Firefox: counter 2,554 MB, allocated 1,947 MB, resident fair 76 MB; DWM:
-3,404, 1,659 and 264 MB). `crates/rwpi-data/examples/gpu_trace_probe.rs`
-lists what the provider reports; `tests/gpu_usage.rs` checks all of this against
+per-process counters overlap. `graphics::allocations` asks the graphics kernel
+(`Microsoft-Windows-DxgKrnl`) to replay its state. `AdapterAllocation` (35) gives
+each global handle, size, creator and adapter. `DeviceAllocation` (38) maps
+device handles to global handles and identifies each process using them.
+`DpiReportAdapter` (110) supplies the adapter LUID.
+
+For physical residency, `ReportCommittedAllocation` (80, Info even during
+replay) places a device allocation in a segment. `ReportCommittedGlobalAllocation`
+(227) and `ReportMarkedGlobalAllocation` (391) report global handles directly.
+Marked allocations can still occupy VRAM after a residency request ends.
+Events arrive out of order, so the collector resolves the device handles
+after the replay goes quiet and counts each global allocation once.
+`model::gpu::split` divides each resident allocation equally among its users.
+It also computes the full, owned and exclusive sizes.
+
+On a GeForce RTX 4080, counting `VidMmMakeResident` (374) references gave
+1,964.6 MiB. Segment placements gave 4,236.4 MiB, matching the GPU view's
+4,084.1 MiB dedicated plus 152.3 MiB shared. Both captures found 5,415.3 MiB
+allocated. Under the Direct3D test load, resident shares and adapter counters
+both gave 4,806.3 MiB. These are separate snapshots and can differ as
+applications allocate or release memory.
+
+`crates/rwpi-data/examples/gpu_trace_probe.rs` lists the provider's events.
+`tests/gpu_usage.rs` checks the collector against
 helper processes with known GPU use (a private 128 MiB buffer, a 128 MiB texture
 created by one process and opened by another, a busy process): unelevated,
 Windows' counters (the shared texture in full for both) and running time;
-elevated, the split (the texture ½ and ½). The test selects the adapter running
+with tracing, the split (the texture ½ and ½) and total resident shares
+against dedicated plus shared usage before and after capture. The tolerance
+is 3% or 8 MiB, whichever is larger. To request the trace directly with
+Performance Log Users rights, run
+`cargo test --release -p rwpi-data --test gpu_usage -- --trace`.
+The test selects the adapter running
 the busy helper's copies and checks shared usage on integrated GPUs and dedicated
 usage on discrete GPUs. It clears the resources on the GPU because uploading
 initial data can leave extra staging buffers in the allocation trace.
 
 In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
-elevated with the refresh while Applications › GPU (last refresh) is shown, and
-with every memory scan when the machine has an integrated GPU or an NPU, so one
-snapshot serves both. Applications › GPU then shows **Memory** (the fair share
-of resident allocations, which adds up to what the GPU holds in RAM) and
+with elevated access while Applications › GPU (last refresh) is shown, while
+the GPU view is open on a machine with a discrete GPU, and with every memory
+scan when the machine has an integrated GPU or an NPU. These views share one
+snapshot. Applications › GPU then shows **Memory** (the fair share
+of resident allocations across dedicated and shared memory) and
 **Allocated** (the fair share of all of them) instead of Windows' overlapping
 counters. Measured, release build: a snapshot takes ~0.45 s and 47–78 ms of CPU
 (125 ms the first time), about what a memory scan costs, so it follows the same
 refresh schedule and on-battery policy.
+
+**Dedicated memory on discrete GPUs.** Service protocol 12 adds two independent
+flags to each allocation. `ReportSegment` (78) maps each adapter's one-based
+segment IDs to a mask of dedicated segments, excluding apertures and segments
+populated from system memory. **Pinned VRAM** requires an explicit `Pinned`
+report in a dedicated segment from event 80. Events 227 and 391 alone can't
+establish a pin. **VRAM-only** requires current dedicated residency and a
+nonempty `AdapterAllocation.dwWriteSegment` mask entirely within the dedicated
+mask. This uses the [WDDM 2+ supported segment set](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_allocationinfo).
+It describes where the GPU can use the allocation. Eviction is still possible.
+
+Applications splits each measure among users. The GPU view keeps per-adapter
+totals from the same traces and overlays two lines on the dedicated/shared
+stack. Each chart point uses the most recent preceding trace for up to two
+refresh intervals (five seconds for a manual snapshot). The lines can overlap.
+In one RTX 4080 capture, all 382.5 MiB reported pinned was also part of the
+1,274.9 MiB restricted to VRAM. A pin alone doesn't establish that restriction.
 
 Cost, release build, one integrated GPU with 15 engines: listing ~2.8 ms, once;
 a reading of all engines, memory and sensors ~0.1 ms (median, 0.5 ms max); the
 per-process PDH reading ~0.73 ms (PDH collects the whole `GPU Engine` object)
 with each CPU sample while a GPU page or Summary is shown. Opening the PDH query
 took 0.77 s in a fresh process, once, on the Applications worker at startup.
+
+#### GPU sensor measurements
+
+Compared the release collector on a GeForce RTX 4080 (Windows driver
+32.0.16.1088, NVIDIA 610.88) with `nvidia-smi` and NVIDIA's
+[`nvmlDeviceGetFanSpeedRPM`](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html).
+Each column pair covers 55 successive readings. The desktop had no test load
+(6% average GPU use). The `gpu_usage` test's `busy` helper copied Direct3D
+textures (87% average GPU use). Temperature and power are means.
+
+| Sensor | Desktop, RWPI | Desktop, NVIDIA | Copy, RWPI | Copy, NVIDIA |
+|---|---:|---:|---:|---:|
+| Temperature | 49.2 °C | 49.1 °C | 60.7 °C | 60.9 °C |
+| Power | 5.9% | 20.7 W / 340 W ≈ 6.1% | 49.5% | 168.7 W / 340 W ≈ 49.6% |
+| Fan | 0 rpm | 0 rpm | 0 rpm | 0 rpm |
+| Memory clock range | 405–5,001 MHz | 405–5,001 MHz | 11,201 MHz | 11,201 MHz |
+
+The [Windows readings](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdata)
+use tenths of a degree Celsius, tenths of a percent, rpm and Hz respectively.
+The power percentage agreed with the enforced limit on this card. Power
+samples can differ as the load changes and briefly exceed 100% (106.7%
+observed). In a separate sustained load sample, Windows reported 1,862 rpm
+and NVML reported 1,762 and 1,862 rpm for fans 0 and 1. Windows gives one
+speed. The `nvidia-smi` fan percentage alone cannot verify rpm.
+
+The integrated Intel GPU previously tested returned four zeros. Windows
+provides no validity flag per reading. RWPI hides zero temperature, power
+and clock values. For a fan, a positive
+[`MaxFanRPM`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdatacaps)
+(3,000 here) or a positive speed since opening that adapter lets RWPI show
+subsequent zero readings. A failed performance query hides all four values
+for that sample. Drivers that report neither a maximum nor a positive speed
+leave a stopped fan indistinguishable from an unsupported sensor.
+
+To compare another card, run these commands at idle and during a steady load.
+The ignored test prints the raw driver data and RWPI's interpretation.
+
+```powershell
+cargo test --release -p rwpi-data --lib sensor_readings -- --ignored --nocapture
+nvidia-smi --query-gpu=name,temperature.gpu,power.draw,enforced.power.limit,fan.speed,clocks.mem --format=csv
+```
 
 ### NPU data sources
 

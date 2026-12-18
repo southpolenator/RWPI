@@ -1011,3 +1011,7 @@ kernel_stack = カーネルスタック
 instruction_cache = L{0} 命令
 data_cache = L{0} データ
 trace_cache = L{0} トレース
+pinned_vram = 固定 VRAM
+vram_only = VRAM 専用
+pinned_vram_tip = 現在固定されている専用メモリ。「VRAM 専用」と重複する場合があります。
+vram_only_tip = GPU が VRAM 内でのみ使用できる常駐メモリ。固定されていなければ Windows が退避できます。

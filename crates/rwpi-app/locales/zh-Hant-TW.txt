@@ -1011,3 +1011,7 @@ kernel_stack = 核心堆疊
 instruction_cache = L{0} 指令
 data_cache = L{0} 資料
 trace_cache = L{0} 追蹤
+pinned_vram = 已固定的 VRAM
+vram_only = 僅限 VRAM
+pinned_vram_tip = 目前固定的專用視訊記憶體。可能與「僅限 VRAM」重疊。
+vram_only_tip = GPU 只能在 VRAM 中使用的常駐記憶體。未固定時，Windows 可將其移出。

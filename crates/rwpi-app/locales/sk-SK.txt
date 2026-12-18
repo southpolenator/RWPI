@@ -1011,3 +1011,7 @@ kernel_stack = Zásobník jadra
 instruction_cache = Inštrukcie L{0}
 data_cache = Údaje L{0}
 trace_cache = Stopy L{0}
+pinned_vram = Pripnutá VRAM
+vram_only = Iba VRAM
+pinned_vram_tip = Aktuálne pripnutá vyhradená pamäť. Môže sa prekrývať s kategóriou Iba VRAM.
+vram_only_tip = Rezidentná pamäť, ktorú GPU môže používať iba vo VRAM. Ak nie je pripnutá, Windows ju môže odsunúť.

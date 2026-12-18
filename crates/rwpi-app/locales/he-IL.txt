@@ -1011,3 +1011,7 @@ kernel_stack = מחסנית ליבה
 instruction_cache = הוראות L{0}
 data_cache = נתונים L{0}
 trace_cache = מעקב L{0}
+pinned_vram = VRAM מוצמד
+vram_only = רק VRAM
+pinned_vram_tip = זיכרון ייעודי שמוצמד כעת. ייתכן שהוא נספר גם בקטגוריה רק VRAM.
+vram_only_tip = זיכרון תושב שהמעבד הגרפי יכול להשתמש בו רק ב־VRAM. מערכת Windows יכולה לפנות אותו אם הוא אינו מוצמד.

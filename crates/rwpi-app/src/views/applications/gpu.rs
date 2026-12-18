@@ -19,7 +19,7 @@ use gpui::{prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{format_share, AppsCpu, ProcessCpu};
 use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::gpu::{
-    split, AppsGpu, EngineKind, GpuAllocation, GpuMemoryShare, GpuProcess,
+    split, AppsGpu, EngineKind, GpuAllocation, GpuInfo, GpuMemoryShare, GpuProcess,
 };
 use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::process_map::ProcessId;
@@ -89,16 +89,21 @@ pub(super) fn share(gpu: &AppsGpu, u: &GpuProcess) -> f64 {
 pub(super) struct GpuMemoryShares {
     resident: HashMap<u32, GpuMemoryShare>,
     allocated: HashMap<u32, GpuMemoryShare>,
+    pinned: HashMap<u32, GpuMemoryShare>,
+    only: HashMap<u32, GpuMemoryShare>,
     /// What the GPUs hold in RAM, the sum of the resident fair shares.
     total_resident: u64,
 }
 
 impl GpuMemoryShares {
-    pub(super) fn of(allocations: &[GpuAllocation], gpus: &[u64]) -> Self {
-        let on_gpu = |a: &GpuAllocation| gpus.contains(&a.adapter);
+    pub(super) fn of(allocations: &[GpuAllocation], gpus: &[GpuInfo]) -> Self {
+        let on_gpu = |a: &GpuAllocation| gpus.iter().any(|g| g.id == a.adapter);
+        let discrete = |a: &GpuAllocation| gpus.iter().any(|g| g.id == a.adapter && !g.integrated);
         Self {
             resident: split(allocations, |a| on_gpu(a) && a.resident),
             allocated: split(allocations, on_gpu),
+            pinned: split(allocations, |a| a.pinned_vram && discrete(a)),
+            only: split(allocations, |a| a.vram_only && discrete(a)),
             total_resident: allocations
                 .iter()
                 .filter(|a| on_gpu(a) && a.resident)
@@ -107,20 +112,32 @@ impl GpuMemoryShares {
         }
     }
 
-    /// The fair shares of `pids` together: (in RAM, allocated).
-    fn of_pids(&self, pids: impl Iterator<Item = u32>) -> (u64, u64) {
-        pids.fold((0, 0), |(r, a), pid| {
+    fn of_pids(&self, pids: impl Iterator<Item = u32>) -> Memory {
+        let mut memory = Memory::default();
+        for pid in pids {
             let fair = |m: &HashMap<u32, GpuMemoryShare>| m.get(&pid).map_or(0, |s| s.fair);
-            (r + fair(&self.resident), a + fair(&self.allocated))
-        })
+            memory.resident += fair(&self.resident);
+            memory.allocated += fair(&self.allocated);
+            memory.pinned += fair(&self.pinned);
+            memory.only += fair(&self.only);
+        }
+        memory
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Memory {
+    resident: u64,
+    allocated: u64,
+    pinned: u64,
+    only: u64,
 }
 
 /// One row's figures: its GPU use and, from an allocation trace, its GPU memory
 /// (in RAM, allocated).
 struct Figures {
     use_: GpuProcess,
-    memory: Option<(u64, u64)>,
+    memory: Option<Memory>,
 }
 
 /// The figures of `processes` (indices into `cpu.processes`). Only running
@@ -143,13 +160,15 @@ fn figures(view: &ApplicationsView, cpu: &AppsCpu, gpu: &AppsGpu, processes: &[u
 fn compare(gpu: &AppsGpu, a: &Figures, b: &Figures, column: Column) -> Ordering {
     let memory = |f: &Figures| f.memory.unwrap_or_default();
     match column {
-        Column::GpuMemory => memory(a).0.cmp(&memory(b).0),
-        Column::GpuAllocated => memory(a).1.cmp(&memory(b).1),
+        Column::GpuMemory => memory(a).resident.cmp(&memory(b).resident),
+        Column::GpuAllocated => memory(a).allocated.cmp(&memory(b).allocated),
+        Column::GpuPinned => memory(a).pinned.cmp(&memory(b).pinned),
+        Column::GpuVramOnly => memory(a).only.cmp(&memory(b).only),
         Column::GpuDedicated => a.use_.dedicated.cmp(&b.use_.dedicated),
         Column::GpuShared => a.use_.shared.cmp(&b.use_.shared),
         _ => share(gpu, &a.use_)
             .total_cmp(&share(gpu, &b.use_))
-            .then(memory(a).0.cmp(&memory(b).0))
+            .then(memory(a).resident.cmp(&memory(b).resident))
             .then(a.use_.shared.cmp(&b.use_.shared)),
     }
 }
@@ -226,6 +245,11 @@ pub(super) fn columns(discrete: bool, traced: bool) -> Vec<ColumnSpec> {
         columns.push(
             col(Column::GpuAllocated, tr::allocated(), COL_MEMORY).tip(tr::gpu_allocated_tip()),
         );
+        if discrete {
+            columns.push(col(Column::GpuVramOnly, tr::vram_only(), 116.).tip(tr::vram_only_tip()));
+            columns
+                .push(col(Column::GpuPinned, tr::pinned_vram(), 124.).tip(tr::pinned_vram_tip()));
+        }
         return columns;
     }
     if discrete {
@@ -297,9 +321,13 @@ fn cells(
         .child(cell(format_share(share(gpu, u))).font_weight(FontWeight::SEMIBOLD))
         .child(cell(engine_name(view, gpu, u)));
     let row = match f.memory {
-        Some((resident, allocated)) => row
-            .child(cell(format_bytes(resident)))
-            .child(cell(format_bytes(allocated))),
+        Some(m) => row
+            .child(cell(format_bytes(m.resident)))
+            .child(cell(format_bytes(m.allocated)))
+            .when(view.discrete_gpu, |row| {
+                row.child(cell(format_bytes(m.only)))
+                    .child(cell(format_bytes(m.pinned)))
+            }),
         // Without a trace the same allocation may be charged to several PIDs.
         None if totals => row
             .when(view.discrete_gpu, |row| row.child(cell("–")))
@@ -353,7 +381,7 @@ pub(super) fn row(
 /// A row's GPU memory, for the detail panel's process list.
 fn memory_text(view: &ApplicationsView, f: &Figures) -> String {
     match f.memory {
-        Some((resident, _)) => format_bytes(resident),
+        Some(m) => format_bytes(m.resident),
         None if view.discrete_gpu => format_bytes(f.use_.dedicated + f.use_.shared),
         None => format_bytes(f.use_.shared),
     }
@@ -406,8 +434,8 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
         .collect();
     let total: f64 = kinds.iter().map(|(_, p, _)| p.amount).sum();
     let (memory_line, memory_note) = match f.memory {
-        Some((resident, allocated)) => (
-            tr::in_ram_allocated(format_bytes(resident), format_bytes(allocated)),
+        Some(m) => (
+            tr::in_ram_allocated(format_bytes(m.resident), format_bytes(m.allocated)),
             tr::gpu_allocation_note(),
         ),
         None => (
@@ -456,6 +484,10 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                     .child(breakdown_detail(&kinds, total))
             })
             .child(kv(tr::gpu_memory(), memory_line))
+            .when_some(f.memory.filter(|_| view.discrete_gpu), |d, m| {
+                d.child(kv(tr::vram_only(), format_bytes(m.only)))
+                    .child(kv(tr::pinned_vram(), format_bytes(m.pinned)))
+            })
             .child(muted(memory_note))
             .child(heading(tr::processes()))
             .child(small_header(
@@ -484,6 +516,51 @@ mod tests {
         let traced = columns(false, true);
         assert!(traced.iter().any(|c| c.column == Column::GpuMemory));
         assert!(!traced.iter().any(|c| c.column == Column::GpuShared));
+        for column in [Column::GpuPinned, Column::GpuVramOnly] {
+            assert!(!traced.iter().any(|c| c.column == column));
+            assert!(!columns(true, false).iter().any(|c| c.column == column));
+            assert!(columns(true, true).iter().any(|c| c.column == column));
+        }
+    }
+
+    #[test]
+    fn overlapping_vram_is_split_once_per_measure_and_only_on_discrete_gpus() {
+        let gpus = [
+            GpuInfo {
+                id: 1,
+                ..Default::default()
+            },
+            GpuInfo {
+                id: 2,
+                integrated: true,
+                ..Default::default()
+            },
+        ];
+        let allocation = |adapter, size, pinned_vram, vram_only| GpuAllocation {
+            adapter,
+            size,
+            creator: 7,
+            users: vec![7, 8],
+            resident: true,
+            pinned_vram,
+            vram_only,
+        };
+        let shares = GpuMemoryShares::of(
+            &[
+                allocation(1, 100, true, true),
+                allocation(1, 20, true, false),
+                allocation(1, 40, false, true),
+                allocation(2, 80, true, true),
+                allocation(3, 160, true, true),
+            ],
+            &gpus,
+        );
+        let one = shares.of_pids([8].into_iter());
+        assert_eq!((one.resident, one.pinned, one.only), (120, 60, 70));
+        let both = shares.of_pids([7, 8].into_iter());
+        assert_eq!((both.resident, both.allocated), (240, 240));
+        assert_eq!((both.pinned, both.only), (120, 140));
+        assert_eq!(shares.total_resident, both.resident);
     }
 
     #[test]

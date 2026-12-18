@@ -1011,3 +1011,7 @@ kernel_stack = สแตกเคอร์เนล
 instruction_cache = คำสั่ง L{0}
 data_cache = ข้อมูล L{0}
 trace_cache = การติดตาม L{0}
+pinned_vram = VRAM ที่ตรึง
+vram_only = เฉพาะ VRAM
+pinned_vram_tip = หน่วยความจำ​เฉพาะ​ที่​ตรึง​อยู่​ใน​ขณะนี้ อาจ​นับ​รวม​ใน​เฉพาะ VRAM ด้วย
+vram_only_tip = หน่วยความจำ​ที่​ใช้​อยู่​ซึ่ง GPU ใช้​ได้​เฉพาะ​ใน VRAM หาก​ไม่ได้​ตรึง Windows สามารถ​ย้าย​ออก​ได้

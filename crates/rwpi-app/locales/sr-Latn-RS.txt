@@ -1011,3 +1011,7 @@ kernel_stack = Stek jezgra
 instruction_cache = L{0} za instrukcije
 data_cache = L{0} za podatke
 trace_cache = L{0} za tragove
+pinned_vram = Fiksni VRAM
+vram_only = Samo VRAM
+pinned_vram_tip = Trenutno fiksirana namenska memorija. Može se preklapati sa kategorijom Samo VRAM.
+vram_only_tip = Rezidentna memorija koju GPU može da koristi samo u VRAM-u. Windows može da je izbaci ako nije fiksirana.

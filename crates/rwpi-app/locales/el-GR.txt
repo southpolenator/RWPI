@@ -1011,3 +1011,7 @@ kernel_stack = Στοίβα πυρήνα
 instruction_cache = Εντολές L{0}
 data_cache = Δεδομένα L{0}
 trace_cache = Ίχνος L{0}
+pinned_vram = Κλειδωμένη VRAM
+vram_only = Μόνο VRAM
+pinned_vram_tip = Αποκλειστική μνήμη που είναι τώρα κλειδωμένη. Μπορεί να συνυπολογίζεται στην κατηγορία Μόνο VRAM.
+vram_only_tip = Μνήμη που η GPU μπορεί να χρησιμοποιεί μόνο στη VRAM. Τα Windows μπορούν να τη μετακινήσουν αν δεν είναι κλειδωμένη.

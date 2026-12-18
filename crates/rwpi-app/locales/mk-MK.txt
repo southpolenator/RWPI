@@ -1011,3 +1011,7 @@ kernel_stack = Стек на јадрото
 instruction_cache = Инструкции L{0}
 data_cache = Податоци L{0}
 trace_cache = Траги L{0}
+pinned_vram = Фиксна VRAM
+vram_only = Само VRAM
+pinned_vram_tip = Моментално фиксирана наменска меморија. Може да се преклопува со Само VRAM.
+vram_only_tip = Резидентна меморија што GPU може да ја користи само во VRAM. Windows може да ја премести ако не е фиксирана.

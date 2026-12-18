@@ -128,8 +128,9 @@ impl GpuInfo {
 pub struct GpuSensors {
     /// °C.
     pub temperature: Option<f32>,
-    /// Share of the card's power limit, 0–100 %.
+    /// Driver-reported percentage of the power limit. Can briefly exceed 100 %.
     pub power: Option<f32>,
+    /// Main fan speed. A known fan can report zero when stopped.
     pub fan_rpm: Option<u32>,
     /// Hz.
     pub memory_frequency: Option<u64>,
@@ -442,6 +443,11 @@ pub struct GpuAllocation {
     pub users: Vec<u32>,
     /// In memory (rather than evicted) when the trace replayed it.
     pub resident: bool,
+    /// Windows reported a pin in a dedicated segment at capture time.
+    pub pinned_vram: bool,
+    /// Occupies a dedicated segment and can only be used in such segments.
+    /// Eviction is still possible. This can overlap with `pinned_vram`.
+    pub vram_only: bool,
 }
 
 /// A process's share of GPU memory, from [`split`].
@@ -508,6 +514,7 @@ mod tests {
             creator,
             users: users.to_vec(),
             resident: true,
+            ..Default::default()
         };
         let allocations = [
             alloc(100, 1, &[1]),

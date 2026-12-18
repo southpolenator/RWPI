@@ -1011,3 +1011,7 @@ kernel_stack = Ngăn xếp nhân
 instruction_cache = Lệnh L{0}
 data_cache = Dữ liệu L{0}
 trace_cache = Dấu vết L{0}
+pinned_vram = VRAM đã ghim
+vram_only = Chỉ VRAM
+pinned_vram_tip = Bộ nhớ chuyên dụng hiện được ghim. Có thể trùng với mục Chỉ VRAM.
+vram_only_tip = Bộ nhớ thường trú mà GPU chỉ dùng được trong VRAM. Windows có thể chuyển bộ nhớ này ra ngoài nếu chưa ghim.

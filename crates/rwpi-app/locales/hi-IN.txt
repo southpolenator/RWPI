@@ -1011,3 +1011,7 @@ kernel_stack = कर्नेल स्टैक
 instruction_cache = L{0} निर्देश
 data_cache = L{0} डेटा
 trace_cache = L{0} ट्रेस
+pinned_vram = पिन की गई VRAM
+vram_only = केवल VRAM
+pinned_vram_tip = अभी पिन की गई समर्पित मेमोरी। इसे केवल VRAM में भी गिना जा सकता है।
+vram_only_tip = वह रेज़िडेंट मेमोरी जिसे GPU केवल VRAM में इस्तेमाल कर सकता है। पिन न होने पर Windows इसे हटा सकता है।

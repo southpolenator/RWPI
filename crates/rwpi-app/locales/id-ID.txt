@@ -1011,3 +1011,7 @@ kernel_stack = Tumpukan kernel
 instruction_cache = Instruksi L{0}
 data_cache = Data L{0}
 trace_cache = Jejak L{0}
+pinned_vram = VRAM terkunci
+vram_only = Hanya VRAM
+pinned_vram_tip = Memori khusus yang saat ini dikunci. Dapat juga dihitung dalam Hanya VRAM.
+vram_only_tip = Memori residen yang hanya bisa digunakan GPU di VRAM. Windows bisa memindahkannya jika tidak terkunci.

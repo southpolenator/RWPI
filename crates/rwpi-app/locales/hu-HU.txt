@@ -1011,3 +1011,7 @@ kernel_stack = Kernelverem
 instruction_cache = L{0} utasítás
 data_cache = L{0} adat
 trace_cache = L{0} nyomkövetés
+pinned_vram = Rögzített VRAM
+vram_only = Csak VRAM
+pinned_vram_tip = Jelenleg rögzített dedikált memória. Átfedhet a Csak VRAM kategóriával.
+vram_only_tip = A GPU által csak a VRAM-ban használható rezidens memória. Ha nincs rögzítve, a Windows kilapozhatja.

@@ -1011,3 +1011,7 @@ kernel_stack = Çekirdek yığını
 instruction_cache = L{0} komut
 data_cache = L{0} veri
 trace_cache = L{0} iz
+pinned_vram = Sabit VRAM
+vram_only = Yalnız VRAM
+pinned_vram_tip = Şu anda sabitlenmiş ayrılmış bellek. Yalnız VRAM ile örtüşebilir.
+vram_only_tip = GPU'nun yalnızca VRAM'de kullanabildiği yerleşik bellek. Sabitlenmemişse Windows bu belleği dışarı taşıyabilir.

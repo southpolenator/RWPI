@@ -1011,3 +1011,7 @@ kernel_stack = پشتهٔ هسته
 instruction_cache = دستور L{0}
 data_cache = دادهٔ L{0}
 trace_cache = ردیابی L{0}
+pinned_vram = VRAM ثابت
+vram_only = فقط VRAM
+pinned_vram_tip = حافظهٔ اختصاصی که اکنون ثابت شده است. ممکن است در دستهٔ فقط VRAM هم محاسبه شود.
+vram_only_tip = حافظهٔ مقیمی که پردازندهٔ گرافیکی فقط در VRAM می‌تواند استفاده کند. اگر ثابت نشده باشد، ویندوز می‌تواند آن را خارج کند.

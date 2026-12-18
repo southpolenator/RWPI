@@ -1011,3 +1011,7 @@ kernel_stack = 内核堆栈
 instruction_cache = L{0} 指令
 data_cache = L{0} 数据
 trace_cache = L{0} 跟踪
+pinned_vram = 已固定显存
+vram_only = 仅限显存
+pinned_vram_tip = 当前已固定的专用显存。可能与“仅限显存”重叠。
+vram_only_tip = GPU 只能在显存中使用的驻留内存。未固定时，Windows 可将其换出。

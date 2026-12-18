@@ -15,6 +15,8 @@
 //! Unelevated, the per-process figures Windows reports (and RWPI shows) are
 //! checked: memory over the idle helper, where a shared allocation counts in full
 //! for each process that uses it, and running time charged to the busy helper.
+//! With elevation or the service, also check the allocation trace. Pass
+//! `--trace` to request it directly with Performance Log Users rights.
 //!
 //! Runs without the libtest harness (`harness = false`): the binary is the runner
 //! and, with arguments, a helper.
@@ -75,7 +77,7 @@ mod imp {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let result = match args.first().map(String::as_str) {
             Some("helper") => helper(&args[1..]),
-            _ => run(),
+            _ => run(args.iter().any(|arg| arg == "--trace")),
         };
         match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -323,7 +325,7 @@ mod imp {
         }
     }
 
-    /// Elevated: the graphics kernel's replay of its allocations names the shared
+    /// The graphics kernel's replay of its allocations names the shared
     /// texture once, with both processes as users, so it is split between them;
     /// the private buffer is its helper's alone.
     fn check_split(
@@ -336,8 +338,25 @@ mod imp {
         failures: &mut usize,
     ) -> Result<()> {
         use rwpi_data::model::gpu::{split, GpuMemoryShare};
+        let mut collector = rwpi_data::collectors::gpu::GpuCollector::new(vec![gpu.clone()]);
+        let mut resident_bytes = || -> Result<u64> {
+            let usage = collector.usage()?;
+            let sample = usage
+                .gpus
+                .iter()
+                .find(|u| u.id == gpu.id)
+                .context("GPU disappeared")?;
+            Ok(sample.dedicated + sample.shared)
+        };
+        let before = resident_bytes()?;
         let started = Instant::now();
-        let allocations = privileged.gpu_allocations()?;
+        let allocations = if privileged.elevated() {
+            privileged.gpu_allocations()?
+        } else {
+            rwpi_data::collectors::graphics::allocations()?
+        };
+        let elapsed = started.elapsed();
+        let after = resident_bytes()?;
         let on_gpu: Vec<_> = allocations.iter().filter(|a| a.adapter == gpu.id).collect();
         let total: u64 = on_gpu.iter().map(|a| a.size).sum();
         let resident = on_gpu.iter().filter(|a| a.resident).count();
@@ -345,15 +364,32 @@ mod imp {
         println!(
             "allocation trace ({:.1} s): {} allocations in all, {} on this GPU ({}, {} \
              resident, {} used by several processes)",
-            started.elapsed().as_secs_f64(),
+            elapsed.as_secs_f64(),
             allocations.len(),
             on_gpu.len(),
             mib(total),
             resident,
             shared
         );
+        // Allocation replay and the adapter counters are not atomic. Allow for
+        // changes during capture and a small difference at the boundaries.
+        let resident_shares = split(&allocations, |a| a.adapter == gpu.id && a.resident);
+        let attributed: u64 = resident_shares.values().map(|s| s.fair).sum();
+        let tolerance = TOLERANCE.max(before.max(after) * 3 / 100);
+        let range = before.min(after).saturating_sub(tolerance)..=before.max(after) + tolerance;
+        check(
+            range.contains(&attributed),
+            format!(
+                "resident fair shares {}, adapter dedicated + shared {} before, {} after",
+                mib(attributed),
+                mib(before),
+                mib(after)
+            ),
+            failures,
+        );
         let shares = split(&allocations, |a| a.adapter == gpu.id);
         let of = |h: &Helper| shares.get(&h.pid).copied().unwrap_or_default();
+        let resident_of = |h: &Helper| resident_shares.get(&h.pid).map_or(0, |s| s.fair);
         let base = of(idle);
         let over = |s: GpuMemoryShare, f: fn(GpuMemoryShare) -> u64| f(s).saturating_sub(f(base));
         for (label, helper, fair, full, owned) in [
@@ -362,17 +398,20 @@ mod imp {
             ("shared texture, opener", opener, SIZE / 2, SIZE, 0),
         ] {
             let s = of(helper);
+            let got_resident = resident_of(helper).saturating_sub(resident_of(idle));
             let (got_fair, got_full, got_owned) = (
                 over(s, |s| s.fair),
                 over(s, |s| s.full),
                 over(s, |s| s.owned),
             );
             check(
-                got_fair.abs_diff(fair) <= TOLERANCE
+                got_resident.abs_diff(fair) <= TOLERANCE
+                    && got_fair.abs_diff(fair) <= TOLERANCE
                     && got_full.abs_diff(full) <= TOLERANCE
                     && got_owned.abs_diff(owned) <= TOLERANCE,
                 format!(
-                    "{label}: fair {} (expected {}), full {} ({}), owned {} ({})",
+                    "{label}: fair resident {}, allocated {} (expected {} each), full {} ({}), owned {} ({})",
+                    mib(got_resident),
                     mib(got_fair),
                     mib(fair),
                     mib(got_full),
@@ -389,7 +428,7 @@ mod imp {
         adapters.sort_unstable();
         adapters.dedup();
         println!(
-            "  per adapter (trace: allocated / flagged resident; statistics: resident in RAM):"
+            "  per adapter (trace: allocated / resident; statistics: shared system RAM only):"
         );
         for adapter in adapters {
             let of: Vec<_> = allocations
@@ -411,7 +450,6 @@ mod imp {
         // against Windows' per-process counter.
         let ids = [gpu.id];
         let counter = DeviceMemory::new(&ids)?.by_pid()?;
-        let resident_shares = split(&allocations, |a| a.adapter == gpu.id && a.resident);
         let mut top: Vec<_> = shares.iter().collect();
         top.sort_by_key(|(_, s)| std::cmp::Reverse(s.full));
         println!("  largest users (fair / full / owned | resident fair | Windows' shared usage):");
@@ -428,7 +466,7 @@ mod imp {
         Ok(())
     }
 
-    fn run() -> Result<()> {
+    fn run(trace: bool) -> Result<()> {
         let gpus = rwpi_data::collectors::gpu::adapters();
         if gpus.is_empty() {
             println!("gpu_usage: skipped, no GPU");
@@ -512,7 +550,7 @@ mod imp {
             &mut failures,
         );
 
-        if privileged.elevated() {
+        if privileged.elevated() || trace {
             check_split(
                 privileged.as_mut(),
                 gpu,

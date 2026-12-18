@@ -1011,3 +1011,7 @@ kernel_stack = Kernel stack
 instruction_cache = L{0} instruction
 data_cache = L{0} data
 trace_cache = L{0} trace
+pinned_vram = Pinned VRAM
+vram_only = VRAM-only
+pinned_vram_tip = Dedicated memory currently pinned in place. It can overlap with VRAM-only memory.
+vram_only_tip = Resident memory the GPU can use only in VRAM. Windows can still evict it when unpinned.

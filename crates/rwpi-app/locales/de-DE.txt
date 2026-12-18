@@ -1011,3 +1011,7 @@ kernel_stack = Kernelstapel
 instruction_cache = L{0} Befehle
 data_cache = L{0} Daten
 trace_cache = L{0} Ablaufverfolgung
+pinned_vram = Fixiertes VRAM
+vram_only = Nur VRAM
+pinned_vram_tip = Derzeit fixierter dedizierter Speicher. Überschneidungen mit „Nur VRAM“ sind möglich.
+vram_only_tip = Belegter Speicher, den die GPU nur im VRAM nutzen kann. Windows kann ihn auslagern, wenn er nicht fixiert ist.
