@@ -314,9 +314,9 @@ catalog. Check long headings, tooltips and controls in the app too.
   root: the toolbar's length less what its tab list and spacer got, plus the
   tabs' full length), so every toolbar look has its own without its sizes
   repeated. Across it, the toolbar adds its thickness. Each view implements
-  `views::MinSize`, the smallest page it can be drawn on (Applications: 520 ×
-  320 px; a 100 × 100 px placeholder in the other views until they get layouts
-  for small windows); the window's minimum fits the toolbar
+  `views::MinSize`. Applications and Processes use 520 × 320 px. CPU, RAM,
+  Network, Disk, GPU, NPU, Bluetooth and Power use 100 × 100 px. The minimum
+  window size accommodates the toolbar
   and every view shown on the machine, not only the current one, so switching
   views does not resize the window. It is recomputed on every frame and set
   only when it changes (a toolbar setting, the indicator's label, the display's
@@ -623,10 +623,8 @@ view and collector follows these rules (the current mechanism is described under
   a machine with a Bluetooth radio (none otherwise): 24 PDH counter arrays and
   the device nodes' connected state, ~0.2 ms per reading with no device
   connected (the radios' counters only); with devices connected, the device
-  nodes (~1.8 ms) are read only when the connections change (expected ~0.3 ms
-  per reading, not measured yet). The view adds no
-  demand of its own: everything it
-  shows is in that reading. Measured with headphones streaming: the app used
+  nodes (~1.8 ms) are read only when the connections change. The view uses
+  the same reading as the charts and tab. With headphones streaming, the app used
   ~12.5 ms of CPU per second on Overview and ~14 ms on the Bluetooth view.
 - Deliberate exception: `PowerData` likewise demands the energy meters',
   batteries' and thermal zones' readings as long as the app runs, for the Power
@@ -1151,7 +1149,7 @@ a machine with a GPU (`Present`).
 | Engines and their names | `D3DKMTQueryAdapterInfo(KMTQAITYPE_NODEMETADATA)` per node: engine type (3D, video decode, copy, …) and, for type "other", the driver's name ("Compute", "Neural", "GSC"; some are unnamed: "Engine 8"). Node order is PDH's `eng_<n>` |
 | Utilization per engine | `D3DKMTQueryStatistics(NODE)` `GlobalInformation.RunningTime`, a running total in 100 ns units, between readings |
 | Memory in use | segments, as for the NPU: aperture segments (RAM) and the GPU's own |
-| Temperature, power, fan, memory clock | `KMTQAITYPE_ADAPTERPERFDATA` (tenths of a degree, tenths of a percent of the power limit); the integrated Intel GPU here reports zeros, so they are shown only where non-zero (unverified on a discrete card) |
+| Temperature, power, fan, memory clock | `KMTQAITYPE_ADAPTERPERFDATA` (tenths of a degree, tenths of a percent of the power limit); the integrated Intel GPU here reports zeros, so they are shown only where non-zero |
 | Running time per process and engine, GPU memory per process | PDH `\GPU Engine(*luid_<gpu>*)\Running Time` (read raw: see below) and `\GPU Process Memory(*luid_<gpu>*)\Dedicated Usage`, `Shared Usage` |
 
 **Running totals can be negative.** Measured: the 3D engine's total, and the
@@ -1376,21 +1374,14 @@ tells the other its LMP version when they connect, and they can use only
 features both support. The device details show the lower of the device's and
 the radio's (`bluetooth::connection_version`), with both when they differ
 ("5.0 (device 5.0, radio 5.4)"). Measured: the headphones (Qualcomm) and the
-Intel radio are both 5.4. Checked only with a Classic connection; whether the
-call answers for an LE-only connection is not known yet (the keyboard was not
-connected).
-
-Not checked yet: whether A2DP audio offloaded to the radio (`A2dp Offload
-Connections` > 0) still shows in the byte counters, whether LE Audio streams'
-audio (isochronous, not ACL) shows anywhere, and how much HID input over LE
-(typing) moves.
+Intel radio both reported 5.4 over a Classic connection.
 
 Cost, release build: opening the PDH query ~0.56 s, once, on the worker; a
 reading (2 paired devices, 1 radio) was ~2.2 ms of CPU with the device nodes
 read every time, of which the device nodes ~1.8 ms. Now, with no device
-connected, 0.21 ms (median; the radios' counters only); with devices
-connected, PDH (~0.3 ms) and the device nodes only when the connections
-change (not measured yet). A measurement (each source read ~120 times a second
+connected, the median was 0.21 ms for the radio counters alone. With devices
+connected, RWPI reads the device nodes only when connections change.
+A measurement (each source read ~120 times a second
 in blocks, against idle blocks) found no work in other processes or the kernel
 caused by the readings, at a resolution of ~0.05 ms per reading.
 
@@ -1522,6 +1513,34 @@ service kept chart history throughout (2.86 ms/s without a client). Tested:
 `energy::imp::tests::reads_rails_batteries_and_zones` (live) and the model's
 unit tests (`power::tests`).
 
+#### Power measurements on the development laptop
+
+A standalone probe queried `NtQueryInformationProcess` with
+`ProcessEnergyValues` (76) and `PROCESS_QUERY_LIMITED_INFORMATION`. It could
+read 186 of 394 processes without elevation. Windows returned 432 bytes,
+compared with the 272-byte `PROCESS_ENERGY_VALUES` layout in phnt. The sum
+of `Cycles[4][2]` tracked busy thread cycles. Pinning threads associated
+the second index with core class (0 for E-cores, 1 for P-cores). The first
+index varied with load and EcoQoS. Writing and flushing 3.5 GB added 2.2 M
+to `DiskEnergy` and about 2.8 G to `AttributedCycles`. The units of
+`DiskEnergy` and `NetworkTailEnergy` were unclear.
+
+On AC, idle package power was 11–14 W and core power (PP0) was 6–9 W.
+One busy P-core thread added about 2.5 W to PP0. The change for an E-core
+thread or EcoQoS was within the background noise. With all eight logical
+processors busy, the package drew 22–27 W and PP0 drew 18–23 W. Graphics
+(PP1) drew about 0.85 W and DRAM drew 0.19–0.29 W.
+
+On battery, the reported rate matched the change in remaining charge
+within 0.7 W and took 36–49 s to reflect 63% of a load step. In one run,
+package and memory accounted for 4–7 W of the 12–16 W battery draw. Moving
+from 0% to 80% brightness accounted for about 2.6–3 W. The measurements
+were noisy, with 100% below 80%. About 5.9 W remained at 0% brightness.
+Intel Dynamic Tuning reported a 12–16 W package limit on battery.
+The EMI devices refused even elevated opens, so the probe used PDH.
+The Intel platform utility could not connect to `ipfsvc` to read platform
+power even with the service running and the utility elevated.
+
 ### Per-application attribution
 
 `WorkingSetCollector` lists every process working set with `QueryWorkingSet`
@@ -1613,6 +1632,48 @@ mapping it):
 - Memory scans run only while Applications › Summary or Memory is visible
   (the view demands `AppPart::Memory` only then), on the schedule from Settings (see "Refresh and
   battery").
+
+#### Cache-miss experiment
+
+The standalone experiment in `crates/rwpi-data/examples/pmc_cache_misses.rs`
+uses an elevated ETW session to count cache misses by thread and process.
+The Windows memory counters report page faults and paging. The memory
+controller measures DRAM traffic across the whole system.
+
+The system logger uses `EVENT_TRACE_SYSTEM_LOGGER_MODE` with
+`CSWITCH | THREAD`. `TracePmcEventListInfo` selects context switches
+(`ThreadGuid`, opcode 36). The experiment looks up profile sources by name
+with `TraceQueryInformation(TraceProfileSourceListInfo)` and configures
+them with `TracePmcCounterListInfo`. Each switch carries the processor's
+counter values in `EVENT_HEADER_EXT_TYPE_PMC_COUNTERS`. The difference
+from the previous switch on that processor belongs to the outgoing
+thread (`OldThreadId`). Thread events map threads to processes.
+
+On a Core Ultra 7 268V with virtualization-based security enabled, 94% of
+switches carried counters. No counters went backwards and no events were
+lost over 10 s. The cache line size was 64 bytes. The table shows misses
+per cache line touched for four passes over a 512 MiB buffer and 16 million
+random hops over 256 MiB. The L1 control reports raw counts.
+
+| Workload | P-core | E-core |
+|---|---|---|
+| sequential read | 0.70 | 2.74 |
+| sequential stores | 0.95 | 2.47 |
+| `memset` (`write_bytes`) | 1.00 | 2.40 |
+| random pointer chase | 2.43 | 1.82 |
+| 16 KiB L1-resident loop | ~26 k misses (noise) | ~35 k |
+
+The ratio varied with the access pattern and core type. Possible causes
+include prefetching, differences in the cache levels counted on E-cores
+and the 8 MB memory-side cache on Lunar Lake. The results can overstate
+traffic for background work that runs mostly on E-cores. `LLCMisses`
+counts a read for ownership on a store miss the same way as a load miss.
+Only the memory controller sees a later write to DRAM on eviction.
+
+The experiment recorded about 18,000 context switches per second with
+four counters per event. Only one configuration can be active system-wide,
+so this can conflict with VTune, WPR and some security software. Interrupts
+and DPCs count towards the thread they interrupt.
 
 ### Scan performance
 
@@ -2450,188 +2511,10 @@ machine-wide service, which survives removal of the per-user package.
 
 ## Status
 
-Implemented: workspace structure, console/logging behaviour, toolbar navigation,
-Overview (every device at a glance, System page), CPU, RAM (System, Pools, Drivers), Network, Disk, GPU, NPU, Bluetooth, Power and Applications (Summary,
-CPU, Memory, Network, Disk, GPU, NPU, Power) views with live data, and the RWPI service (`rwpi-service`, installed from Settings) making the calls that need administrator rights for an unelevated UI. Not yet: `Store` wiring, Shared modules
-and per-process memory views.
-
-### To do
-
-- **Kernel memory: what is left** (see "Kernel memory"):
-  - Check the elevated figures in an elevated UI, and check them against
-    RAMMap. Through the installed service (protocol version 7, before the
-    reading moved into the service) the pages
-    show their elevated columns and the kernel pages line (page database read
-    in 1,280 ms; non-paged pool pages 1.0 GB against Windows' 955 MB, paged
-    pool in RAM 1.4 GB of 1.9 GB committed); not compared with RAMMap yet.
-  - The driver images in RAM (elevated, ~60 MB) against the System view's
-    "Drivers" plus "Kernel code" (~67 MB): the ~10 % gap is not explained.
-    Measured again: 60.3 MB of `System PTE` pages in module ranges against
-    54.9 + 11.8 MB. Not pages between the listed images
-    (`examples/kernel_memory_probe.rs`: 556 KB in the image area outside
-    every module). Left as the likely cause: an image's file-backed pageable
-    sections, whose pages have use `File`, whose `u2` is a prototype PTE, not
-    an address, so they cannot be matched to a module from the page database.
-  - The page database has a use beyond the 12 named ones (`u1 & 0xF` = 12,
-    `u2` at `fffffaa4…`, outside the image area): 22 MB active and 3 MB
-    standby here, now counted as "Other" (Pools, and the System view's
-    other kernel use); not named yet.
-  - Driver locked: class 2's MDL + contiguous pages is 2 % above the page
-    database's figure; find out why.
-- **Trace explorer**: an on-demand, elevated view that records a short ETW kernel
-  trace (e.g. 10 s, started by the user, never continuously; `etw.rs`) and explains
-  CPU time the Applications view cannot attribute: interrupt and DPC time per
-  driver (charged to no process), the System process's threads by driver, work
-  done by services for other apps (`dwm`, `wmiprvse`, `svchost`, RPC/WMI/COM
-  callers) and kernel time spent in filter drivers (e.g. endpoint security) inside
-  an app's own threads, via sampled kernel stacks. Reachable from the CPU view's
-  kernel figure. Open questions: trace overhead and size, and mapping stack
-  addresses to drivers (`SystemModuleInformation`, as in the Drivers view).
-- **Power view: what is left** (the view exists, see "Power data sources";
-  probed with a throwaway program, not kept):
-  - **Power per application.** `NtQueryInformationProcess(ProcessEnergyValues
-    = 76)` (undocumented; layout from phnt's `PROCESS_ENERGY_VALUES`, the input
-    of Windows' energy estimation) opens with
-    `PROCESS_QUERY_LIMITED_INFORMATION`, so unelevated for the user's own
-    processes (186 of 394 here), elevated (or through the service) for all. It
-    returns 432 bytes here, more than phnt's 272. Running totals, live:
-    `Cycles[4][2]` added up to the busy threads' cycles (~3 GHz × busy time).
-    Pinning a thread shows the second index is the core class (P-core [·][1],
-    E-core [·][0]; all threads split evenly); the first looks like a
-    performance level (EcoQoS [0], E-core [1–2], all cores [2], one P-core
-    turboing [2–3]); unconfirmed. `DiskEnergy` and `NetworkTailEnergy` are
-    filled (units unknown; 3.5 GB written and flushed by the probe added only
-    2.2 M to its `DiskEnergy`, while Firefox's total was 140 M). In a disk phase
-    `AttributedCycles` grew by ~2.8 G cycles, probably kernel work done for the
-    process. Plan: each application's share of the cores' power (PP0) by its
-    cycles, weighted per core class and level, with the weights fitted against
-    PP0 over samples, as a measured alternative to Windows' estimate on
-    Applications › Power and Summary's Power column (which E3 now fills).
-  - **Rails against load** (probe, AC, desktop in use): idle PKG ~11–14 W, PP0
-    ~6–9 W; one busy thread on a P-core +2.5 W PP0, on an E-core or with
-    EcoQoS no visible change against background noise; all 8 logical
-    processors PKG 22–27 W, PP0 18–23 W; PP1 ~0.85 W, DRAM 0.19–0.29 W.
-  - **Where the battery's power goes** (RAPL against the battery,
-    idle / load / idle, brightness steps, an elevated 90 s ETW recording; on battery, desktop in use):
-    - The battery's reported rate is right but smoothed: it matched the fall
-      of its remaining charge within ~0.7 W, and took 36–49 s to cover 63 % of
-      a step in load. Compare it with RAPL averaged over about a minute, never
-      with one RAPL reading.
-    - RAPL (package + memory) saw 4–7 W of 12–16 W; the rest, ~8 W, did not
-      change with processor load. Display: 80 % against 0 % brightness
-      ~2.6–3.0 W (noisy: 100 % came out below 80 %); at 0 % ~5.9 W remained
-      (voltage regulator and charger losses, panel electronics, Wi-Fi, SSD,
-      embedded controller, …).
-    - On battery Intel Dynamic Tuning sets the package's power limit to
-      12–16 W (seen in its ETW strings), so all-core load stayed at ~10 W.
-    - The EMI devices refuse to open even elevated: PDH is the only way to the
-      rails.
-    - **Windows' Energy Estimation Engine** (ETW
-      `Microsoft-Windows-Energy-Estimation-Engine`, elevated: trace sessions
-      need administrator rights) emits per-application `EnergyEstimate`
-      events every ~15–60 s with CPU (= RAPL PP0), GPU (= PP1), display (a
-      model: 2.42 W, charged to the foreground application), network
-      (0.38 W), disk (0.04 W), NPU, loss and other energy, apparently in
-      millijoules, plus the rails as `EMI_RAPL_*` records, and an
-      `UnknownEnergy` event: ~7.6 W over 191 s it could not attribute, the
-      same gap. SRUM (`powercfg /srumutil`, elevated) keeps the same per
-      application, hourly. Now read by the Power view (see "Power data
-      sources") and matched to RWPI's applications for Summary's Power
-      column and Applications › Power, with the components per application
-      (see there).
-    - **Intel Innovation Platform Framework** (`ipfsvc`, DTT) has primitives
-      `GET_INSTANTANEOUS_POWER`, `GET_PLATFORM_REST_OF_POWER`,
-      `GET_BATTERY_STATUS`, `GET_ADAPTER_POWER_RATING`, `GET_RAPL_ENERGY`,
-      platform (Psys) power limits; its shell (`ipf_uf.exe client -c …`)
-      requires elevation, its client library (`ipfcoresdk.dll`:
-      `IpfCore_Init`, `IpfCore_SessionCreate`, `…Connect`, `…Execute`) is
-      undocumented. Possibly the measured platform power (Psys) the rails
-      lack. Tried elevated: `ipf_uf.exe client -c …` (help, participants,
-      getp) answers "Unable to connect to server" although `ipfsvc` runs;
-      going further means reverse-engineering Intel's private IPC. Intel
-      only.
-  - Check: which rails other machines (AMD, desktops, VMs) expose; battery
-    temperature (not supported here).
-  - Whether DRAM power can stand in for memory traffic system-wide (see the
-    LLC-miss experiment, `examples/pmc_cache_misses.rs`).
-- **Memory read bandwidth per application**: DRAM traffic (bytes per second)
-  per process and thread, next to the RAM it holds. Windows has no such counter:
-  PDH `\Memory\*` and `SystemProcessInformation` count page faults and paging
-  (4 KB events), not loads and stores, and the memory controller's own counters
-  (true DRAM reads and writes) need a kernel driver and are system-wide only.
-  The one per-process source is the core's performance counters through ETW
-  (elevated), tested in `crates/rwpi-data/examples/pmc_cache_misses.rs`
-  (run it as administrator; it is a standalone experiment to continue from):
-  - **How.** A system-logger trace session (`EVENT_TRACE_SYSTEM_LOGGER_MODE`,
-    flags `CSWITCH | THREAD`) with `TracePmcEventListInfo` = the context switch
-    (`ThreadGuid`, opcode 36) and `TracePmcCounterListInfo` = profile sources
-    looked up by name (`TraceQueryInformation(TraceProfileSourceListInfo)`, as
-    `wpr -pmcsources` lists them: `LLCMisses` 29, `LLCReference` 28,
-    `InstructionRetired` 26, `UnhaltedCoreCycles` 25 here). Each context switch
-    carries the processor's counter values (`EVENT_HEADER_EXT_TYPE_PMC_COUNTERS`);
-    the difference from the previous switch on the same processor belongs to the
-    thread switched out (CSwitch `OldThreadId`). Thread events map threads to
-    processes. Cache-line size: `GetLogicalProcessorInformationEx(RelationCache)`
-    `LineSize` (64 B at every level here). Bytes ≈ misses × line size.
-  - **Works** on the development machine (Core Ultra 7 268V, Lunar Lake, 4 P- and
-    4 E-cores) with virtualization-based security on: 94 % of context switches
-    carried counters, none went backwards, no events lost over 10 s.
-  - **Accuracy.** Measured against workloads with known traffic (512 MiB buffer,
-    4 passes; 16 M random hops over 256 MiB), misses ÷ cache lines touched:
-
-    | Workload | P-core | E-core |
-    |---|---|---|
-    | sequential read | 0.70 | 2.74 |
-    | sequential stores | 0.95 | 2.47 |
-    | `memset` (`write_bytes`) | 1.00 | 2.40 |
-    | random pointer chase | 2.43 | 1.82 |
-    | 16 KiB L1-resident loop | ~26 k misses (noise) | ~35 k |
-
-    So it is a ranking of memory-intensive applications, not calibrated
-    bandwidth: off by 0.7–2.7× with the access pattern and core type. Likely
-    (unconfirmed) causes: hardware prefetches (lines prefetched into the LLC are
-    not demand misses; adjacent-line prefetch adds misses), and the same
-    architectural event counting a different cache level on E-cores. Windows
-    schedules background work mostly on E-cores, so background processes are
-    probably overstated. The memory-side cache (8 MB on Lunar Lake) may turn LLC
-    misses into hits short of DRAM.
-  - **Writes are not measurable per process.** A store that misses is counted
-    as a miss (read for ownership), indistinguishable from a load in
-    `LLCMisses`; the actual write to DRAM happens later, when the line is evicted,
-    which only the memory controller sees. Open question: whether Windows accepts
-    custom PMU event definitions (registry) that would split load misses from
-    RFOs (e.g. Intel `MEM_LOAD_RETIRED.L3_MISS`, `OFFCORE_REQUESTS.DEMAND_RFO`).
-  - **Cost.** ~18 k context switches per second during the experiment (with its
-    workloads), each an event with four counters; CPU cost not measured. This
-    fits an on-demand, elevated recording (the Trace explorer), not continuous
-    sampling. Only one PMC configuration can be active system-wide (conflicts
-    with VTune, WPR, some security software).
-  - **Other figures seen** (10.3 s, desktop in use): miss × 64 B for the whole
-    system ~6.7 GB/s, of which the experiment 2.6, Zed 1.15, dwm 0.64, Firefox
-    processes 0.3–0.5 GB/s each; the idle process and System together ~0.4 GB/s
-    (interrupts and DPCs count towards the thread they interrupt).
-  - **Next steps:** measure the session's CPU cost; check the counts against a
-    system-wide reference (Intel PCM, or the DRAM power rail); try other sources
-    (`CacheMisses` 10) and per-core-class correction factors; test on AMD.
-- **RWPI service: what is left** (see "The RWPI service"):
-  - Checked: updating from Settings (the service log shows a service of the
-    old protocol refusing the UI, then stopped and replaced), and the
-    installed LocalSystem service serving an unelevated UI of an
-    administrator (client identity, scans with `SeDebugPrivilege`, the
-    driver files searched at start in 1.24 s). The elevated tests, run as
-    administrator: all pass (`cargo test --workspace`, and the three that had
-    failed five times more). They had found the contents' hashes reused
-    when the pages could have been written (removed, see "Scan
-    performance"), large allocations counted as one sum where each takes
-    whole pages (`large_allocations_count_in_whole_pages`), and a test that
-    took an exited child for gone while endpoint security held it open,
-    then sampled before its exit event arrived. Removing from Settings, a
-    UI of a user who is not an administrator and every elevated path
-    through the service are checked too (see "Tested" there); they found
-    kernel threads' drivers missing for unelevated UIs, fixed.
-  - Code signing of `rwpi.exe` and `rwpi-service.exe`: UAC then names the
-    publisher when installing (a program running as the user that swaps
-    `rwpi-service.exe` next to the UI before the prompt would show as
-    unknown), the installer can check the program it copies, and the service
-    can tell RWPI's UI from other programs of the same user (a check, not a
-    boundary: such a program can still inject code into RWPI).
+RWPI includes workspace setup, console logging, toolbar navigation and live
+views for Overview (devices and System), CPU, RAM (System, Pools, Drivers),
+Network, Disk, GPU, NPU, Bluetooth and Power.
+Applications and Processes share the Summary, CPU, Memory, Network, Disk,
+GPU, NPU and Power pages. The optional RWPI service (`rwpi-service`, installed
+from Settings) handles calls that require administrator rights for an
+unelevated UI.
