@@ -1,4 +1,4 @@
-# RWPI – Rust Windows Performance Insights
+# RWPI – Performance Insights
 
 Windows performance monitoring app written in Rust, with a GPUI front end.
 
@@ -80,8 +80,8 @@ cargo msix
 ```
 
 The target builds both release executables for x64 and uses `MakeAppx.exe` to
-create `target\msix\RWPI_1.0.0.0_x64_unsigned.msix` for workspace version
-`1.0.0`. The package requires Windows 10 version 2004 or later, or Windows 11.
+create `target\msix\RWPI_1.0.1.0_x64_unsigned.msix` for workspace version
+`1.0.1`. The package requires Windows 10 version 2004 or later, or Windows 11.
 The first build uses a separate Cargo output directory and can take several minutes.
 
 #### Microsoft Store submission
@@ -105,7 +105,8 @@ Build the Store package from the repository root.
 cargo msix --store
 ```
 
-For version 1.0.0, upload `target\msix\RWPI_1.0.0.0_x64_store.msix`.
+For version 1.0.1, upload `target\msix\RWPI_1.0.1.0_x64_store.msix`.
+Use **RWPI – Performance Insights** as the product name in the Store listing.
 The package contains the Store identity in its manifest.
 One package includes all the UI languages. After upload, check **Languages
 supported by your packages** in Partner Center. Add the localized descriptions
@@ -129,16 +130,16 @@ cargo msix
 
 The target uses the certificate subject as the package publisher and signs with
 the SDK's [SignTool](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool).
-Open `target\msix\RWPI_1.0.0.0_x64.msix` on a machine that trusts the certificate.
+Open `target\msix\RWPI_1.0.1.0_x64.msix` on a machine that trusts the certificate.
 The unsigned package uses `CN=RWPI` for signing separately.
 
 For updates, keep the same publisher and bump `[workspace.package].version` in
 the root `Cargo.toml`. Run `cargo build --workspace` to refresh `Cargo.lock`,
 then `cargo msix`. For example, `1.0.1` produces MSIX version `1.0.1.0`.
-If you installed the earlier `0.1.0` test package, it already used `1.0.1.0`.
-Windows treats `1.0.0.0` as a downgrade from that test package.
+The earlier `0.1.0` sideload test package also used `1.0.1.0`. If you installed
+that test package, Windows may see the new local package as the same version.
 
-Launch **Windows Performance Insights** from Start. The service remains optional. If you install it
+Launch **RWPI – Performance Insights** from Start. The service remains optional. If you install it
 from Settings, remove it from Settings before uninstalling RWPI to remove both.
 
 ### The RWPI service: elevated data without running the UI as administrator

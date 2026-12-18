@@ -14,7 +14,7 @@ BEGIN
             VALUE "FileVersion", RWPI_VERSION
             VALUE "InternalName", RWPI_NAME
             VALUE "OriginalFilename", RWPI_FILENAME
-            VALUE "ProductName", "Rust Windows Performance Insights"
+            VALUE "ProductName", RWPI_PRODUCT_NAME
             VALUE "ProductVersion", RWPI_VERSION
         END
     END

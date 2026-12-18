@@ -55,7 +55,7 @@ use crate::{
     window_size::MinWindowSize,
 };
 
-const WINDOW_TITLE: &str = "Windows Performance Insights";
+const WINDOW_TITLE: &str = env!("RWPI_PRODUCT_NAME");
 
 /// How long a restarting instance waits for the elevated copy's window before it
 /// exits anyway.

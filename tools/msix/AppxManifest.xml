@@ -6,7 +6,7 @@
   <!-- pack.ps1 sets the workspace version and applies the Store identity for Store builds. -->
   <Identity Name="RWPI" Publisher="CN=RWPI" ProcessorArchitecture="x64" />
   <Properties>
-    <DisplayName>Windows Performance Insights</DisplayName>
+    <DisplayName>RWPI – Performance Insights</DisplayName>
     <PublisherDisplayName>RWPI</PublisherDisplayName>
     <Logo>Assets\Logo50.png</Logo>
   </Properties>
@@ -18,7 +18,7 @@
   </Resources>
   <Applications>
     <Application Id="RWPI" Executable="rwpi.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Windows Performance Insights" Description="Rust Windows Performance Insights"
+      <uap:VisualElements DisplayName="RWPI – Performance Insights" Description="RWPI – Performance Insights"
                           BackgroundColor="transparent" Square44x44Logo="Assets\Logo44.png"
                           Square150x150Logo="Assets\Logo150.png" />
     </Application>

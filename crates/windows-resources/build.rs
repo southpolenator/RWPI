@@ -1,5 +1,7 @@
 //! Windows resources shared by the two executables.
 
+const PRODUCT_NAME: &str = "RWPI – Performance Insights";
+
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (name, description) = match env!("CARGO_PKG_NAME") {
         "rwpi-app" => {
@@ -7,15 +9,17 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("cargo:rerun-if-changed=resources/rwpi.ico");
             embed_resource::compile("resources/rwpi.rc", embed_resource::NONE)
                 .manifest_required()?;
-            ("rwpi", "Rust Windows Performance Insights")
+            println!("cargo:rustc-env=RWPI_PRODUCT_NAME={PRODUCT_NAME}");
+            ("rwpi", PRODUCT_NAME)
         }
-        "rwpi-service" => ("rwpi-service", "RWPI performance data service"),
+        "rwpi-service" => ("rwpi-service", "RWPI – Performance Insights service"),
         other => return Err(format!("unknown executable package {other}").into()),
     };
 
     const RESOURCE: &str = "../windows-resources/version.rc";
     println!("cargo:rerun-if-changed={RESOURCE}");
     let defines = [
+        format!("RWPI_PRODUCT_NAME=\"{PRODUCT_NAME}\""),
         format!("RWPI_NAME=\"{name}\""),
         format!("RWPI_FILENAME=\"{name}.exe\""),
         format!("RWPI_DESCRIPTION=\"{description}\""),

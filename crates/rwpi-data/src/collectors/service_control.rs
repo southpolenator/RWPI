@@ -15,10 +15,9 @@ use std::path::PathBuf;
 /// The service's name.
 pub const SERVICE_NAME: &str = "RWPI";
 /// What the Services console shows.
-pub const DISPLAY_NAME: &str = "RWPI performance data";
-const DESCRIPTION: &str = "Collects the per-application data that needs administrator rights \
-     (memory of every process, network and disk use per process) for RWPI - Rust Windows \
-     Performance Insights, so it runs without asking for them.";
+pub const DISPLAY_NAME: &str = "RWPI – Performance Insights service";
+const DESCRIPTION: &str = "Collects per-process memory, network and disk usage so that \
+     RWPI – Performance Insights can display this data without running as administrator.";
 /// The service program's name.
 pub const PROGRAM: &str = "rwpi-service.exe";
 /// The service's log, in [`data_dir`].

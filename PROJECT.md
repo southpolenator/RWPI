@@ -1,4 +1,4 @@
-# RWPI – Rust Windows Performance Insights
+# RWPI – Performance Insights
 
 A native Windows desktop application for monitoring system performance (CPU, memory,
 disk, network, GPU, processes), written in Rust with a [GPUI](https://www.gpui.rs/)
@@ -233,8 +233,9 @@ catalog. Check long headings, tooltips and controls in the app too.
 
 ### UI structure
 
-- `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title is
-  "Windows Performance Insights".
+- `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title
+  "RWPI – Performance Insights" comes from the same product name as the
+  executable resources and stays the same in every UI language.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers. The app opens on
@@ -2370,8 +2371,8 @@ with `cargo build --release --locked -p rwpi-app -p rwpi-service` before launch.
 `cargo msix` runs `rwpi-msix` explicitly. Ordinary workspace builds only compile
 the tool. It builds both binaries together for x64 MSVC with the C runtime
 linked statically so the service can also run outside the package.
-`rwpi-msix` appends a zero revision to the workspace version, so `1.0.0`
-becomes `1.0.0.0`. The version goes into the generated manifest's
+`rwpi-msix` appends a zero revision to the workspace version, so `1.0.1`
+becomes `1.0.1.0`. The version goes into the generated manifest's
 `Identity` and the package filename. The XML template has no version to maintain.
 `pack.ps1` fills the manifest's `Resources` from the same `languages.txt`
 used by the app. The first language is the default. Both builds declare
