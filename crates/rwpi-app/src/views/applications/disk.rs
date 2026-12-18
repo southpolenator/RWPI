@@ -266,6 +266,10 @@ pub(super) fn row(
         Rates::of(usage, disk.map(|d| (d, disk_of(cpu, d, processes))))
     };
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(row, rates(&super::cpu::usage_of(cpu, &ids), &ids), 8.)
+        }
         TableRow::App(app) => {
             let a = cpu.apps.get(app)?;
             cells(

@@ -166,6 +166,10 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (period, gpu) = data(view)?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&period.apps);
+            cells(view, row, period, &busy_of(period, gpu, &ids))
+        }
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let busy = busy_of(period, gpu, &a.processes);

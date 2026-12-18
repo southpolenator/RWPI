@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use gpui::{prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::attribution::SharedMode;
 use rwpi_data::model::cpu_period::{CpuPeriod, ProcessTotals};
 use rwpi_data::model::disk::DiskPeriod;
 use rwpi_data::model::gpu::GpuPeriod;
@@ -280,6 +281,23 @@ fn cells(
         .children(npu.map(|n| cell(n).font_weight(FontWeight::SEMIBOLD)))
 }
 
+/// Match the latest scan just as the individual RAM cells do. A process
+/// which has exited can still contribute CPU time but holds no RAM.
+fn fair_ram(period: &CpuPeriod, memory: &MemoryData, rows: &[TableRow], flat: bool) -> u64 {
+    super::contributors(&period.apps, rows, flat)
+        .filter_map(|(app, ids)| {
+            if let Some(app) = app {
+                let a = memory.app(&app.key).filter(|_| !app.ended())?;
+                Some(a.total(SharedMode::Fair))
+            } else {
+                let p = &period.processes[ids[0]];
+                let current = memory.process(instance(p)).filter(|_| p.exit.is_none())?;
+                Some(current.usage.total(SharedMode::Fair))
+            }
+        })
+        .sum()
+}
+
 pub(super) fn row(
     view: &ApplicationsView,
     i: usize,
@@ -306,6 +324,21 @@ pub(super) fn row(
         network(view).map(|n| format_bytes(total(traffic_of(period, n, processes))))
     };
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&period.apps);
+            let time = ids.iter().map(|&i| period.processes[i].totals.time()).sum();
+            let ram = memory.map(|m| fair_ram(period, m, &view.rows, view.processes));
+            row.child(super::summary::total_ram(ram, units))
+                .child(super::total_cell(units.cpu(period.share(time))))
+                .children(data(&ids).map(super::total_cell))
+                .child(super::total_cell(format_bytes(io_bytes(
+                    period,
+                    disk(view),
+                    &ids,
+                ))))
+                .children(average_gpu(&ids).map(super::total_cell))
+                .children(average_npu(&ids).map(super::total_cell))
+        }
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             cells(
@@ -480,4 +513,39 @@ pub(super) fn detail(
                 d.child(muted(tr::kernel_memory_note()))
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rwpi_data::model::attribution::{Attribution, ProcessAttribution};
+
+    #[test]
+    fn period_ram_skips_exits_and_reused_pids() {
+        let mut period = CpuPeriod {
+            processes: vec![ProcessTotals::default(); 3],
+            ..Default::default()
+        };
+        period.processes[0].pid = 10;
+        period.processes[1].pid = 10;
+        period.processes[1].create_time = 2;
+        period.processes[2].pid = 20;
+        period.processes[2].exit = Some(Default::default());
+        let mut p = ProcessAttribution {
+            pid: 10,
+            ..Default::default()
+        };
+        p.usage.shared_with_other_apps.fair = 2048;
+        p.usage.shared_with_other_apps.full = 4096;
+        let memory = MemoryData::new(
+            Attribution {
+                processes: vec![p.clone(), ProcessAttribution { pid: 20, ..p }],
+                ..Default::default()
+            }
+            .into(),
+        );
+        let rows = [0, 1, 2].map(|process| TableRow::Process { app: 0, process });
+        assert_eq!(fair_ram(&period, &memory, &rows, true), 2048);
+        assert_eq!(fair_ram(&period, &memory, &rows[1..], true), 0);
+    }
 }

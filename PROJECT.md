@@ -487,19 +487,24 @@ catalog. Check long headings, tooltips and controls in the app too.
   process count or PID.
   Each page still builds a whole row (`RowCells`): the table asks for a row as
   it lays it out, so only rows in view are built, and takes its cells one by one.
-- **Summary's table** (last refresh): a totals row frozen under the header
-  ("All applications", or "N listed applications" with a filter) adds up
-  what the listed applications or individual processes use (`summary::Totals`).
-  Expanded children contribute only through their parent. RAM is what they hold
-  with shared pages split fairly, since "freed if closed" does not add up (a
-  page two applications share is freed by neither alone); GPU as the busiest
-  engine of all their work together; the rest as sums. Each figure is shaded
+- **Totals row** (Settings › Applications › Table, off by default). Every
+  nonempty Applications and Processes table can freeze `TableRow::Totals`
+  under the header in both periods. Its name cell shows the application or
+  process count after filtering. The row stays outside the sorted data.
+  `contributors` takes only the filtered applications or the individual
+  processes in the flat list, so expanding a group never counts it twice.
+  Each page uses its own sample and columns. GPU use comes from the busiest
+  engine after combining the listed work. GPU memory totals require the
+  allocation trace. Memory sums the selected full or fair shares at the
+  displayed grouping level and leaves Freed unknown for multiple entries.
+  Both Summary periods show current RAM with shared pages split fairly.
+- **Summary's table** (last refresh). `summary::Totals` also tracks column
+  maxima for shading, even when the totals row is hidden. Each figure is shaded
   in its column's colour by its share of the column's largest (opacity 0.07
   to 0.45, `heat`), and nothing shows as a faint "·", so heavy users stand
   out. What a column means is in its header's tooltip ("–" in RAM's), not in
-  the footer. The totals row (off by default: it may repeat what the RAM and
-  CPU views show) and the shading (on) are Settings › Applications ›
-  Table (`Settings::totals`, `shading`, a `Switch` each); "·" always.
+  the footer. Shading is on by default (Settings › Applications › Table).
+  Zeroes always appear as "·".
   Summary's detail panel lists the selected row's figures as lines of
   label, value and a "Details" link to that page (`summary::facts`, `Fact`),
   one per page the machine has, Power included ("–" when not measured), the

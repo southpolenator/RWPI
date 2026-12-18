@@ -88,7 +88,7 @@ pub(super) struct AppsTable {
     view: WeakEntity<ApplicationsView>,
     rows: usize,
     pub(super) menu_focus: Option<FocusHandle>,
-    /// A totals row comes first, frozen under the header (Summary).
+    /// A totals row comes first, frozen under the header.
     totals: bool,
     columns: Vec<TableCol>,
     sort: Sort,
@@ -221,7 +221,7 @@ impl TableDelegate for AppsTable {
             .view
             .update(cx, |view, cx| {
                 let row = if totals {
-                    view.totals_cells()
+                    view.table_row(row_ix, super::TableRow::Totals, cx)
                 } else {
                     view.row_cells(row_ix - usize::from(self.totals), cx)
                 }?;

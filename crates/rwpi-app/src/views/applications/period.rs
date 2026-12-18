@@ -283,6 +283,19 @@ fn cells(
         .child(bar_cell(composition_bar(&parts(t), px(height))))
 }
 
+fn totals(period: &CpuPeriod, processes: &[usize]) -> (CpuTotals, usize, usize) {
+    let mut usage = CpuTotals::default();
+    let mut started = 0;
+    let mut exited = 0;
+    for &i in processes {
+        let p = &period.processes[i];
+        usage.sum(&p.totals);
+        started += usize::from(p.started);
+        exited += usize::from(p.exit.is_some());
+    }
+    (usage, started, exited)
+}
+
 pub(super) fn row(
     view: &ApplicationsView,
     i: usize,
@@ -292,6 +305,18 @@ pub(super) fn row(
     let period = period(view)?;
     let yes = |b: bool| if b { tr::yes_lower() } else { "" }.to_string();
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&period.apps);
+            let (usage, started, exited) = totals(period, &ids);
+            cells(
+                row,
+                period,
+                &usage,
+                started.to_string(),
+                exited.to_string(),
+                8.,
+            )
+        }
         TableRow::App(app) => {
             let app = period.apps.get(app)?;
             cells(
@@ -436,4 +461,26 @@ pub(super) fn detail(
             })
             .child(muted(tr::threads_interval_note())),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_count_starts_exits_and_time_for_listed_instances() {
+        let mut period = CpuPeriod {
+            processes: vec![ProcessTotals::default(); 3],
+            ..Default::default()
+        };
+        period.processes[0].totals.kernel = 1.;
+        period.processes[1].totals.user = 8.;
+        period.processes[1].started = true;
+        period.processes[2].totals.estimated = 2.;
+        period.processes[2].started = true;
+        period.processes[2].exit = Some(Default::default());
+
+        let (usage, started, exited) = totals(&period, &[2, 0]);
+        assert_eq!((usage.time(), started, exited), (3., 1, 1));
+    }
 }

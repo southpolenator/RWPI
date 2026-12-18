@@ -223,6 +223,10 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (period, disk) = data(view)?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&period.apps);
+            cells(row, totals(period, disk, &ids), 8.)
+        }
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let t = Totals::of(period, disk, &a.totals, &a.processes);

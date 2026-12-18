@@ -186,6 +186,10 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (period, network) = data(view)?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&period.apps);
+            cells(row, traffic_of(period, network, &ids), network, 8.)
+        }
         TableRow::App(app) => {
             let a = period.apps.get(app)?;
             let t = traffic_of(period, network, &a.processes);

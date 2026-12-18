@@ -389,6 +389,7 @@ pub(super) fn row(
         .as_ref()
         .filter(|_| cx.global::<Settings>().shading.is_on());
     Some(match row {
+        TableRow::Totals => return totals_row(view),
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
             let ram = Fig {
@@ -516,31 +517,11 @@ pub(super) struct Totals {
     power: Option<Span>,
 }
 
-/// Include either the grouped totals or individual instances, never both.
-fn contributors<'a>(
-    cpu: &'a AppsCpu,
-    rows: &'a [TableRow],
-    processes: bool,
-) -> impl Iterator<Item = (&'a [usize], &'a CpuUse, Option<&'a AppCpu>)> {
-    rows.iter().filter_map(move |row| match row {
-        TableRow::App(i) if !processes => {
-            let app = cpu.apps.get(*i)?;
-            Some((app.processes.as_slice(), &app.usage, Some(app)))
-        }
-        TableRow::Process { process, .. } if processes => Some((
-            std::slice::from_ref(process),
-            &cpu.processes.get(*process)?.usage,
-            None,
-        )),
-        _ => None,
-    })
-}
-
 pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Totals> {
     let source = source(view)?;
     let cpu = source.cpu;
-    let all = contributors(cpu, rows, view.processes)
-        .flat_map(|(ids, _, _)| ids.iter().copied())
+    let all = super::contributors(&cpu.apps, rows, view.processes)
+        .flat_map(|(_, ids)| ids.iter().copied())
         .collect::<Vec<_>>();
     let mut t = Totals {
         processes: all.len(),
@@ -553,7 +534,11 @@ pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Total
         power: view.elevated.then(Span::default),
         ..Totals::default()
     };
-    for (ids, usage, app) in contributors(cpu, rows, view.processes) {
+    for (app, ids) in super::contributors(&cpu.apps, rows, view.processes) {
+        let usage = match app {
+            Some(a) => &a.usage,
+            None => &cpu.processes[ids[0]].usage,
+        };
         t.applications += usize::from(app.is_some());
         if let (Some((span, fair)), Some(memory)) = (&mut t.ram, &view.memory) {
             if let Some(app) = app {
@@ -590,37 +575,26 @@ pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Total
     Some(t)
 }
 
+pub(super) fn total_ram(fair: Option<u64>, units: Units) -> gpui::AnyElement {
+    match fair {
+        Some(bytes) => super::total_cell(units.ram(bytes))
+            .id("total-ram")
+            .tooltip(crate::components::tooltip::text(tr::ram_total_tip()))
+            .into_any_element(),
+        None => super::total_cell(UNKNOWN.into()).into_any_element(),
+    }
+}
+
 /// The totals row, frozen under the header: what the listed applications
 /// use together.
-pub(super) fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
+fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
     let t = view.summary_totals.as_ref()?;
     let cpu = view.cpu.as_ref()?;
     let units = Units::of(view, cpu);
     let total = |text: String| super::total_cell(text);
-    let name = super::total_name_cell(if view.processes {
-        if t.processes == 1 {
-            tr::one_process().to_string()
-        } else {
-            tr::process_count(t.processes)
-        }
-    } else if view.list.filter.is_none() && view.list.query.trim().is_empty() {
-        tr::all_applications().to_string()
-    } else {
-        tr::listed_applications(t.applications)
-    });
-    let count = total(if view.processes {
-        String::new()
-    } else {
-        t.processes.to_string()
-    });
-    let row = RowCells::new(name, None, count)
-        .child(match t.ram {
-            Some((_, fair)) => total(units.ram(fair))
-                .id("total-ram")
-                .tooltip(crate::components::tooltip::text(tr::ram_total_tip()))
-                .into_any_element(),
-            None => total(UNKNOWN.into()).into_any_element(),
-        })
+    let row = view
+        .totals_header(t.applications, t.processes)
+        .child(total_ram(t.ram.map(|(_, fair)| fair), units))
         .child(total(units.cpu(t.cpu.total)))
         .children(t.network.map(|s| total(format_throughput(s.total))))
         .child(total(format_rate(t.io.total)))
@@ -951,8 +925,8 @@ mod tests {
         };
         let rows = [TableRow::App(0), TableRow::Process { app: 0, process: 1 }];
         let listed = |flat| {
-            contributors(&cpu, &rows, flat)
-                .flat_map(|(ids, _, _)| ids.iter().copied())
+            super::super::contributors(&cpu.apps, &rows, flat)
+                .flat_map(|(_, ids)| ids.iter().copied())
                 .collect::<Vec<_>>()
         };
         assert_eq!(listed(false), [0, 1]);

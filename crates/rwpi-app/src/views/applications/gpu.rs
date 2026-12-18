@@ -290,6 +290,7 @@ fn cells(
     gpu: &AppsGpu,
     f: &Figures,
     height: f32,
+    totals: bool,
 ) -> RowCells {
     let u = &f.use_;
     let row = row
@@ -299,6 +300,10 @@ fn cells(
         Some((resident, allocated)) => row
             .child(cell(format_bytes(resident)))
             .child(cell(format_bytes(allocated))),
+        // Without a trace the same allocation may be charged to several PIDs.
+        None if totals => row
+            .when(view.discrete_gpu, |row| row.child(cell("–")))
+            .child(cell("–")),
         None => row
             .when(view.discrete_gpu, |row| {
                 row.child(cell(format_bytes(u.dedicated)))
@@ -316,16 +321,20 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (cpu, gpu) = data(view)?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(view, row, gpu, &figures(view, cpu, gpu, &ids), 8., true)
+        }
         TableRow::App(app) => {
             let a = cpu.apps.get(app)?;
             let f = figures(view, cpu, gpu, &a.processes);
-            cells(view, view.app_row(i, a.into(), cx), gpu, &f, 8.)
+            cells(view, view.app_row(i, a.into(), cx), gpu, &f, 8., false)
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             let f = figures(view, cpu, gpu, &[process]);
-            cells(view, row, gpu, &f, 6.)
+            cells(view, row, gpu, &f, 6., false)
         }
         TableRow::Exited { app } => {
             let (images, _) = super::cpu::exited_of(cpu, cpu.apps.get(app)?);
@@ -336,7 +345,7 @@ pub(super) fn row(
                 .filter(|&p| cpu.processes[p].exit.is_some())
                 .collect();
             let f = figures(view, cpu, gpu, &exited);
-            cells(view, exited_row(i, &images), gpu, &f, 6.)
+            cells(view, exited_row(i, &images), gpu, &f, 6., false)
         }
     })
 }

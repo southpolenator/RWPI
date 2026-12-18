@@ -191,6 +191,28 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     lines
 }
 
+/// Keep each application's own full shares in grouped mode. Summing its
+/// processes instead would count pages shared within it multiple times.
+fn totals(a: &Attribution, rows: &[TableRow], flat: bool) -> (usize, AppAttribution) {
+    let mut applications = 0;
+    let mut total = AppAttribution::default();
+    for (app, ids) in super::contributors(&a.apps, rows, flat) {
+        total.processes.extend_from_slice(ids);
+        if let Some(app) = app {
+            applications += 1;
+            total.usage.add(&app.usage);
+            total.private_commit += app.private_commit;
+            total.inaccessible_processes += app.inaccessible_processes;
+        } else {
+            let p = &a.processes[ids[0]];
+            total.usage.add(&p.usage);
+            total.private_commit += p.private_commit;
+            total.inaccessible_processes += usize::from(!p.accessible);
+        }
+    }
+    (applications, total)
+}
+
 pub(super) fn row(
     view: &ApplicationsView,
     i: usize,
@@ -200,11 +222,35 @@ pub(super) fn row(
     let a = &view.memory.as_ref()?.attribution;
     let marks = cx.global::<Settings>().uncertainty_marks;
     Some(match row {
+        TableRow::Totals => {
+            let (applications, total) = totals(a, &view.rows, view.processes);
+            let row = view.totals_header(applications, total.processes.len());
+            // The scan cannot tell what would be freed by closing several
+            // independent entries together.
+            let released = match total.processes.as_slice() {
+                [i] if view.processes => process_freed_as(&a.processes[*i], format_bytes),
+                _ if applications == 1 => freed(&total, marks),
+                _ => "–".to_string(),
+            };
+            app_cells(
+                row,
+                &total,
+                released,
+                view.mode,
+                marks,
+                view.device_memory.is_some(),
+            )
+            .child(bar_cell(composition_bar(
+                &parts(&total.usage, view.mode, view.breakdown),
+                px(8.),
+            )))
+        }
         TableRow::App(app) => {
             let app = a.apps.get(app)?;
             app_cells(
                 view.app_row(i, app.into(), cx),
                 app,
+                freed(app, marks),
                 view.mode,
                 marks,
                 view.device_memory.is_some(),
@@ -235,13 +281,14 @@ pub(super) fn row(
 fn app_cells(
     row: RowCells,
     app: &AppAttribution,
+    released: String,
     mode: SharedMode,
     marks: Option<Noticeable>,
     npu: bool,
 ) -> RowCells {
     let unknown_shared = app.inaccessible_processes == app.processes.len();
     let limited = app.inaccessible_processes > 0;
-    row.child(cell(freed(app, marks)).font_weight(FontWeight::SEMIBOLD))
+    row.child(cell(released).font_weight(FontWeight::SEMIBOLD))
         .child(cell(format_bytes(app.usage.private_total())))
         .child(cell(if unknown_shared {
             "–".to_string()
@@ -597,6 +644,39 @@ fn fair_uncertain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn totals_use_group_full_shares_and_only_listed_processes() {
+        let mut a = Attribution::default();
+        let mut usage = MemoryUse::default();
+        usage.shared_within_app.full = 4096;
+        usage.shared_within_app.fair = 2048;
+        let p = ProcessAttribution {
+            usage,
+            accessible: true,
+            private_commit: 1024,
+            ..Default::default()
+        };
+        a.processes = vec![p.clone(), p];
+        usage.shared_within_app.fair = 4096;
+        a.apps.push(AppAttribution {
+            usage,
+            processes: vec![0, 1],
+            private_commit: 2048,
+            ..Default::default()
+        });
+        let rows = [TableRow::App(0), TableRow::Process { app: 0, process: 1 }];
+        let (count, group) = totals(&a, &rows, false);
+        assert_eq!((count, group.processes.len()), (1, 2));
+        assert_eq!(group.total(SharedMode::Full), 4096);
+        assert_eq!(group.total(SharedMode::Fair), 4096);
+        assert_eq!(group.private_commit, 2048);
+        let (_, process) = totals(&a, &rows[1..], true);
+        assert_eq!(process.processes, [1]);
+        assert_eq!(process.total(SharedMode::Full), 4096);
+        assert_eq!(process.total(SharedMode::Fair), 2048);
+        assert_eq!(process.private_commit, 1024);
+    }
 
     #[test]
     fn device_memory_is_listed_only_where_counted() {

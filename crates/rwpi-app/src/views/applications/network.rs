@@ -257,6 +257,10 @@ pub(super) fn row(
     let (cpu, network) = (view.cpu.as_ref()?, view.network.as_ref()?);
     let traffic = network.traffic;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(row, &use_of(cpu, network, &ids), traffic, 8.)
+        }
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
             let n = use_of(cpu, network, &app.processes);

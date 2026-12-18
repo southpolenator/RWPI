@@ -552,7 +552,7 @@ pub struct Settings {
     pub language: tr::Language,
     /// Show the Type column in Applications and Processes.
     pub type_column: Switch,
-    /// Applications › Summary's totals row.
+    /// Frozen totals row on every Applications and Processes page.
     pub totals: Switch,
     /// Show Processes on the toolbar instead of inside Applications.
     pub processes_tab: Switch,

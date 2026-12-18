@@ -150,6 +150,10 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (cpu, npu) = data(view)?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(row, npu, npu_of(cpu, npu, &ids))
+        }
         TableRow::App(app) => {
             let a = cpu.apps.get(app)?;
             cells(

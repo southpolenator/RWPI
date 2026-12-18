@@ -235,6 +235,10 @@ pub(super) fn row(
     let (cpu, energy) = data(view)?;
     let npu = view.present.npu;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(row, npu, power_of(cpu, energy, &ids), 8.)
+        }
         TableRow::App(app) => {
             let a = cpu.apps.get(app)?;
             let c = power_of(cpu, energy, &a.processes);

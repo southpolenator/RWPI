@@ -225,6 +225,10 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
     Some(match row {
+        TableRow::Totals => {
+            let (row, ids) = view.totals_row(&cpu.apps);
+            cells(row, &usage_of(cpu, &ids), 8.)
+        }
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
             cells(view.app_row(i, app.into(), cx), &app.usage, 8.)
@@ -262,6 +266,14 @@ fn exited_note(cpu: &AppsCpu, app: &AppCpu) -> Option<Div> {
         text.push_str(&tr::estimated_exits(estimated));
     }
     Some(muted(text))
+}
+
+pub(super) fn usage_of(cpu: &AppsCpu, processes: &[usize]) -> CpuUse {
+    let mut usage = CpuUse::default();
+    for &i in processes {
+        usage.add(&cpu.processes[i].usage);
+    }
+    usage
 }
 
 /// Image names and combined use of an application's exited processes.

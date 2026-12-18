@@ -458,6 +458,8 @@ trait TableSource {
 /// One row of an applications table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableRow {
+    /// Frozen above the sorted rows and excluded from selection.
+    Totals,
     /// Index of an application in the page's data.
     App(usize),
     /// Indices in the page's data, shared by expanded and flat rows.
@@ -465,6 +467,26 @@ enum TableRow {
     /// The exited processes of an expanded application with more than
     /// `EXITED_ROWS` of them, as one row.
     Exited { app: usize },
+}
+
+/// Each top-level entry and its process indices. Expanded children (including
+/// grouped exits) already contribute through their application.
+fn contributors<'a, T>(
+    apps: &'a [T],
+    rows: &'a [TableRow],
+    flat: bool,
+) -> impl Iterator<Item = (Option<&'a T>, &'a [usize])>
+where
+    AppIdentity<'a>: From<&'a T>,
+{
+    rows.iter().filter_map(move |row| match row {
+        TableRow::App(i) if !flat => {
+            let app = apps.get(*i)?;
+            Some((Some(app), AppIdentity::from(app).processes))
+        }
+        TableRow::Process { process, .. } if flat => Some((None, std::slice::from_ref(process))),
+        _ => None,
+    })
 }
 
 /// Exited processes of an application listed one per row; more are summed up in
@@ -1612,9 +1634,28 @@ impl ApplicationsView {
         self.table_row(i, row, cx)
     }
 
-    /// The cells of the totals row, on a page that has one.
-    fn totals_cells(&self) -> Option<RowCells> {
-        summary::totals_row(self)
+    /// Start the frozen row and collect the indices used by this page's sample.
+    fn totals_row<'a, T>(&'a self, apps: &'a [T]) -> (RowCells, Vec<usize>)
+    where
+        AppIdentity<'a>: From<&'a T>,
+    {
+        let mut applications = 0;
+        let mut processes = Vec::new();
+        for (app, ids) in contributors(apps, &self.rows, self.processes) {
+            applications += usize::from(app.is_some());
+            processes.extend_from_slice(ids);
+        }
+        (self.totals_header(applications, processes.len()), processes)
+    }
+
+    fn totals_header(&self, applications: usize, processes: usize) -> RowCells {
+        let name = totals_name(self.processes, applications, processes);
+        let count = if self.processes {
+            String::new()
+        } else {
+            processes.to_string()
+        };
+        RowCells::new(total_name_cell(name), None, total_cell(count))
     }
 
     /// Sorts the shown page's table by `column`, or reverses it when it is
@@ -2075,8 +2116,7 @@ impl Render for ApplicationsView {
             tr::no_application_matches_the_filters()
         };
         let count = rows.len();
-        let totals =
-            self.summary_totals.is_some() && count > 0 && cx.global::<Settings>().totals.is_on();
+        let totals = count > 0 && cx.global::<Settings>().totals.is_on();
         self.rows = rows;
         self.table.update(cx, |table, cx| {
             if table
@@ -2546,6 +2586,15 @@ fn total_cell(text: String) -> Div {
         .text_color(rgb(theme::text_muted()))
 }
 
+fn totals_name(flat: bool, applications: usize, processes: usize) -> String {
+    match (flat, applications, processes) {
+        (false, 1, _) => tr::one_application().to_string(),
+        (false, n, _) => tr::application_count(n),
+        (true, _, 1) => tr::one_process().to_string(),
+        (true, _, n) => tr::process_count(n),
+    }
+}
+
 /// The totals row's name cell.
 fn total_name_cell(text: String) -> Div {
     name_cell().bg(rgb(theme::chrome())).text_sm().child(text)
@@ -2690,7 +2739,7 @@ mod tests {
             .into_iter()
             .map(|row| match row {
                 TableRow::App(i) => a.apps[i].name.clone(),
-                TableRow::Process { .. } | TableRow::Exited { .. } => {
+                TableRow::Totals | TableRow::Process { .. } | TableRow::Exited { .. } => {
                     unreachable!("nothing is expanded")
                 }
             })
@@ -2982,6 +3031,35 @@ mod tests {
             processes,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn totals_name_counts_entries_in_the_current_list() {
+        assert_eq!(totals_name(false, 1, 4), "1 application");
+        assert_eq!(totals_name(false, 2, 4), "2 applications");
+        assert_eq!(totals_name(true, 0, 1), "1 process");
+        assert_eq!(totals_name(true, 0, 4), "4 processes");
+    }
+
+    #[test]
+    fn totals_count_grouped_exits_once_and_respect_process_filters() {
+        let cpu = cpu_with_exited(0.25, &[0.125; EXITED_ROWS + 1]);
+        let source = cpu::Source { cpu: &cpu };
+        let sort = Sort::by(Column::Cpu);
+        let expanded = ["app".to_owned()].into();
+        let groups = table_rows(&source, None, "", sort, &expanded, None);
+        let usage = |rows: &Rows, flat| {
+            let indices: Vec<_> = contributors(&cpu.apps, &rows.rows, flat)
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect();
+            cpu::usage_of(&cpu, &indices).total()
+        };
+        assert_eq!(
+            usage(&groups, false),
+            0.25 + 0.125 * (EXITED_ROWS + 1) as f64
+        );
+        let filtered = processes::process_rows(&source, None, "10", sort, None);
+        assert_eq!(usage(&filtered, true), 0.125);
     }
 
     #[test]
@@ -3290,7 +3368,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|row| match row {
                     TableRow::Process { process, .. } => Some(a.processes[process].pid),
-                    TableRow::App(_) | TableRow::Exited { .. } => None,
+                    TableRow::Totals | TableRow::App(_) | TableRow::Exited { .. } => None,
                 })
                 .collect::<Vec<_>>()
         };

@@ -72,6 +72,14 @@ icon loads in the background or if it is unavailable. The next column,
 click the heading to sort by type. Both columns stay visible as you scroll
 sideways.
 
+Turn on **Settings › Applications › Table › Totals row** to pin totals below
+the headings on every page in both lists, including **Since clear**. The first
+column counts the applications or processes matching the current filters.
+Expanding an application leaves the totals unchanged.
+Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
+multiple entries because closing them together can free additional pages.
+GPU memory totals require an allocation trace to count shared allocations once.
+
 To hide **Type** in both lists, turn off **Settings › Applications › Table ›
 Type column**. The icon beside the name stays visible. If you were sorting by
 type, the list switches to name order until you show the column again or

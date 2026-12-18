@@ -255,7 +255,9 @@ impl MemoryUse {
         self.private[kind.index()] + self.shared[kind.index()].get(mode)
     }
 
-    fn add(&mut self, other: &MemoryUse) {
+    /// Add another row's figures. Full shares can count a shared page once
+    /// per row, whereas fair shares divide it among its users.
+    pub fn add(&mut self, other: &MemoryUse) {
         for i in 0..PageKind::COUNT {
             self.private[i] += other.private[i];
             self.shared[i].add(other.shared[i]);
