@@ -467,7 +467,9 @@ samples (process counts) or memory snapshots (commit, pools).
 The System entry (selected when the app starts) shows Windows (edition, version,
 OS build, install date, computer name, start and up time), Windows Update and
 the device (maker, model, processor, RAM, GPUs and NPUs, BIOS, firmware, Secure
-Boot, virtualization). Sources: `collectors::system` reads the registry once
+Boot, virtualization). The shared `cpu::detail` rows wrap long values such
+as the BIOS vendor, version and date within the space beside the label.
+`collectors::system` reads the registry once
 (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`: `ProductName`, which says
 "Windows 10" on Windows 11 too and is corrected by build, `DisplayVersion`,
 `CurrentBuild`, `UBR`, `InstallTime`; `HKLM\HARDWARE\DESCRIPTION\System\BIOS`;

@@ -832,7 +832,6 @@ pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedStri
     div()
         .w(px(DETAIL_WIDTH))
         .flex()
-        .justify_between()
         .gap_4()
         .text_sm()
         .child(
@@ -840,7 +839,13 @@ pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedStri
                 .text_color(rgb(theme::text_muted()))
                 .child(label.into()),
         )
-        .child(value.into())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_right()
+                .child(value.into()),
+        )
 }
 
 /// Each physical processor: name, speeds, cores, caches.
