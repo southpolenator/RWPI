@@ -4,7 +4,7 @@
 //!
 //! - `idle`: a device and nothing else, the baseline every other helper is
 //!   compared with (a device costs some memory of its own);
-//! - `private`: a buffer of `SIZE` bytes, uploaded so it is committed;
+//! - `private`: a buffer of `SIZE` bytes, cleared so it is committed;
 //! - `share-create` / `share-open`: a texture of `SIZE` bytes that the first
 //!   creates and shares by name, and the second opens: one allocation used by two
 //!   processes, as a window's contents are used by its application and the window
@@ -31,7 +31,6 @@ fn main() {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, ExitCode, Stdio};
     use std::time::{Duration, Instant};
@@ -40,7 +39,8 @@ mod imp {
     use rwpi_data::collectors::app_cpu::AppCpuCollector;
     use rwpi_data::collectors::app_gpu::AppGpuCollector;
     use rwpi_data::collectors::graphics::DeviceMemory;
-    use rwpi_data::model::process_map::{ProcessId, ProcessMap};
+    use rwpi_data::model::gpu::GpuProcess;
+    use rwpi_data::model::process_map::ProcessMap;
     use windows::core::{Interface, HSTRING};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -48,8 +48,9 @@ mod imp {
         D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
         ID3D11Query, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
         D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_FLAG, D3D11_QUERY_DESC,
-        D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-        D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_RESOURCE_MISC_SHARED,
+        D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -139,7 +140,14 @@ mod imp {
         Ok(())
     }
 
-    fn texture(device: &ID3D11Device, misc: u32, fill: u8) -> Result<ID3D11Texture2D> {
+    // Clear resources on the GPU. Uploading initial data can leave large
+    // staging allocations in the driver, which the allocation trace counts too.
+    fn texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        misc: u32,
+        fill: f32,
+    ) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: TEXTURE_WIDTH,
             Height: TEXTURE_HEIGHT,
@@ -155,39 +163,38 @@ mod imp {
             CPUAccessFlags: 0,
             MiscFlags: misc,
         };
-        let data = vec![fill; SIZE as usize];
-        let initial = D3D11_SUBRESOURCE_DATA {
-            pSysMem: data.as_ptr().cast(),
-            SysMemPitch: TEXTURE_WIDTH * 4,
-            SysMemSlicePitch: 0,
-        };
         let mut texture = None;
-        // SAFETY: valid description, initial data of the texture's size.
-        unsafe { device.CreateTexture2D(&desc, Some(&initial), Some(&mut texture)) }
-            .context("CreateTexture2D")?;
-        texture.context("no texture")
+        let mut view = None;
+        // SAFETY: valid out-pointers and a render target on the context's device.
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.context("no texture")?;
+            device.CreateRenderTargetView(&texture, None, Some(&mut view))?;
+            context.ClearRenderTargetView(&view.context("no render target view")?, &[fill; 4]);
+            Ok(texture)
+        }
     }
 
-    fn buffer(device: &ID3D11Device) -> Result<ID3D11Buffer> {
+    fn buffer(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<ID3D11Buffer> {
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: SIZE as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
             CPUAccessFlags: 0,
-            MiscFlags: 0,
-            StructureByteStride: 0,
-        };
-        let data = vec![7u8; SIZE as usize];
-        let initial = D3D11_SUBRESOURCE_DATA {
-            pSysMem: data.as_ptr().cast(),
-            SysMemPitch: 0,
-            SysMemSlicePitch: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+            StructureByteStride: 16,
         };
         let mut buffer = None;
-        // SAFETY: valid description, initial data of the buffer's size.
-        unsafe { device.CreateBuffer(&desc, Some(&initial), Some(&mut buffer)) }
-            .context("CreateBuffer")?;
-        buffer.context("no buffer")
+        let mut view = None;
+        // SAFETY: valid out-pointers and a structured buffer on the context's device.
+        unsafe {
+            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            let buffer = buffer.context("no buffer")?;
+            device.CreateUnorderedAccessView(&buffer, None, Some(&mut view))?;
+            context
+                .ClearUnorderedAccessViewUint(&view.context("no unordered access view")?, &[7; 4]);
+            Ok(buffer)
+        }
     }
 
     /// Runs as a helper: sets up what `role` says, prints "ready", and holds it
@@ -201,11 +208,11 @@ mod imp {
         let mut busy: Option<(ID3D11Texture2D, ID3D11Texture2D)> = None;
         match role {
             "idle" => {}
-            "private" => keep.push(buffer(&device)?.cast()?),
+            "private" => keep.push(buffer(&device, &context)?.cast()?),
             "share-create" => {
                 let misc =
                     (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32;
-                let shared = texture(&device, misc, 3)?;
+                let shared = texture(&device, &context, misc, 0.5)?;
                 let resource: IDXGIResource1 = shared.cast()?;
                 // SAFETY: a shareable resource; the name outlives the call.
                 let handle = unsafe {
@@ -233,7 +240,12 @@ mod imp {
                 .context("OpenSharedResourceByName")?;
                 keep.push(opened.cast()?);
             }
-            "busy" => busy = Some((texture(&device, 0, 1)?, texture(&device, 0, 2)?)),
+            "busy" => {
+                busy = Some((
+                    texture(&device, &context, 0, 0.25)?,
+                    texture(&device, &context, 0, 0.75)?,
+                ))
+            }
             other => bail!("unknown helper role {other}"),
         }
         finish(&device, &context)?;
@@ -249,10 +261,14 @@ mod imp {
         while rx.try_recv().is_err() {
             match &busy {
                 Some((a, b)) => {
-                    // SAFETY: both textures belong to this device.
-                    unsafe {
-                        context.CopyResource(a, b);
-                        context.CopyResource(b, a);
+                    // Batch the copies so polling for completion doesn't leave
+                    // a fast GPU idle for most of the measurement interval.
+                    for _ in 0..16 {
+                        // SAFETY: both textures belong to this device.
+                        unsafe {
+                            context.CopyResource(a, b);
+                            context.CopyResource(b, a);
+                        }
                     }
                     finish(&device, &context)?;
                 }
@@ -372,7 +388,9 @@ mod imp {
         let mut adapters: Vec<u64> = allocations.iter().map(|a| a.adapter).collect();
         adapters.sort_unstable();
         adapters.dedup();
-        println!("  per adapter (trace: allocated / flagged resident; statistics: resident):");
+        println!(
+            "  per adapter (trace: allocated / flagged resident; statistics: resident in RAM):"
+        );
         for adapter in adapters {
             let of: Vec<_> = allocations
                 .iter()
@@ -396,7 +414,7 @@ mod imp {
         let resident_shares = split(&allocations, |a| a.adapter == gpu.id && a.resident);
         let mut top: Vec<_> = shares.iter().collect();
         top.sort_by_key(|(_, s)| std::cmp::Reverse(s.full));
-        println!("  largest users (fair / full / owned | resident fair | Windows' counter):");
+        println!("  largest users (fair / full / owned | resident fair | Windows' shared usage):");
         for (pid, s) in top.into_iter().take(8) {
             println!(
                 "    pid {pid:6}: {} / {} / {} | {} | {}",
@@ -416,7 +434,6 @@ mod imp {
             println!("gpu_usage: skipped, no GPU");
             return Ok(());
         }
-        println!("GPU: {}", gpus[0].name);
         let name = format!("Local\\RWPI-gpu-test-{}", std::process::id());
         let idle = start("idle", &name)?;
         let private = start("private", &name)?;
@@ -425,75 +442,80 @@ mod imp {
         let busy = start("busy", &name)?;
         let mut failures = 0;
 
-        // Memory: as Windows reports it per process (what RWPI shows).
-        let ids: Vec<u64> = gpus.iter().map(|g| g.id).collect();
-        let memory: HashMap<u32, u64> = DeviceMemory::new(&ids)?.by_pid()?;
-        let of = |h: &Helper| memory.get(&h.pid).copied().unwrap_or(0);
-        let base = of(&idle);
+        // Use the same sample for memory and running time.
+        let mut map = ProcessMap::new();
+        let mut cpu = AppCpuCollector::new()?;
+        let mut collector = AppGpuCollector::new(&gpus);
+        let mut privileged = rwpi_data::service::source::privileged_for_tests()?;
+        let first = cpu.sample(None, &mut map, privileged.as_mut())?;
+        collector.sample(&first).context("initial GPU sample")?;
+        std::thread::sleep(Duration::from_secs(1));
+        let second = cpu.sample(None, &mut map, privileged.as_mut())?;
+        let apps = collector.sample(&second).context("GPU use per process")?;
+        let usage = |h: &Helper| {
+            apps.processes
+                .iter()
+                .find(|(id, _)| id.pid == h.pid)
+                .map(|(_, u)| u)
+                .with_context(|| format!("no GPU counters for helper {}", h.pid))
+        };
+        // The default D3D11 adapter need not be the first one DXCore listed.
+        let (engine, busy_share) = apps
+            .busiest(usage(&busy)?)
+            .context("no GPU work charged to busy helper")?;
+        let gpu = &gpus[apps.engines[engine].gpu];
+        let idle_usage = usage(&idle)?;
+        let idle_share = apps.busiest(idle_usage).map_or(0., |(_, share)| share);
+        println!("GPU: {}", gpu.name);
+        let memory = |u: &GpuProcess| {
+            if gpu.integrated {
+                u.shared
+            } else {
+                u.dedicated
+            }
+        };
+        let base = memory(idle_usage);
         println!(
-            "memory per process (shared usage), idle helper {}:",
+            "memory per process ({} usage), idle helper {}:",
+            if gpu.integrated {
+                "shared"
+            } else {
+                "dedicated"
+            },
             mib(base)
         );
-        for (label, helper, expected) in [
-            ("private buffer", &private, SIZE),
-            ("shared texture, creator", &creator, SIZE),
-            ("shared texture, opener (counted again)", &opener, SIZE),
+        for (label, helper) in [
+            ("private buffer", &private),
+            ("shared texture, creator", &creator),
+            ("shared texture, opener (counted again)", &opener),
         ] {
-            let extra = of(helper).saturating_sub(base);
+            let extra = memory(usage(helper)?).saturating_sub(base);
             check(
-                extra.abs_diff(expected) <= TOLERANCE,
-                format!(
-                    "{label}: {} over idle, expected {}",
-                    mib(extra),
-                    mib(expected)
-                ),
+                extra.abs_diff(SIZE) <= TOLERANCE,
+                format!("{label}: {} over idle, expected {}", mib(extra), mib(SIZE)),
                 &mut failures,
             );
         }
 
-        // Running time: the busy helper keeps an engine busy, the idle one none.
-        let mut map = ProcessMap::new();
-        let mut cpu = AppCpuCollector::new()?;
-        let mut gpu = AppGpuCollector::new(&gpus);
-        let mut privileged = rwpi_data::service::source::privileged_for_tests()?;
-        let first = cpu.sample(None, &mut map, privileged.as_mut())?;
-        gpu.sample(&first);
-        let started = Instant::now();
-        std::thread::sleep(Duration::from_secs(1));
-        let second = cpu.sample(None, &mut map, privileged.as_mut())?;
-        let apps = gpu.sample(&second).context("GPU use per process")?;
-        let share = |h: &Helper| {
-            second
-                .processes
-                .iter()
-                .find(|p| p.pid == h.pid)
-                .map(|p| ProcessId {
-                    pid: p.pid,
-                    create_time: p.create_time,
-                })
-                .and_then(|id| apps.processes.get(&id))
-                .and_then(|u| apps.busiest(u))
-                .map_or(0., |(_, share)| share)
-        };
         println!(
             "running time over {:.1} s (busiest engine's share):",
-            started.elapsed().as_secs_f64()
+            apps.interval.as_secs_f64()
         );
         check(
-            share(&busy) >= BUSY_SHARE,
-            format!("busy helper: {:.1}%", share(&busy) * 100.),
+            busy_share >= BUSY_SHARE,
+            format!("busy helper: {:.1}%", busy_share * 100.),
             &mut failures,
         );
         check(
-            share(&idle) <= IDLE_SHARE,
-            format!("idle helper: {:.1}%", share(&idle) * 100.),
+            idle_share <= IDLE_SHARE,
+            format!("idle helper: {:.1}%", idle_share * 100.),
             &mut failures,
         );
 
         if privileged.elevated() {
             check_split(
                 privileged.as_mut(),
-                &gpus[0],
+                gpu,
                 &idle,
                 &private,
                 &creator,

@@ -881,51 +881,50 @@ mod imp {
             image_bytes.push(image);
         }
 
-        // The same checks on a full scan and on the next one, which reuses the
-        // classification of every process found unchanged; the helpers are idle
-        // (blocked reading stdin), so all of theirs must be reused.
-        let mut collector = WorkingSetCollector::new()?;
-        let mut map = ProcessMap::new();
-        let mut failures = 0;
-        for (pass, reusing) in [
-            ("full scan", false),
-            ("scan reusing unchanged processes", true),
-        ] {
-            let scan = collector.scan(&mut map)?;
-            let attribution = attribute(&scan, map.apps());
-            println!(
-                "\n== {pass}: scanned {} processes ({} reused) in {:.1} s; data size {}; \
-                 exact share counts: {}",
-                scan.processes.len(),
-                attribution.reused_processes,
-                scan.duration.as_secs_f64(),
-                Mib(SIZE as f64),
-                scan.share_counts_exact
-            );
-            let helpers = pids
-                .iter()
-                .flatten()
-                .flatten()
-                .map(|&pid| app_of(&attribution, pid))
-                .collect::<Result<Vec<_>>>()?;
-            let processes: Vec<_> = helpers.iter().flat_map(|app| &app.processes).collect();
-            let reused = processes
-                .iter()
-                .filter(|&&&i| scan.processes[i].reused)
-                .count();
-            let expected = if reusing { processes.len() } else { 0 };
-            let ok = reused == expected;
-            if !ok {
-                failures += 1;
+        // "ready" means the allocations are resident. Windows can still fault
+        // pages into the last helpers' working sets after they block on stdin.
+        // Require a full scan followed by reuse of every helper before comparing
+        // the two readings. Never retry an attribution failure.
+        for attempt in 1..=3 {
+            let mut collector = WorkingSetCollector::new()?;
+            let mut map = ProcessMap::new();
+            let mut sample = |pass: &str| -> Result<_> {
+                let scan = collector.scan(&mut map)?;
+                let attribution = attribute(&scan, map.apps());
+                let mut helpers = std::collections::HashSet::new();
+                for &pid in pids.iter().flatten().flatten() {
+                    // Two launches can belong to the same application.
+                    helpers.extend(app_of(&attribution, pid)?.processes.iter().copied());
+                }
+                let reused = helpers
+                    .iter()
+                    .filter(|&&i| scan.processes[i].reused)
+                    .count();
+                println!(
+                    "\n== {pass}: scanned {} processes ({} reused) in {:.1} s; data size {}; \
+                     exact share counts: {}; helper processes reused: {reused} of {}",
+                    scan.processes.len(),
+                    attribution.reused_processes,
+                    scan.duration.as_secs_f64(),
+                    Mib(SIZE as f64),
+                    scan.share_counts_exact,
+                    helpers.len()
+                );
+                Ok((attribution, reused, helpers.len()))
+            };
+            let (full, reused, _) = sample("full scan")?;
+            ensure!(reused == 0, "full scan reused {reused} helpers");
+            let (next, reused, total) = sample("scan reusing unchanged processes")?;
+            if reused != total {
+                println!("attempt {attempt}: only {reused} of {total} helpers reused");
+                continue;
             }
-            println!(
-                "  {} helper processes reused: {reused} of {}, expected {expected}",
-                if ok { "ok  " } else { "FAIL" },
-                processes.len()
-            );
-            failures += check_scan(&attribution, &pids, &image_bytes)?;
+            println!("\nFull scan:");
+            let failures = check_scan(&full, &pids, &image_bytes)?;
+            println!("\nScan reusing unchanged processes:");
+            return Ok(failures + check_scan(&next, &pids, &image_bytes)?);
         }
-        Ok(failures)
+        bail!("no scan reused every helper in three attempts")
     }
 
     /// Compares what the loaded copies use beyond the idle ones with what each

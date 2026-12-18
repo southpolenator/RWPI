@@ -1205,7 +1205,10 @@ lists what the provider reports; `tests/gpu_usage.rs` checks all of this against
 helper processes with known GPU use (a private 128 MiB buffer, a 128 MiB texture
 created by one process and opened by another, a busy process): unelevated,
 Windows' counters (the shared texture in full for both) and running time;
-elevated, the split (the texture ½ and ½).
+elevated, the split (the texture ½ and ½). The test selects the adapter running
+the busy helper's copies and checks shared usage on integrated GPUs and dedicated
+usage on discrete GPUs. It clears the resources on the GPU because uploading
+initial data can leave extra staging buffers in the allocation trace.
 
 In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
 elevated with the refresh while Applications › GPU (last refresh) is shown, and
@@ -1595,8 +1598,10 @@ mapping it):
   the test binary copies itself, starts process trees that make known amounts of
   private memory, shared files, a shared PE image and shared sections resident, and
   compares a real scan against idle copies, twice: in a full scan and in the next
-  one, which must reuse every helper process (see below). Run it unelevated and as
-  administrator.
+  one, which must reuse every helper process (see below). The last helpers' working
+  sets can still change after they signal readiness. The test allows up to three
+  scan pairs to obtain full reuse, then checks attribution on both scans of that
+  pair. Run it unelevated and as administrator.
 
 - Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Unelevated, only the user's
   own processes open; elevated, `SeDebugPrivilege` is enabled. Unreadable processes
