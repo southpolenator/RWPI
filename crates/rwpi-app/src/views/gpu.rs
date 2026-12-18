@@ -900,6 +900,26 @@ mod tests {
     }
 
     #[test]
+    fn live_traces_leave_earlier_gpu_history_and_inactive_periods_blank() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut history = VramHistory::default();
+        for (s, pinned) in [(60, 10), (65, 20), (120, 30)] {
+            let totals = HashMap::from([(7, Vram { pinned, only: 75 })]);
+            history
+                .samples
+                .insert(at(s), (Duration::from_secs(10), totals));
+        }
+        let pinned = |s| history.at(7, at(s)).map(|v| v.pinned);
+        assert_eq!(pinned(59), None);
+        assert_eq!(pinned(60), Some(10));
+        assert_eq!(pinned(67), Some(20));
+        assert_eq!(pinned(119), None);
+        assert_eq!(pinned(120), Some(30));
+        assert_eq!(history.at(8, at(120)), None);
+    }
+
+    #[test]
     fn chart_leaves_gaps_for_future_stale_and_missing_traces() {
         let mut history = VramHistory::default();
         let start = Instant::now();

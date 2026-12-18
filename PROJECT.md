@@ -641,8 +641,8 @@ view and collector follows these rules (the current mechanism is described under
 - Deliberate exception: the Applications view takes one CPU reading when the app
   starts, hidden or not, as the start of the CPU page's "Since clear" period (see
   "CPU use over a period"); nothing more until a page needs data.
-- Deliberate exception, the user's choice: the RWPI service samples every
-  chart's source at Settings › Refresh › While RWPI is closed (normal, every 5 s,
+- The RWPI service samples regular chart counters at the speed chosen in
+  Settings › Refresh › While RWPI is closed (normal, every 5 s,
   plugged in; low, every 15 s, on battery; or off) while Windows runs, RWPI
   open or not: ~2.6 ms of CPU per reading, ~0.5 ms/s at 5 s, ~0.2 ms/s at
   15 s, and meanwhile keeps the trace session for Windows' energy estimates
@@ -1224,10 +1224,10 @@ usage on discrete GPUs. It clears the resources on the GPU because uploading
 initial data can leave extra staging buffers in the allocation trace.
 
 In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
-with elevated access while Applications › GPU (last refresh) is shown, while
-the GPU view is open on a machine with a discrete GPU, and with every memory
-scan when the machine has an integrated GPU or an NPU. These views share one
-snapshot. Applications › GPU then shows **Memory** (the fair share
+with elevated access while Applications › GPU (last refresh) is shown and
+with every memory scan when the machine has an integrated GPU or an NPU.
+The discrete GPU chart requests the same part while visible and releases
+its demand when hidden. Applications › GPU then shows **Memory** (the fair share
 of resident allocations across dedicated and shared memory) and
 **Allocated** (the fair share of all of them) instead of Windows' overlapping
 counters. Measured, release build: a snapshot takes ~0.45 s and 47–78 ms of CPU
@@ -1245,11 +1245,16 @@ mask. This uses the [WDDM 2+ supported segment set](https://learn.microsoft.com/
 It describes where the GPU can use the allocation. Eviction is still possible.
 
 Applications splits each measure among users. The GPU view keeps per-adapter
-totals from the same traces and overlays two lines on the dedicated/shared
+totals from live traces and overlays two lines on the dedicated/shared
 stack. Each chart point uses the most recent preceding trace for up to two
 refresh intervals (five seconds for a manual snapshot). The lines can overlap.
 In one RTX 4080 capture, all 382.5 MiB reported pinned was also part of the
 1,274.9 MiB restricted to VRAM. A pin alone doesn't establish that restriction.
+
+Keep these allocation traces on demand. With RWPI closed on the RTX 4080
+machine, tracing every five seconds raised the installed service's CPU use
+from 0.90 to 11.32 ms/s, above the 5 ms/s budget. Both measurements covered
+two minutes with regular chart sampling enabled at the same five-second interval.
 
 Cost, release build, one integrated GPU with 15 engines: listing ~2.8 ms, once;
 a reading of all engines, memory and sensors ~0.1 ms (median, 0.5 ms max); the
@@ -2364,7 +2369,7 @@ another build. The toolbar's
 indicator shows the service icon (green) when the data comes from the elevated service.
 
 **Chart history** (Settings › Refresh › While RWPI is closed;
-`service/history.rs`). The service samples what every chart is drawn from
+`service/history.rs`). The service samples the regular chart counters
 (CPU loads, RAM usage, network, disk, GPU, NPU, Bluetooth and power) from
 Windows' start, RWPI open or not, and keeps the last hour (`HistoryKeeper`, a
 provider worker), at one of two speeds: plugged in and on battery, each high

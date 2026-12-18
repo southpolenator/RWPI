@@ -489,6 +489,8 @@ mod imp {
             memory: read("RAM", c.memory.as_mut().map(MemoryCollector::usage)),
             network: read("network", c.network.as_mut().map(NetworkCollector::usage)),
             disk: read("disk", c.disk.as_mut().map(DiskCollector::usage)),
+            // Allocation traces exceed the idle CPU budget. Only the UI
+            // requests them, separately from these regular GPU counters.
             gpu: read("GPU", c.gpu.as_mut().map(GpuCollector::usage)),
             npu: read("NPU", c.npu.as_mut().map(NpuCollector::usage)),
             bluetooth: read(

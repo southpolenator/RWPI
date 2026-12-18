@@ -101,8 +101,13 @@ Windows reports as pinned in place right now. **VRAM-only** is resident
 memory the GPU can use only in VRAM. Windows can still evict it when
 unpinned. A pinned allocation can support shared memory once released from
 its pin. The two figures can overlap and are already included in
-**Dedicated**, so don't add them to the total. The lines follow the
-Applications refresh schedule and have gaps when no recent trace is available.
+**Dedicated**, so don't add them to the total.
+
+The GPU screen requests these two lines on the Applications refresh
+schedule. They can also use traces taken for the Applications tables.
+The service skips allocation traces while RWPI is closed, so **Pinned VRAM**
+and **VRAM-only** begin with the first live trace. **Dedicated** and
+**Shared** still show the service's earlier readings.
 
 To hide **Type** in both lists, turn off **Settings › Applications › Table ›
 Type column**. The icon beside the name stays visible. If you were sorting by
@@ -245,8 +250,8 @@ short-lived processes, GPU memory split). Without the service, or if it stops,
 the UI does that itself, as far as its own rights allow. After rebuilding (build both
 `rwpi-app` and `rwpi-service`), RWPI notices at startup that the installed service
 is another build and offers to update it (one click and the UAC prompt); Settings ›
-Service › Update does the same. The service also keeps the last hour of every
-chart, so the charts are not empty when RWPI starts; Settings › Refresh ›
+Service › Update does the same. The service also keeps the last hour of
+regular chart readings, so charts have history when RWPI starts. Settings › Refresh ›
 While RWPI is closed sets how often it samples them, plugged in (every 5 s by
 default) and on battery (every 15 s), or turns it off. See [PROJECT.md](PROJECT.md), "The RWPI service".
 
