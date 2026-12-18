@@ -14,9 +14,8 @@ use rwpi_data::model::memory::format_bytes;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    process_label, process_row, small_header, small_row, table_rows, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -86,20 +85,13 @@ impl TableSource for Source<'_> {
     }
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let memory = view.memory.as_ref()?;
     let source = Source {
         a: &memory.attribution,
         mode: view.mode,
     };
-    Some(table_rows(
-        &source,
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&source))
 }
 
 /// The columns; GPU and NPU memory only where it is counted, labelled `device`
@@ -225,7 +217,7 @@ pub(super) fn row(
         TableRow::Process { app, process } => {
             let p = a.processes.get(process)?;
             process_cells(
-                process_row(i, p.into(), Some(&a.apps.get(app)?.image)),
+                view.process_row(i, p.into(), a.apps.get(app)?.into()),
                 p,
                 view.mode,
                 view.device_memory.is_some(),

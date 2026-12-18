@@ -22,9 +22,8 @@ use rwpi_data::model::process_map::ProcessId;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
+    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -130,16 +129,9 @@ impl TableSource for Source<'_> {
     }
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let (cpu, network) = (view.cpu.as_ref()?, view.network.as_ref()?);
-    Some(table_rows(
-        &Source::new(cpu, network),
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&Source::new(cpu, network)))
 }
 
 /// The columns; traffic only where it is measured (elevated).
@@ -272,7 +264,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             let n = network.sum(&[instance(p)]);
             cells(row, &n, traffic, 6.)
         }

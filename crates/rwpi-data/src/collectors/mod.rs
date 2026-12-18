@@ -16,6 +16,7 @@ pub mod etw;
 mod exits;
 pub mod gpu;
 pub mod graphics;
+pub mod icon;
 pub(crate) mod identity;
 pub mod kernel;
 pub mod language;

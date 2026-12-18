@@ -18,9 +18,8 @@ use rwpi_data::model::cpu_period::format_period;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
+    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -88,16 +87,9 @@ impl TableSource for Source<'_> {
     }
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let cpu = view.cpu.as_ref()?;
-    Some(table_rows(
-        &Source { cpu },
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&Source { cpu }))
 }
 
 pub(super) fn columns() -> Vec<ColumnSpec> {
@@ -239,8 +231,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
-            // The name takes the process-count column too.
+            let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             cells(row, &p.usage, 6.)
         }
         TableRow::Exited { app } => {
@@ -310,6 +301,46 @@ fn thread_tooltip(p: &ProcessCpu, t: &ThreadCpu) -> String {
     ))
 }
 
+fn thread_rows<'a>(
+    threads: &'a [(&'a ProcessCpu, &'a ThreadCpu)],
+) -> impl Iterator<Item = gpui::Stateful<Div>> + 'a {
+    threads.iter().enumerate().map(|(n, (p, t))| {
+        div()
+            .id(("thread", n))
+            .tooltip(tooltip::text(thread_tooltip(p, t)))
+            .child(small_row(
+                format!("{} · {}", thread_label(t), t.tid),
+                [
+                    format_share(t.total()),
+                    format_share(t.kernel),
+                    format_rate(t.context_switches),
+                ],
+            ))
+    })
+}
+
+pub(super) fn process_threads(process: &ProcessCpu) -> Div {
+    let threads = process
+        .threads
+        .iter()
+        .take(INSPECTED_THREADS)
+        .map(|t| (process, t))
+        .collect::<Vec<_>>();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(heading(tr::busiest_threads()))
+        .child(small_header(
+            tr::thread_tid(),
+            ["CPU", tr::kernel(), tr::switch_s()],
+        ))
+        .children(thread_rows(&threads))
+        .when(threads.is_empty(), |d| {
+            d.child(muted(tr::no_active_threads()))
+        })
+}
+
 pub(super) fn detail(
     view: &ApplicationsView,
     key: &str,
@@ -347,19 +378,7 @@ pub(super) fn detail(
     let unresolved = threads
         .iter()
         .any(|(_, t)| t.name.is_none() && t.start.is_none());
-    let thread_rows = threads.iter().enumerate().map(|(n, (p, t))| {
-        div()
-            .id(("thread", n))
-            .tooltip(tooltip::text(thread_tooltip(p, t)))
-            .child(small_row(
-                format!("{} · {}", thread_label(t), t.tid),
-                [
-                    format_share(t.total()),
-                    format_share(t.kernel),
-                    format_rate(t.context_switches),
-                ],
-            ))
-    });
+    let thread_rows = thread_rows(&threads);
 
     let kernel_part = usage
         .kernel_part()

@@ -22,9 +22,9 @@ use rwpi_data::model::memory::format_bytes;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, Period, PeriodView, ProcessIdentity, RowCells,
-    Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
+    ColumnSpec, Part, Period, PeriodView, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -48,6 +48,8 @@ impl<'a> From<&'a AppTotals> for AppIdentity<'a> {
             key: &app.key,
             kind: app.kind,
             name: &app.name,
+            path: app.path.as_deref(),
+            image: &app.image,
             processes: &app.processes,
             exited: app.ended(),
         }
@@ -58,6 +60,8 @@ impl<'a> From<&'a ProcessTotals> for ProcessIdentity<'a> {
     fn from(p: &'a ProcessTotals) -> Self {
         Self {
             pid: p.pid,
+            parent_pid: p.parent_pid,
+            create_time: p.create_time,
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
@@ -119,17 +123,10 @@ fn period(view: &ApplicationsView) -> Option<&CpuPeriod> {
     view.period_data.as_ref().map(|p| &p.cpu)
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
-    Some(table_rows(
-        &Source {
-            period: period(view)?,
-        },
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
+    Some(view.table_rows(&Source {
+        period: period(view)?,
+    }))
 }
 
 pub(super) fn columns() -> Vec<ColumnSpec> {
@@ -308,7 +305,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), period.apps.get(app)?.into());
             cells(
                 row,
                 period,

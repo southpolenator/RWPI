@@ -53,6 +53,7 @@ crates/
       bluetooth.rs        radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
       energy.rs           meters_present(), batteries(), PowerCollector – PDH Energy Meter and Thermal Zone counters, battery IOCTLs; EnergyEstimator – Windows' energy estimates through Privileged (see "Power data sources")
       identity.rs         process identity: image path, description, services, window titles, command line
+      icon.rs             application icons from local executables for process rows
       working_set.rs      WorkingSetCollector – page-level working-set scan of all processes
       cpu.rs              CpuCollector (PDH), cpu_info (see "CPU data sources")
       pdh.rs              shared PDH query helpers
@@ -109,7 +110,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
@@ -291,7 +292,7 @@ catalog. Check long headings, tooltips and controls in the app too.
 - The toolbar's look is the user's (Settings › Appearance › Toolbar and Live usage on tabs,
   `components::toolbar::Layout`), so it can take less room: **position** top
   (default), left, right or bottom; **buttons** icon + text,
-  icon + short text (default, `Area::short_label`, e.g. "Net" and "Apps" in
+  icon + short text (default, `Area::short_label`, e.g. "Net", "Apps" and "Procs" in
   English or the full "Мрежа" in Serbian when an abbreviation saves no characters),
   text under the icon, or icon only (the shortened names in the tab's tooltip;
   the administrator indicator follows); **usage** (the live figure) on the same
@@ -412,12 +413,47 @@ catalog. Check long headings, tooltips and controls in the app too.
   `components::scrollbar::scroll_y` (one `ScrollState` per scroll area, kept in the
   view) to get a draggable overlay scrollbar. Tables use gpui-component's
   `DataTable`, all set up by `components::table` so they look and sort alike:
-  no borders or stripes, the first column frozen, small muted header labels
+  no borders or stripes, the first column frozen (also Type when shown), small muted header labels
   (the sorted one in the text colour with ▾ or ▴), one column taking the width
   the others leave; a click on a header sorts by it (amounts largest first,
   text A to Z), again reverses. Applications has its own delegate
   (`views/applications/table.rs`: expandable rows, bars); the RAM pages'
   lists are a `ListTable` with a `ListColumn` per page.
+- **Applications and Processes** use one `ApplicationsView`. The default
+  Applications / Processes control sits before the resource tabs and becomes
+  a menu in narrow windows. Settings › Applications › Navigation › Processes can
+  move it to two toolbar entries (`processes_tab = on`). Both open the same
+  resource page. The grouping also survives an elevated restart.
+  Switching lists swaps their filters, input and per-page sorts. Application
+  keys and process instances (PID plus creation time) keep separate selections.
+  An explicit jump from an expanded child to its process or from a process
+  to its owner reveals that row and clears filters if it was hidden.
+  `applications/processes.rs` sorts the page's processes across groups,
+  including singletons and individual exits. Name search matches either the
+  application or the executable. A numeric query selects an exact PID.
+  The PID column replaces the process count. Details reuse the page's values
+  and the CPU sample's thread information. Grouping changes no demands.
+  In both lists the sortable Type column follows the name. Settings ›
+  Applications › Table › Type column (`applications_type_column = on` by
+  default) controls both lists. When hidden, a Type sort displays rows in
+  name order while preserving the user's sort choice. Sorting by type
+  keeps children under their application in PID order. Application and
+  process rows share the owning application's executable icon. They request
+  it as they enter view. GPUI runs extraction on its background executor
+  and caches hits and misses by path. The kind tile occupies the same space
+  beside the name while the icon loads or if it is unavailable.
+  In five instrumented release launches on Windows (Processes, CPU page, 16 rows,
+  fresh GPUI caches, OS caches left intact), 8–11 file lookups per launch
+  took 5.4–7.7 ms of summed extraction time. Across 45 calls the median was
+  0.51 ms and the 95th percentile 1.94 ms. The last worker finished
+  9.5–15.0 ms after the first request. These measurements exclude image
+  rendering. Scrolling to the bottom and back gave 92 distinct lookups
+  (39 hits) and no repeat work on the return trip. With a test delay of
+  four seconds the table accepted selection before any file icon arrived.
+  Details show the parent PID. The context menu resolves the application key
+  and parent instance against the displayed sample before any refresh can
+  reorder rows. A parent's lifetime must include the child's creation time.
+  Service protocol 11 carries the parent PID in memory scan results.
 - **Applications layout**:
   one framed panel. A header with the page tabs (a menu for those that do not
   fit, shown only then) and, at their end, a chip with the schedule (and "On
@@ -445,14 +481,16 @@ catalog. Check long headings, tooltips and controls in the app too.
   1100 px the options are button groups, below that buttons opening a menu each
   (`choice`), below 700 px the filter is narrower and the chip and refresh time
   short (in full in the chip's tooltip).
-  The table (`AppsTable`, a `TableDelegate`) has the Name column frozen on the
-  left, taking the width the others leave (at least 220 px; a narrower table
-  scrolls sideways under it); its header sorts as before (`Sort::clicked`).
+  The table (`AppsTable`, a `TableDelegate`) freezes the name and the optional
+  64 px Type column on the left. The name fills the remaining space, normally at
+  least 220 px. In a narrow table it can shrink to leave room for the
+  process count or PID.
   Each page still builds a whole row (`RowCells`): the table asks for a row as
   it lays it out, so only rows in view are built, and takes its cells one by one.
 - **Summary's table** (last refresh): a totals row frozen under the header
   ("All applications", or "N listed applications" with a filter) adds up
-  what the listed applications use (`summary::Totals`): RAM as what they hold
+  what the listed applications or individual processes use (`summary::Totals`).
+  Expanded children contribute only through their parent. RAM is what they hold
   with shared pages split fairly, since "freed if closed" does not add up (a
   page two applications share is freed by neither alone); GPU as the busiest
   engine of all their work together; the rest as sums. Each figure is shaded

@@ -22,9 +22,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, exited_row, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells,
-    Rows, ShowPage, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells, Rows, ShowPage, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -258,7 +258,7 @@ fn traffic_data(view: &ApplicationsView) -> Option<&AppsNetwork> {
     view.network.as_deref().filter(|n| n.traffic)
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let source = Source {
         cpu: view.cpu.as_ref()?,
         memory: view.memory.as_ref(),
@@ -268,14 +268,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         npu: view.npu.as_deref(),
         energy: view.energy.as_deref(),
     };
-    Some(table_rows(
-        &source,
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&source))
 }
 
 /// The columns; network only where traffic per process is measured (elevated),
@@ -410,7 +403,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             let ram = Fig {
                 text: process_ram(memory, p, units),
                 amount: process_freed(memory, p).map(|b| b as f64),
@@ -523,23 +516,33 @@ pub(super) struct Totals {
     power: Option<Span>,
 }
 
-/// The totals of the applications in `rows`.
+/// Include either the grouped totals or individual instances, never both.
+fn contributors<'a>(
+    cpu: &'a AppsCpu,
+    rows: &'a [TableRow],
+    processes: bool,
+) -> impl Iterator<Item = (&'a [usize], &'a CpuUse, Option<&'a AppCpu>)> {
+    rows.iter().filter_map(move |row| match row {
+        TableRow::App(i) if !processes => {
+            let app = cpu.apps.get(*i)?;
+            Some((app.processes.as_slice(), &app.usage, Some(app)))
+        }
+        TableRow::Process { process, .. } if processes => Some((
+            std::slice::from_ref(process),
+            &cpu.processes.get(*process)?.usage,
+            None,
+        )),
+        _ => None,
+    })
+}
+
 pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Totals> {
     let source = source(view)?;
     let cpu = source.cpu;
-    let apps: Vec<&AppCpu> = rows
-        .iter()
-        .filter_map(|row| match *row {
-            TableRow::App(i) => cpu.apps.get(i),
-            _ => None,
-        })
-        .collect();
-    let all: Vec<usize> = apps
-        .iter()
-        .flat_map(|a| a.processes.iter().copied())
-        .collect();
+    let all = contributors(cpu, rows, view.processes)
+        .flat_map(|(ids, _, _)| ids.iter().copied())
+        .collect::<Vec<_>>();
     let mut t = Totals {
-        applications: apps.len(),
         processes: all.len(),
         ram: view.memory.as_ref().map(|_| (Span::default(), 0)),
         network: source.network.map(|_| Span::default()),
@@ -550,36 +553,38 @@ pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Total
         power: view.elevated.then(Span::default),
         ..Totals::default()
     };
-    for app in &apps {
-        if let Some((span, fair)) = &mut t.ram {
-            if let Some(a) = view
-                .memory
-                .as_ref()
-                .filter(|_| !app.exited)
-                .and_then(|m| m.app(&app.key))
-            {
-                span.add(a.freed_if_closed() as f64);
-                *fair += a.total(SharedMode::Fair);
+    for (ids, usage, app) in contributors(cpu, rows, view.processes) {
+        t.applications += usize::from(app.is_some());
+        if let (Some((span, fair)), Some(memory)) = (&mut t.ram, &view.memory) {
+            if let Some(app) = app {
+                if let Some(a) = memory.app(&app.key).filter(|_| !app.exited) {
+                    span.add(a.freed_if_closed() as f64);
+                    *fair += a.total(SharedMode::Fair);
+                }
+            } else {
+                let process = &cpu.processes[ids[0]];
+                if let Some(p) = memory
+                    .process(instance(process))
+                    .filter(|_| process.exit.is_none())
+                {
+                    span.add(p.freed_if_ended() as f64);
+                    *fair += p.usage.total(SharedMode::Fair);
+                }
             }
         }
-        t.cpu.add(app.usage.total());
+        t.cpu.add(usage.total());
         if let Some(span) = &mut t.network {
-            span.add(source.traffic(&app.processes));
+            span.add(source.traffic(ids));
         }
-        t.io.add(super::disk::io_rate(
-            cpu,
-            source.disk,
-            &app.usage,
-            &app.processes,
-        ));
+        t.io.add(super::disk::io_rate(cpu, source.disk, usage, ids));
         if let Some((span, _)) = &mut t.gpu {
-            span.add(source.gpu_share(&app.processes));
+            span.add(source.gpu_share(ids));
         }
         if let (Some(span), Some(n)) = (&mut t.npu, source.npu) {
-            span.add(n.share(source.npu_busy(&app.processes)));
+            span.add(n.share(source.npu_busy(ids)));
         }
         if let Some(span) = &mut t.power {
-            span.add(power_of(cpu, source.energy, &app.processes).unwrap_or(0.));
+            span.add(power_of(cpu, source.energy, ids).unwrap_or(0.));
         }
     }
     Some(t)
@@ -592,15 +597,23 @@ pub(super) fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
     let cpu = view.cpu.as_ref()?;
     let units = Units::of(view, cpu);
     let total = |text: String| super::total_cell(text);
-    let row = RowCells::new()
-        .child(super::total_name_cell(
-            if view.filter.is_none() && view.query.trim().is_empty() {
-                tr::all_applications().to_string()
-            } else {
-                tr::listed_applications(t.applications)
-            },
-        ))
-        .child(total(t.processes.to_string()))
+    let name = super::total_name_cell(if view.processes {
+        if t.processes == 1 {
+            tr::one_process().to_string()
+        } else {
+            tr::process_count(t.processes)
+        }
+    } else if view.list.filter.is_none() && view.list.query.trim().is_empty() {
+        tr::all_applications().to_string()
+    } else {
+        tr::listed_applications(t.applications)
+    });
+    let count = total(if view.processes {
+        String::new()
+    } else {
+        t.processes.to_string()
+    });
+    let row = RowCells::new(name, None, count)
         .child(match t.ram {
             Some((_, fair)) => total(units.ram(fair))
                 .id("total-ram")
@@ -925,6 +938,26 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn summary_counts_each_visible_process_once() {
+        let cpu = AppsCpu {
+            processes: vec![ProcessCpu::default(), ProcessCpu::default()],
+            apps: vec![AppCpu {
+                processes: vec![0, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rows = [TableRow::App(0), TableRow::Process { app: 0, process: 1 }];
+        let listed = |flat| {
+            contributors(&cpu, &rows, flat)
+                .flat_map(|(ids, _, _)| ids.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(false), [0, 1]);
+        assert_eq!(listed(true), [1]);
+    }
 
     /// The detail panel has a line for every page the machine has, with the
     /// table's figure, "–" where it is not measured, and the link to the page.

@@ -20,9 +20,9 @@ use rwpi_data::model::process_map::ProcessId;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, notice, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    exited_row, notice, process_label, small_header, small_row, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, muted};
 use crate::theme;
@@ -124,7 +124,7 @@ fn data(view: &ApplicationsView) -> Option<(&AppsCpu, &AppsEnergy)> {
     Some((view.cpu.as_deref()?, view.energy.as_deref()?))
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let (cpu, energy) = data(view)?;
     let source = Source {
         cpu,
@@ -137,14 +137,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
             .map(|i| power_of(cpu, energy, &[i]))
             .collect(),
     };
-    Some(table_rows(
-        &source,
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&source))
 }
 
 /// The columns; NPU only on a machine with one.
@@ -249,7 +242,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             cells(row, npu, power_of(cpu, energy, &[process]), 6.)
         }
         TableRow::Exited { app } => {

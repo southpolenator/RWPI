@@ -248,6 +248,7 @@ impl ThreadCpu {
 )]
 pub struct ProcessCpu {
     pub pid: u32,
+    pub parent_pid: u32,
     pub create_time: u64,
     pub name: String,
     /// What the process does in its application; see [`crate::model::roles`].
@@ -453,6 +454,7 @@ pub fn app_cpu(
         };
         processes.push(ProcessCpu {
             pid: e.info.pid,
+            parent_pid: e.info.parent_pid,
             create_time: e.info.create_time,
             name: e.info.name.clone(),
             role: roles.next().flatten(),
@@ -515,6 +517,7 @@ pub fn app_cpu(
         });
         processes.push(ProcessCpu {
             pid: p.info.pid,
+            parent_pid: p.info.parent_pid,
             create_time: p.info.create_time,
             name: p.info.name.clone(),
             role,

@@ -12,7 +12,6 @@ pub mod npu;
 pub mod overview;
 pub mod pools;
 pub mod power;
-pub mod processes;
 pub mod service_update;
 pub mod settings;
 

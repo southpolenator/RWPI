@@ -101,19 +101,21 @@ enum Group {
     Usage,
     Speeds,
     AppsRefresh,
+    Navigation,
     Table,
     Counting,
     Scan,
 }
 
 impl Group {
-    const ALL: [Group; 9] = [
+    const ALL: [Group; 10] = [
         Group::Language,
         Group::Theme,
         Group::Toolbar,
         Group::Usage,
         Group::Speeds,
         Group::AppsRefresh,
+        Group::Navigation,
         Group::Table,
         Group::Counting,
         Group::Scan,
@@ -142,7 +144,9 @@ impl Group {
                 s.refresh = d.refresh;
                 s.on_battery = d.on_battery;
             }
+            Group::Navigation => s.processes_tab = d.processes_tab,
             Group::Table => {
+                s.type_column = d.type_column;
                 s.totals = d.totals;
                 s.shading = d.shading;
                 s.uncertainty_marks = d.uncertainty_marks;
@@ -447,6 +451,7 @@ impl SettingsDialog {
             ],
             Tab::Refresh => vec![self.speeds_group(cx), self.background_group(cx)],
             Tab::Applications => vec![
+                self.navigation_group(cx),
                 self.apps_refresh_group(cx),
                 self.table_group(cx),
                 self.counting_group(cx),
@@ -755,6 +760,30 @@ impl SettingsDialog {
         )
     }
 
+    fn navigation_group(&self, cx: &mut Context<Self>) -> Div {
+        group(
+            tr::navigation(),
+            None,
+            self.reset_link(Group::Navigation, cx),
+            body().child(row(
+                tr::processes(),
+                None,
+                choice::buttons(
+                    "processes-tab",
+                    [
+                        (Switch::Off, tr::inside_applications()),
+                        (Switch::On, tr::separate_toolbar_tab()),
+                    ],
+                    cx.global::<Settings>().processes_tab,
+                    cx,
+                    |this: &mut Self, placement, cx| {
+                        this.update(cx, |s| s.processes_tab = placement)
+                    },
+                ),
+            )),
+        )
+    }
+
     fn table_group(&self, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>().clone();
         let marks = settings.uncertainty_marks;
@@ -802,6 +831,18 @@ impl SettingsDialog {
             None,
             self.reset_link(Group::Table, cx),
             body()
+                .child(row(
+                    tr::type_column(),
+                    Some(tr::type_column_tip()),
+                    choice::switch(
+                        "applications-type-column",
+                        settings.type_column.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| {
+                            this.update(cx, |s| s.type_column = on_off(on))
+                        },
+                    ),
+                ))
                 .child(row(
                     tr::totals_row(),
                     Some(tr::totals_tip()),
@@ -1664,6 +1705,8 @@ mod tests {
             figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
             language: tr::Language::parse("en-US"),
+            processes_tab: Switch::On,
+            type_column: Switch::Off,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: None,

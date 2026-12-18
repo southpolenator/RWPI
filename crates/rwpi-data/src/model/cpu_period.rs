@@ -71,6 +71,7 @@ impl CpuTotals {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcessTotals {
     pub pid: u32,
+    pub parent_pid: u32,
     pub create_time: u64,
     pub name: String,
     pub role: Option<String>,
@@ -147,6 +148,7 @@ impl CpuPeriod {
                 totals.processes.push(processes.len());
                 processes.push(ProcessTotals {
                     pid: p.pid,
+                    parent_pid: p.parent_pid,
                     create_time: p.create_time,
                     name: p.name.clone(),
                     role: p.role.clone(),

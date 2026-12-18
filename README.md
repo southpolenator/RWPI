@@ -57,6 +57,41 @@ compiler after the update, check `rustup show` for an override. You can select
 the updated toolchain for just this command with
 `cargo +stable run --release --locked -p rwpi-app`.
 
+### Inspect individual processes
+
+Open **Apps** and choose **Processes** beside the resource tabs. This lists
+individual processes across applications. Search for an executable or application
+name, or enter a complete PID. Click a column to sort or a process to see its
+details, including the parent PID. On CPU, choose **Last refresh** to inspect
+its busiest threads.
+
+In both **Applications** and **Processes**, the first column shows the name
+with the application's EXE icon. RWPI shows the category icon while the EXE
+icon loads in the background or if it is unavailable. The next column,
+**Type**, shows the category icon. Hover over it to see the category or
+click the heading to sort by type. Both columns stay visible as you scroll
+sideways.
+
+To hide **Type** in both lists, turn off **Settings › Applications › Table ›
+Type column**. The icon beside the name stays visible. If you were sorting by
+type, the list switches to name order until you show the column again or
+choose another sort.
+
+Right-click a process for **Go to Application** and **Go to parent process**.
+The parent action is available when the current sample or period includes the
+parent that started the process.
+
+In **Applications**, expand a group and click a child to open it in **Processes**.
+Click the application name in the process details to go back. A direct jump
+clears filters in the destination if they hide the requested row.
+
+To put **Processes** on the main toolbar, open **Settings › Applications › Navigation**
+and choose **Separate toolbar tab**. With short labels, the tabs read **Apps**
+and **Procs**. Choose **Inside Applications** to move Processes back.
+The change takes effect immediately. Both layouts share the resource page,
+refresh schedule and period. Each list remembers its own filters, sorting and
+selection while RWPI is open.
+
 ### Choose a language
 
 RWPI follows your Windows display language preferences and falls back to

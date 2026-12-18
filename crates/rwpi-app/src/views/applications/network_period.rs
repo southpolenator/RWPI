@@ -15,9 +15,9 @@ use super::summary_period::traffic_of;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, notice, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort,
-    TableRow, TableSource, DETAIL_PROCESSES,
+    exited_row, notice, process_label, small_header, small_row, AppIdentity, ApplicationsView,
+    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
+    DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -103,16 +103,9 @@ fn data(view: &ApplicationsView) -> Option<(&CpuPeriod, &NetworkPeriod)> {
     Some((&p.cpu, p.network.as_ref()?))
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let (period, network) = data(view)?;
-    Some(table_rows(
-        &Source::new(period, network),
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&Source::new(period, network)))
 }
 
 pub(super) fn columns() -> Vec<ColumnSpec> {
@@ -200,7 +193,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), period.apps.get(app)?.into());
             cells(row, traffic_of(period, network, &[process]), network, 6.)
         }
         TableRow::Exited { app } => {

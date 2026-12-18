@@ -42,6 +42,8 @@ const METER_COLOR_KEY: &str = "toolbar_meter_color";
 const OUTLINE_KEY: &str = "toolbar_figure_outline";
 const LANGUAGE_KEY: &str = "language";
 const THEME_KEY: &str = "theme";
+const PROCESSES_TAB_KEY: &str = "processes_tab";
+const TYPE_COLUMN_KEY: &str = "applications_type_column";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
 const DETAIL_KEY: &str = "applications_detail_percent";
@@ -548,8 +550,12 @@ pub struct Settings {
     pub figure_outline: FigureOutline,
     pub theme: ThemeChoice,
     pub language: tr::Language,
+    /// Show the Type column in Applications and Processes.
+    pub type_column: Switch,
     /// Applications › Summary's totals row.
     pub totals: Switch,
+    /// Show Processes on the toolbar instead of inside Applications.
+    pub processes_tab: Switch,
     /// Applications › Summary's figures shaded by their share of the column's largest.
     pub shading: Switch,
     /// The Applications detail panel's width as a share of the page's, as
@@ -586,6 +592,8 @@ impl Default for Settings {
             figure_outline: FigureOutline::Off,
             theme: ThemeChoice::System,
             language: tr::Language::default(),
+            processes_tab: Switch::Off,
+            type_column: Switch::On,
             totals: Switch::Off,
             shading: Switch::On,
             detail_share: None,
@@ -673,6 +681,8 @@ impl Settings {
                 (OUTLINE_KEY, _) => parse_into(&mut settings.figure_outline, value),
                 (LANGUAGE_KEY, _) => settings.language = tr::Language::parse(value),
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
+                (PROCESSES_TAB_KEY, _) => parse_into(&mut settings.processes_tab, value),
+                (TYPE_COLUMN_KEY, _) => parse_into(&mut settings.type_column, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
                 (DETAIL_KEY, Some(percent)) if percent > 0. && percent < 100. => {
@@ -714,6 +724,8 @@ impl Settings {
              {OUTLINE_KEY} = {}\n\
              {LANGUAGE_KEY} = {}\n\
              {THEME_KEY} = {}\n\
+             {PROCESSES_TAB_KEY} = {}\n\
+             {TYPE_COLUMN_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
              {SHADING_KEY} = {}\n\
              {DETAIL_KEY} = {}\n",
@@ -745,6 +757,8 @@ impl Settings {
             self.figure_outline.key(),
             self.language.key(),
             self.theme.key(),
+            self.processes_tab.key(),
+            self.type_column.key(),
             self.totals.key(),
             self.shading.key(),
             self.detail_share
@@ -802,6 +816,8 @@ mod tests {
             figure_outline: FigureOutline::On,
             theme: ThemeChoice::Light,
             language: tr::Language::parse("sr-Cyrl-RS"),
+            processes_tab: Switch::On,
+            type_column: Switch::Off,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: Some(0.375),

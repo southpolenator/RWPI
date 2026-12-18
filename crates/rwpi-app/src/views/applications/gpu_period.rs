@@ -19,9 +19,9 @@ use super::gpu::COL_GPU;
 use super::summary_period::instance;
 use super::Note;
 use super::{
-    app_header, big_number, big_numbers, cell, exited_row, process_label, process_row,
-    small_header, small_row, table_rows, AppIdentity, ApplicationsView, Column, ColumnSpec,
-    ProcessIdentity, RowCells, Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, big_number, big_numbers, cell, exited_row, process_label, small_header, small_row,
+    AppIdentity, ApplicationsView, Column, ColumnSpec, ProcessIdentity, RowCells, Rows, TableRow,
+    TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -101,7 +101,7 @@ impl TableSource for Source<'_> {
     }
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let (period, gpu) = data(view)?;
     let source = Source {
         period,
@@ -114,14 +114,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
             .map(|i| busiest_time(&busy_of(period, gpu, &[i])))
             .collect(),
     };
-    Some(table_rows(
-        &source,
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&source))
 }
 
 pub(super) fn columns() -> Vec<ColumnSpec> {
@@ -180,7 +173,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), period.apps.get(app)?.into());
             cells(view, row, period, &busy_of(period, gpu, &[process]))
         }
         TableRow::Exited { app } => {

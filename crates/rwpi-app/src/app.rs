@@ -36,7 +36,7 @@ use crate::{
     settings::{Settings, ToolbarPosition},
     theme,
     views::{
-        applications::{ApplicationsView, Page, RestartElevated, ShowPage},
+        applications::{ApplicationsView, GroupingChanged, Page, RestartElevated, ShowPage},
         bluetooth::BluetoothView,
         cpu::CpuView,
         disk::DiskView,
@@ -122,7 +122,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
             // Before the window opens, so its first frame has the right colours.
             apply_theme(cx.window_appearance(), cx);
             DataProvider::init(cx);
-            let screen = restore.screen.as_deref().and_then(Screen::from_id);
+            let (screen, processes) = restored_screen(restore.screen.as_deref());
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
@@ -134,7 +134,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| RootView::new(screen, slot, window, cx));
+                    let view = cx.new(|cx| RootView::new(screen, processes, slot, window, cx));
                     // gpui-component's root hosts its pop-ups (menus, selects).
                     cx.new(|cx| Root::new(view, window, cx))
                 },
@@ -260,7 +260,7 @@ impl Area {
     }
 
     /// Compact toolbar label. Keep the full word when abbreviating saves no space.
-    fn short_label(self) -> &'static str {
+    fn short_label(self, grouping: Option<bool>) -> &'static str {
         match self {
             Area::Overview => tr::home(),
             Area::Cpu => "CPU",
@@ -271,6 +271,7 @@ impl Area {
             Area::Npu => "NPU",
             Area::Bluetooth => "BT",
             Area::Power => tr::power_short(),
+            Area::Applications if grouping == Some(true) => tr::processes_short(),
             Area::Applications => tr::applications_short(),
         }
     }
@@ -537,9 +538,20 @@ struct RootView {
     min_size: Rc<MinWindowSize>,
 }
 
+fn restored_screen(id: Option<&str>) -> (Option<Screen>, bool) {
+    let Some(id) = id else { return (None, false) };
+    let processes = id.strip_prefix("processes-");
+    let screen = Screen::from_id(processes.unwrap_or(id));
+    (
+        screen,
+        processes.is_some() && screen.and_then(Screen::applications_page).is_some(),
+    )
+}
+
 impl RootView {
     fn new(
         screen: Option<Screen>,
+        processes: bool,
         handoff: HandoffSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -617,6 +629,11 @@ impl RootView {
         })
         .detach();
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
+        if processes {
+            applications.update(cx, |view, cx| view.set_processes(true, cx));
+        }
+        cx.subscribe(&applications, |_, _, _: &GroupingChanged, cx| cx.notify())
+            .detach();
         cx.subscribe_in(
             &applications,
             window,
@@ -802,7 +819,15 @@ impl RootView {
                 width: bounds.size.width.into(),
                 height: bounds.size.height.into(),
             }),
-            screen: Some(self.screen.id().to_string()),
+            screen: Some(
+                if self.screen.area() == Area::Applications
+                    && self.applications.read(cx).processes()
+                {
+                    format!("processes-{}", self.screen.id())
+                } else {
+                    self.screen.id().to_string()
+                },
+            ),
             output_pipe: None,
         };
         let window_handle = window.window_handle();
@@ -1005,16 +1030,38 @@ impl RootView {
 
     /// Area tab; an area with several views (Applications) shows them in its
     /// page.
-    fn tab(&self, area: Area, layout: Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn tab(
+        &self,
+        area: Area,
+        grouping: Option<bool>,
+        layout: Layout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let processes = grouping == Some(true);
         let tab = AreaTab {
-            icon: area.icon(),
-            label: area.label(),
-            short_label: area.short_label(),
+            icon: if processes {
+                crate::assets::PROCESSES_ICON
+            } else {
+                area.icon()
+            },
+            label: if processes {
+                tr::processes()
+            } else {
+                area.label()
+            },
+            short_label: area.short_label(grouping),
             figure: self.figure(area, cx),
-            selected: self.screen.area() == area,
+            selected: self.screen.area() == area
+                && grouping.is_none_or(|mode| mode == self.applications.read(cx).processes()),
         };
-        area_tab(area.label(), layout, tab)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_area(area, cx)))
+        area_tab(tab.label, layout, tab)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(mode) = grouping {
+                    this.applications
+                        .update(cx, |view, cx| view.set_processes(mode, cx));
+                }
+                this.open_area(area, cx)
+            }))
             .into_any_element()
     }
 
@@ -1048,6 +1095,23 @@ impl RootView {
     }
 }
 
+/// Both toolbar entries open the same screen. Only the row grouping changes.
+fn toolbar_areas(present: Present, separate: bool) -> Vec<(Area, Option<bool>)> {
+    let mut tabs = Vec::with_capacity(Area::ALL.len() + 1);
+    for area in Area::ALL {
+        if !area.default_screen().shown(present) {
+            continue;
+        }
+        if area == Area::Applications && separate {
+            tabs.push((area, Some(false)));
+            tabs.push((area, Some(true)));
+        } else {
+            tabs.push((area, None));
+        }
+    }
+    tabs
+}
+
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let service = match DataProvider::global(cx).apps.read(cx).origin() {
@@ -1075,15 +1139,14 @@ impl Render for RootView {
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         let vertical = layout.vertical();
         // Keep the scroll origin at the left edge even for right-to-left tabs.
-        let mut areas = Area::ALL;
+        let mut areas = toolbar_areas(self.present, cx.global::<Settings>().processes_tab.is_on());
         if tr::rtl() && !vertical {
             areas.reverse();
         }
         let tabs = tab_list(layout, self.min_size.on_tabs(vertical)).children(
             areas
                 .into_iter()
-                .filter(|area| area.default_screen().shown(self.present))
-                .map(|area| self.tab(area, layout, cx)),
+                .map(|(area, mode)| self.tab(area, mode, layout, cx)),
         );
         // `MinWindowSize::on_toolbar` relies on this order of children.
         let bar = toolbar(layout)
@@ -1152,6 +1215,32 @@ mod tests {
             .filter(|s| s.shown(present))
             .collect();
         (areas, screens)
+    }
+
+    #[test]
+    fn processes_share_the_application_screen_in_both_toolbar_layouts() {
+        let present = Present {
+            gpu: false,
+            npu: false,
+            bluetooth: false,
+            power: false,
+        };
+        let combined = toolbar_areas(present, false);
+        let separate = toolbar_areas(present, true);
+        assert_eq!(combined.last(), Some(&(Area::Applications, None)));
+        assert_eq!(Area::Applications.short_label(None), "Apps");
+        assert_eq!(Area::Applications.short_label(Some(false)), "Apps");
+        assert_eq!(Area::Applications.short_label(Some(true)), "Procs");
+        assert_eq!(separate.len(), combined.len() + 1);
+        assert!(separate.ends_with(&[
+            (Area::Applications, Some(false)),
+            (Area::Applications, Some(true))
+        ]));
+        for &screen in Area::Applications.screens() {
+            assert_eq!(restored_screen(Some(screen.id())), (Some(screen), false));
+            let id = format!("processes-{}", screen.id());
+            assert_eq!(restored_screen(Some(&id)), (Some(screen), true));
+        }
     }
 
     #[test]

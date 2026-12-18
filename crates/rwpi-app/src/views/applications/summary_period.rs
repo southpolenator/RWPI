@@ -23,9 +23,9 @@ use super::summary::{
 };
 use super::Note;
 use super::{
-    app_header, cell, exited_row, process_label, process_row, small_header, small_row, table_rows,
-    AppIdentity, ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells,
-    Rows, Sort, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, cell, exited_row, process_label, small_header, small_row, AppIdentity,
+    ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells, Rows,
+    TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -198,7 +198,7 @@ fn network(view: &ApplicationsView) -> Option<&NetworkPeriod> {
     view.period_data.as_ref()?.network.as_ref()
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let source = Source {
         period: &view.period_data.as_ref()?.cpu,
         memory: view.memory.as_ref(),
@@ -207,14 +207,7 @@ pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) 
         gpu: gpu(view),
         npu: npu(view),
     };
-    Some(table_rows(
-        &source,
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&source))
 }
 
 /// Header of the average CPU: in cores the unit is named once.
@@ -327,7 +320,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = period.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&period.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), period.apps.get(app)?.into());
             cells(
                 row,
                 ram_of_process(memory, instance(p), p.exit.is_some(), units),

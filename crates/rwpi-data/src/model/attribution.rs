@@ -332,6 +332,7 @@ impl Noticeable {
 )]
 pub struct ProcessAttribution {
     pub pid: u32,
+    pub parent_pid: u32,
     /// With `pid`, identifies the process instance (PIDs are reused).
     pub create_time: u64,
     pub name: String,
@@ -1053,6 +1054,7 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
         apps[app].private_commit += p.private_commit;
         processes[i] = ProcessAttribution {
             pid: p.info.pid,
+            parent_pid: p.info.parent_pid,
             create_time: p.info.create_time,
             name: p.info.name.clone(),
             role: roles[i].take(),

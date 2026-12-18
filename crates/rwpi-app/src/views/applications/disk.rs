@@ -18,9 +18,8 @@ use rwpi_data::model::process_map::ProcessId;
 use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, process_row, small_header, small_row, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, Sort, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
+    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -152,16 +151,9 @@ impl TableSource for Source<'_> {
     }
 }
 
-pub(super) fn rows(view: &ApplicationsView, sort: Sort, selected: Option<&str>) -> Option<Rows> {
+pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     let cpu = view.cpu.as_ref()?;
-    Some(table_rows(
-        &Source::new(cpu, view.disk.as_deref()),
-        view.filter,
-        &view.query,
-        sort,
-        &view.expanded,
-        selected,
-    ))
+    Some(view.table_rows(&Source::new(cpu, view.disk.as_deref())))
 }
 
 pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
@@ -284,7 +276,7 @@ pub(super) fn row(
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
-            let row = process_row(i, p.into(), Some(&cpu.apps.get(app)?.image));
+            let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             cells(row, rates(&p.usage, &[process]), 6.)
         }
         TableRow::Exited { app } => {

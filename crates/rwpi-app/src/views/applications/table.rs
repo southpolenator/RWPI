@@ -1,33 +1,44 @@
-//! The applications table on gpui-component's `DataTable`: a frozen Name
-//! column, header and rows scrolling together sideways, only the rows in view
+//! Applications and Processes on gpui-component's `DataTable`: the name and
+//! optional type stay frozen as figures scroll sideways. Only rows in view are
 //! built. Each page still builds a whole row at once (`RowCells`); the table
 //! asks for a row when it lays it out and then takes its cells one by one.
 
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::*, rgb, AnyElement, App, Context, Div, ParentElement, SharedString, Stateful,
-    WeakEntity, Window,
+    div, prelude::*, rgb, AnyElement, App, Context, Div, FocusHandle, Focusable, ParentElement,
+    SharedString, Stateful, WeakEntity, Window,
 };
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::table::{Column as TableColumn, TableDelegate, TableState};
+use rwpi_data::model::apps::AppKind;
 
-use super::{ApplicationsView, Column, Sort, EXITED_OPACITY};
-use crate::{components::table, theme};
+use super::{ApplicationsView, Column, Selection, Sort, EXITED_OPACITY};
+use crate::{components::table, i18n as tr, theme};
 
 /// The cells of one row, in column order, and how the row looks.
 pub(super) struct RowCells {
-    cells: Vec<AnyElement>,
+    name: AnyElement,
+    kind: Option<AppKind>,
+    count_or_pid: AnyElement,
+    figures: Vec<AnyElement>,
     /// Exited processes are listed a while longer, dimmed.
     dim: bool,
-    /// The application a click on the row selects (or unselects).
-    select: Option<String>,
+    select: Option<Selection>,
     selected: bool,
 }
 
 impl RowCells {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(
+        name: impl IntoElement,
+        kind: Option<AppKind>,
+        count_or_pid: impl IntoElement,
+    ) -> Self {
         Self {
-            cells: Vec::new(),
+            name: name.into_any_element(),
+            kind,
+            count_or_pid: count_or_pid.into_any_element(),
+            figures: Vec::new(),
             dim: false,
             select: None,
             selected: false,
@@ -39,8 +50,12 @@ impl RowCells {
         self
     }
 
-    /// A click selects the application with `key`; `selected` says whether it is.
-    pub(super) fn selects(mut self, key: String, selected: bool) -> Self {
+    /// The detail panel uses the same figures regardless of which columns are visible.
+    pub(super) fn process_figures(self) -> impl Iterator<Item = AnyElement> {
+        self.figures.into_iter()
+    }
+
+    pub(super) fn selects(mut self, key: Selection, selected: bool) -> Self {
         self.select = Some(key);
         self.selected = selected;
         self
@@ -49,7 +64,7 @@ impl RowCells {
 
 impl ParentElement for RowCells {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.cells.extend(elements);
+        self.figures.extend(elements);
     }
 }
 
@@ -72,6 +87,7 @@ pub(super) struct TableCol {
 pub(super) struct AppsTable {
     view: WeakEntity<ApplicationsView>,
     rows: usize,
+    pub(super) menu_focus: Option<FocusHandle>,
     /// A totals row comes first, frozen under the header (Summary).
     totals: bool,
     columns: Vec<TableCol>,
@@ -88,6 +104,7 @@ impl AppsTable {
         Self {
             view,
             rows: 0,
+            menu_focus: None,
             totals: false,
             columns: Vec::new(),
             sort,
@@ -129,7 +146,8 @@ impl TableDelegate for AppsTable {
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
         let c = &self.columns[col_ix];
-        table::column(c.key.clone(), c.label, c.width, c.right, col_ix == 0)
+        let frozen = matches!(c.sort, Some(Column::Kind | Column::Name));
+        table::column(c.key.clone(), c.label, c.width, c.right, frozen)
     }
 
     fn render_th(
@@ -151,6 +169,43 @@ impl TableDelegate for AppsTable {
         })
     }
 
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(index) = row_ix.checked_sub(usize::from(self.totals)) else {
+            return menu;
+        };
+        // The table can refresh and reorder while the menu is open.
+        let Some((key, parent)) = self
+            .view
+            .upgrade()
+            .and_then(|v| v.read(cx).process_targets(index))
+        else {
+            return menu;
+        };
+        self.menu_focus = Some(menu.focus_handle(cx));
+        let owner_view = self.view.clone();
+        let parent_view = self.view.clone();
+        menu.item(
+            PopupMenuItem::new(tr::go_to_application()).on_click(move |_, _, cx| {
+                let _ = owner_view.update(cx, |v, cx| v.go_to(Selection::App(key.clone()), cx));
+            }),
+        )
+        .item(
+            PopupMenuItem::new(tr::go_to_parent_process())
+                .disabled(parent.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some(id) = parent {
+                        let _ = parent_view.update(cx, |v, cx| v.go_to(Selection::Process(id), cx));
+                    }
+                }),
+        )
+    }
+
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -165,20 +220,29 @@ impl TableDelegate for AppsTable {
         let row = self
             .view
             .update(cx, |view, cx| {
-                if totals {
+                let row = if totals {
                     view.totals_cells()
                 } else {
                     view.row_cells(row_ix - usize::from(self.totals), cx)
-                }
+                }?;
+                // Totals and grouped exits leave the Type cell blank when shown.
+                let kind = view.show_type.then(|| match row.kind {
+                    Some(kind) => view.kind_cell(row_ix, kind).into_any_element(),
+                    None => div().into_any_element(),
+                });
+                Some((row, kind))
             })
             .ok()
             .flatten();
-        let Some(row) = row else {
+        let Some((row, kind)) = row else {
             self.cells.remove(&row_ix);
             return tr;
         };
-        self.cells
-            .insert(row_ix, row.cells.into_iter().map(Some).collect());
+        let cells = std::iter::once(row.name)
+            .chain(kind)
+            .chain([row.count_or_pid])
+            .chain(row.figures);
+        self.cells.insert(row_ix, cells.map(Some).collect());
         let view = self.view.clone();
         tr.when(totals, |d| {
             d.bg(rgb(theme::chrome()))

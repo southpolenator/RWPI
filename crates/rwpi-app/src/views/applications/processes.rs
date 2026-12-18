@@ -1,0 +1,385 @@
+//! A flat projection of the same sample as the grouped Applications table.
+
+use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Div, EventEmitter};
+use rwpi_data::model::apps::AppKind;
+use rwpi_data::model::process_map::ProcessId;
+
+use super::{
+    cell, expanded_process_name, name_cell, process_tooltip, role_badge, table_rows, AppIdentity,
+    ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells, Rows, Selection,
+    Sort, TableRow, TableSource,
+};
+use crate::{
+    components::{
+        choice,
+        widgets::{heading, muted, panel},
+    },
+    i18n as tr, theme,
+};
+
+pub struct GroupingChanged;
+impl EventEmitter<GroupingChanged> for ApplicationsView {}
+
+impl ProcessIdentity<'_> {
+    fn id(&self) -> ProcessId {
+        ProcessId {
+            pid: self.pid,
+            create_time: self.create_time,
+        }
+    }
+}
+
+pub(super) fn process_rows(
+    source: &impl TableSource,
+    filter: Option<AppKind>,
+    query: &str,
+    sort: Sort,
+    selected: Option<ProcessId>,
+) -> Rows {
+    let query = query.trim().to_lowercase();
+    let pid = query.parse::<u32>().ok();
+    let mut indices = Vec::new();
+    let mut owner = None;
+    let mut selection = None;
+    for app in 0..source.app_count() {
+        let group = source.app(app);
+        if filter.is_some_and(|kind| kind != group.kind) {
+            continue;
+        }
+        let matches_group =
+            query.is_empty() || (pid.is_none() && group.name.to_lowercase().contains(&query));
+        for &index in group.processes {
+            let p = source.process(index);
+            let matches = match pid {
+                Some(id) => p.pid == id,
+                None => matches_group || p.name.to_lowercase().contains(&query),
+            };
+            if !matches {
+                continue;
+            }
+            if selected == Some(p.id()) {
+                owner = Some(group.key.to_string());
+                selection = Some(TableRow::Process {
+                    app,
+                    process: index,
+                });
+            }
+            indices.push((app, index));
+        }
+    }
+    // Unlike expanded children, all instances compete in a single sort, including
+    // workers that exited during the period. Never merge reused PIDs.
+    indices.sort_unstable_by(|&(app_a, a), &(app_b, b)| {
+        let (x, y) = (source.process(a), source.process(b));
+        let order = match sort.column {
+            Column::Kind => source.app(app_a).kind.cmp(&source.app(app_b).kind),
+            Column::Name => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
+            Column::Pid => x.pid.cmp(&y.pid),
+            col => source.compare_processes(a, b, col),
+        };
+        sort.apply(order).then_with(|| x.id().cmp(&y.id()))
+    });
+    Rows {
+        rows: indices
+            .into_iter()
+            .map(|(app, process)| TableRow::Process { app, process })
+            .collect(),
+        selected: owner,
+        focus: selection,
+    }
+}
+
+// A PID alone can name a different process by the time a sample is taken.
+// A period can even contain several instances with the same PID.
+fn parent_id<'a, T>(child: &ProcessIdentity<'_>, processes: &'a [T]) -> Option<ProcessId>
+where
+    ProcessIdentity<'a>: From<&'a T>,
+{
+    if child.parent_pid == 0 || child.parent_pid == child.pid {
+        return None;
+    }
+    processes
+        .iter()
+        .map(ProcessIdentity::from)
+        .filter(|p| {
+            p.pid == child.parent_pid
+                && p.create_time != 0
+                && p.create_time <= child.create_time
+                && p.exit.is_none_or(|exit| exit.time >= child.create_time)
+        })
+        .max_by_key(|p| p.create_time)
+        .map(|p| p.id())
+}
+
+impl ApplicationsView {
+    pub(super) fn process_targets(&self, index: usize) -> Option<(String, Option<ProcessId>)> {
+        let (app, child) = self.identities(*self.rows.get(index)?)?;
+        let parent = if self.page == Page::Memory {
+            parent_id(&child, &self.memory.as_ref()?.attribution.processes)
+        } else if self.since_clear() {
+            parent_id(&child, &self.period_data.as_ref()?.cpu.processes)
+        } else {
+            parent_id(&child, &self.cpu.as_ref()?.processes)
+        };
+        Some((app.key.to_owned(), parent))
+    }
+
+    pub(super) fn go_to(&mut self, target: Selection, cx: &mut Context<Self>) {
+        self.set_processes(matches!(target, Selection::Process(_)), cx);
+        match target {
+            Selection::App(key) => self.selected = Some(key),
+            Selection::Process(id) => self.selected_process = Some(id),
+        }
+        self.detail_scroll = Default::default();
+        self.reveal = true;
+        cx.notify();
+    }
+
+    pub fn processes(&self) -> bool {
+        self.processes
+    }
+
+    pub fn set_processes(&mut self, processes: bool, cx: &mut Context<Self>) {
+        if self.processes != processes {
+            self.processes = processes;
+            self.detail_scroll = Default::default();
+            std::mem::swap(&mut self.list, &mut self.other_list);
+            cx.emit(GroupingChanged);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn grouping_control(&self, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
+        let options = [(false, tr::applications()), (true, tr::processes())];
+        if fit == Fit::Narrow {
+            choice::menu(
+                "grouping",
+                tr::show(),
+                options,
+                self.processes,
+                cx,
+                Self::set_processes,
+            )
+        } else {
+            choice::buttons("grouping", options, self.processes, cx, Self::set_processes)
+        }
+    }
+
+    pub(super) fn table_rows(&self, source: &impl TableSource) -> Rows {
+        let list = &self.list;
+        if self.processes {
+            process_rows(
+                source,
+                list.filter,
+                &list.query,
+                self.sort(),
+                self.selected_process,
+            )
+        } else {
+            table_rows(
+                source,
+                list.filter,
+                &list.query,
+                self.sort(),
+                &self.expanded,
+                self.selected.as_deref(),
+            )
+        }
+    }
+
+    pub(super) fn process_row(&self, row: usize, p: ProcessIdentity, app: AppIdentity) -> RowCells {
+        let id = p.id();
+        let name = name_cell()
+            .id(("process-name", row))
+            .gap_2()
+            .tooltip(self.row_tooltip(process_tooltip(&p)))
+            .when(!self.processes, |d| {
+                d.child(div().flex_none().w(px(super::EXPANDER)))
+            })
+            .child(app.icon());
+        let (name, pid) = if self.processes {
+            let name = name
+                .child(div().min_w(px(0.)).truncate().child(p.name.to_string()))
+                .children(p.role.map(role_badge))
+                .children(p.exit.as_ref().map(|e| muted(super::exit_label(e))));
+            (name, cell(p.pid.to_string()))
+        } else {
+            (expanded_process_name(name, &p, app.image), div())
+        };
+        RowCells::new(name, Some(app.kind), pid)
+            .dim(p.exit.is_some())
+            .selects(
+                Selection::Process(id),
+                self.processes && self.selected_process == Some(id),
+            )
+    }
+
+    // Row indices belong to the displayed sample, which can differ from the
+    // latest CPU reading on Memory and Since clear pages.
+    fn identities(&self, row: TableRow) -> Option<(AppIdentity<'_>, ProcessIdentity<'_>)> {
+        let TableRow::Process { app, process } = row else {
+            return None;
+        };
+        if self.page == Page::Memory {
+            let data = &self.memory.as_ref()?.attribution;
+            Some((
+                data.apps.get(app)?.into(),
+                data.processes.get(process)?.into(),
+            ))
+        } else if self.since_clear() {
+            let data = &self.period_data.as_ref()?.cpu;
+            Some((
+                data.apps.get(app)?.into(),
+                data.processes.get(process)?.into(),
+            ))
+        } else {
+            let data = self.cpu.as_ref()?;
+            Some((
+                data.apps.get(app)?.into(),
+                data.processes.get(process)?.into(),
+            ))
+        }
+    }
+
+    pub(super) fn process_detail(
+        &self,
+        row: TableRow,
+        columns: &[ColumnSpec],
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (app, process) = self.identities(row)?;
+        let key = app.key.to_string();
+        // Reuse the page's formatted cells, including unavailable and estimated
+        // amounts. Skip the PID in the header and the optional trailing bar.
+        let cells = self.table_row(usize::MAX, row, cx)?;
+        let figures = columns
+            .iter()
+            .skip(1)
+            .zip(cells.process_figures())
+            .map(|(column, value)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
+                    .child(muted(column.label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(column.width))
+                            .h(px(32.))
+                            .child(value),
+                    )
+            });
+        let mut detail = panel()
+            .child(heading(process.name.to_string()).pr(px(24.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(muted(format!("PID {}", process.pid)))
+                    .child(muted(format!(
+                        "{} {}",
+                        tr::parent_pid(),
+                        match process.parent_pid {
+                            0 => "–".to_string(),
+                            pid => pid.to_string(),
+                        }
+                    )))
+                    .children(process.role.map(role_badge)),
+            )
+            .child(
+                div()
+                    .id("process-owner")
+                    .cursor_pointer()
+                    .text_color(rgb(theme::accent()))
+                    .text_sm()
+                    .hover(|d| d.underline())
+                    .child(format!("{} · {}", tr::applications(), app.name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to(Selection::App(key.clone()), cx);
+                    })),
+            )
+            .children(
+                process
+                    .exit
+                    .as_ref()
+                    .map(|e| muted(super::exit_description(e))),
+            )
+            .child(div().flex().flex_col().children(figures));
+        if self.page == Page::Cpu && !self.since_clear() {
+            let TableRow::Process { process: i, .. } = row else {
+                return None;
+            };
+            let p = self.cpu.as_ref()?.processes.get(i)?;
+            detail = detail.child(super::cpu::process_threads(p));
+        }
+        Some(
+            detail
+                .children(
+                    process
+                        .window_titles
+                        .iter()
+                        .map(|title| muted(title.clone())),
+                )
+                .when_some(process.command_line, |d, line| {
+                    d.child(heading(tr::command_lines()))
+                        .child(muted(super::wrappable_path(line)))
+                }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rwpi_data::model::app_cpu::{ExitInfo, ProcessCpu};
+
+    fn process(pid: u32, parent_pid: u32, create_time: u64, exit: Option<u64>) -> ProcessCpu {
+        ProcessCpu {
+            pid,
+            parent_pid,
+            create_time,
+            exit: exit.map(|time| ExitInfo {
+                time,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parent_must_have_been_alive_when_the_child_started() {
+        let child = process(20, 8, 100, None);
+        let candidates = [
+            process(8, 0, 110, None),
+            process(8, 0, 20, Some(90)),
+            process(8, 0, 0, None),
+            process(5, 0, 50, None),
+            process(8, 0, 95, Some(105)),
+        ];
+        assert_eq!(parent_id(&(&child).into(), &candidates[..4]), None);
+        assert_eq!(
+            parent_id(&(&child).into(), &candidates),
+            Some(ProcessId {
+                pid: 8,
+                create_time: 95
+            })
+        );
+    }
+
+    #[test]
+    fn parent_navigation_requires_a_known_distinct_parent() {
+        let sample = [process(8, 0, 50, None), process(0, 0, 1, None)];
+        for pid in [0, 20, 9, 8] {
+            let child = process(20, pid, 100, None);
+            let expected = (pid == 8).then_some(ProcessId {
+                pid,
+                create_time: 50,
+            });
+            assert_eq!(parent_id(&(&child).into(), &sample), expected);
+        }
+    }
+}

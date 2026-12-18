@@ -21,6 +21,8 @@ mod notes;
 mod npu;
 mod npu_period;
 mod period;
+mod processes;
+pub use processes::GroupingChanged;
 mod summary;
 mod summary_period;
 mod table;
@@ -28,13 +30,15 @@ mod table;
 use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, svg, AnyElement, App, Axis, Context, Div, DragMoveEvent,
-    ElementId, Entity, EventEmitter, HighlightStyle, InteractiveText, Pixels, ScrollHandle,
-    SharedString, Stateful, StyledText, Task, UnderlineStyle, WeakEntity, Window,
+    div, img, prelude::*, px, rgb, rgba, svg, AnyElement, App, Asset, Axis, Context, Div,
+    DragMoveEvent, ElementId, Entity, EventEmitter, HighlightStyle, Image, ImageFormat,
+    InteractiveText, Pixels, ScrollHandle, SharedString, Stateful, StyledText, Task,
+    UnderlineStyle, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -86,12 +90,14 @@ const DETAIL_PROCESSES: usize = 12;
 // Cell widths include the cell padding.
 const COL_PROCESSES: f32 = 56.;
 const COL_BAR: f32 = 120.;
+const COL_KIND: f32 = 64.;
+const COL_PID: f32 = 80.;
 /// The name column takes the width the others leave, down to this; a narrower
 /// table scrolls horizontally.
 const NAME_MIN: f32 = 220.;
 /// Expander in front of an application's name; process rows are indented by it.
 const EXPANDER: f32 = 16.;
-/// Kind icon tile in front of an application's name.
+/// The executable and application type icons use the same space.
 const KIND_ICON: f32 = 22.;
 /// The detail panel's width until the user drags its edge, and after a double
 /// click on it.
@@ -209,7 +215,9 @@ impl EventEmitter<ShowPage> for ApplicationsView {}
 /// Sortable columns of the applications tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
+    Kind,
     Name,
+    Pid,
     Processes,
     Freed,
     Private,
@@ -302,8 +310,17 @@ impl Sort {
             descending: if column == self.column {
                 !self.descending
             } else {
-                column != Column::Name
+                !matches!(column, Column::Kind | Column::Name | Column::Pid)
             },
+        }
+    }
+
+    /// Keep the chosen order for when Type returns, but always sort by a visible column.
+    fn visible(self, show_type: bool) -> Self {
+        if self.column == Column::Kind && !show_type {
+            self.clicked(Column::Name)
+        } else {
+            self
         }
     }
 
@@ -347,6 +364,8 @@ struct AppIdentity<'a> {
     key: &'a str,
     kind: AppKind,
     name: &'a str,
+    path: Option<&'a str>,
+    image: &'a str,
     /// Indices of its processes in the page's data.
     processes: &'a [usize],
     /// Every process of it has exited (it is still listed for a while).
@@ -356,6 +375,8 @@ struct AppIdentity<'a> {
 /// A process as the table and detail panels name it.
 struct ProcessIdentity<'a> {
     pid: u32,
+    parent_pid: u32,
+    create_time: u64,
     name: &'a str,
     role: Option<&'a str>,
     window_titles: &'a [String],
@@ -368,6 +389,8 @@ impl<'a> From<&'a ProcessAttribution> for ProcessIdentity<'a> {
     fn from(p: &'a ProcessAttribution) -> Self {
         Self {
             pid: p.pid,
+            parent_pid: p.parent_pid,
+            create_time: p.create_time,
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
@@ -381,6 +404,8 @@ impl<'a> From<&'a ProcessCpu> for ProcessIdentity<'a> {
     fn from(p: &'a ProcessCpu) -> Self {
         Self {
             pid: p.pid,
+            parent_pid: p.parent_pid,
+            create_time: p.create_time,
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
@@ -396,6 +421,8 @@ impl<'a> From<&'a AppAttribution> for AppIdentity<'a> {
             key: &app.key,
             kind: app.kind,
             name: &app.name,
+            path: app.path.as_deref(),
+            image: &app.image,
             processes: &app.processes,
             exited: false,
         }
@@ -408,6 +435,8 @@ impl<'a> From<&'a AppCpu> for AppIdentity<'a> {
             key: &app.key,
             kind: app.kind,
             name: &app.name,
+            path: app.path.as_deref(),
+            image: &app.image,
             processes: &app.processes,
             exited: app.exited,
         }
@@ -431,8 +460,7 @@ trait TableSource {
 enum TableRow {
     /// Index of an application in the page's data.
     App(usize),
-    /// A process of an expanded application: indices of the application and the
-    /// process in the page's data.
+    /// Indices in the page's data, shared by expanded and flat rows.
     Process { app: usize, process: usize },
     /// The exited processes of an expanded application with more than
     /// `EXITED_ROWS` of them, as one row.
@@ -447,8 +475,9 @@ const EXITED_ROWS: usize = 3;
 /// A page's table in display order.
 struct Rows {
     rows: Vec<TableRow>,
-    /// The selected application, if it is listed.
+    /// The selected application or the selected process's owner, if listed.
     selected: Option<String>,
+    focus: Option<TableRow>,
 }
 
 /// Whether the name filter `query` (lower case) keeps application `app`: its
@@ -488,6 +517,7 @@ fn table_rows(
         .collect();
     apps.sort_by(|&a, &b| {
         let order = match sort.column {
+            Column::Kind => s.app(a).kind.cmp(&s.app(b).kind),
             Column::Name => app_names(a, b),
             column => s.compare_apps(a, b, column),
         };
@@ -515,6 +545,8 @@ fn table_rows(
             let mut processes = app.processes.to_vec();
             processes.sort_by(|&a, &b| {
                 let order = match sort.column {
+                    // All children have their application's type. Break ties by PID.
+                    Column::Kind => Ordering::Equal,
                     Column::Name => process_names(a, b),
                     column => s.compare_processes(a, b, column),
                 };
@@ -533,10 +565,12 @@ fn table_rows(
             }
         }
     }
-    let selected = selected
-        .filter(|key| apps.iter().any(|&i| s.app(i).key == *key))
-        .map(str::to_string);
-    Rows { rows, selected }
+    let app = selected.and_then(|key| apps.iter().copied().find(|&i| s.app(i).key == key));
+    Rows {
+        rows,
+        selected: app.map(|i| s.app(i).key.to_string()),
+        focus: app.map(TableRow::App),
+    }
 }
 
 /// Data a page shows.
@@ -763,6 +797,20 @@ enum Period {
     SinceClear,
 }
 
+#[derive(Clone)]
+enum Selection {
+    App(String),
+    Process(ProcessId),
+}
+
+/// Each grouping keeps its own filters and per-page ordering.
+struct ListState {
+    filter: Option<AppKind>,
+    query: String,
+    input: Entity<InputState>,
+    sorts: [Sort; 8],
+}
+
 pub struct ApplicationsView {
     memory: Option<MemoryData>,
     cpu: Option<Arc<AppsCpu>>,
@@ -807,12 +855,15 @@ pub struct ApplicationsView {
     selected: Option<String>,
     /// Applications whose processes are listed under them, by key.
     expanded: HashSet<String>,
-    /// Only applications of this kind are listed; `None` lists all.
-    filter: Option<AppKind>,
+    processes: bool,
+    show_type: bool,
+    selected_process: Option<ProcessId>,
+    /// Explicit links between lists reveal the destination, even under a filter.
+    reveal: bool,
+    list: ListState,
+    other_list: ListState,
     mode: SharedMode,
     breakdown: Breakdown,
-    /// Per page, in `Page` order.
-    sorts: [Sort; 8],
     /// What the CPU page shows.
     period: Period,
     /// Per-application data, shared through the data provider.
@@ -833,9 +884,6 @@ pub struct ApplicationsView {
     /// The shown page's rows, in display order, as the table lists them.
     rows: Vec<TableRow>,
     table: Entity<TableState<AppsTable>>,
-    /// The name filter (lower case is not required: matching ignores case).
-    query: String,
-    query_input: Entity<InputState>,
     /// Width of the page and of the table, as last laid out.
     width: Pixels,
     table_width: Pixels,
@@ -856,6 +904,14 @@ pub struct ApplicationsView {
     /// RAM Windows can use, the base of the Summary page's RAM shares.
     usable_ram: Option<u64>,
     _power_watch: Task<()>,
+}
+
+fn filter_hint(processes: bool) -> &'static str {
+    if processes {
+        tr::filter_processes()
+    } else {
+        tr::filter_by_name()
+    }
 }
 
 impl ApplicationsView {
@@ -882,15 +938,50 @@ impl ApplicationsView {
                 cx,
             ))
         });
-        let query_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter_by_name()));
-        cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                view.query = input.read(cx).value().to_string();
-                cx.notify();
+        let mut new_list = |processes: bool| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(filter_hint(processes)));
+            cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    let list = if processes == view.processes {
+                        &mut view.list
+                    } else {
+                        &mut view.other_list
+                    };
+                    list.query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            })
+            .detach();
+            ListState {
+                filter: None,
+                query: String::new(),
+                input,
+                // What closing an application gives back is what the user acts on.
+                sorts: [
+                    Sort::by(Column::Freed),
+                    Sort::by(Column::Cpu),
+                    Sort::by(Column::Freed),
+                    // Traffic, or sockets where traffic is not measured.
+                    Sort::by(if elevated {
+                        Column::Network
+                    } else {
+                        Column::Connections
+                    }),
+                    // Physical disk I/O, or file I/O where that is not measured.
+                    Sort::by(if elevated {
+                        Column::Disk
+                    } else {
+                        Column::FileIo
+                    }),
+                    Sort::by(Column::Gpu),
+                    Sort::by(Column::Npu),
+                    Sort::by(Column::Power),
+                ],
             }
-        })
-        .detach();
+        };
+        let list = new_list(false);
+        let other_list = new_list(true);
         cx.observe(&data, |view, _, cx| {
             view.take_data(cx);
             cx.notify();
@@ -937,30 +1028,14 @@ impl ApplicationsView {
             shown: None,
             selected: None,
             expanded: HashSet::new(),
-            filter: None,
+            processes: false,
+            show_type: cx.global::<Settings>().type_column.is_on(),
+            selected_process: None,
+            reveal: false,
+            list,
+            other_list,
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
-            // What closing an application gives back is what the user acts on.
-            sorts: [
-                Sort::by(Column::Freed),
-                Sort::by(Column::Cpu),
-                Sort::by(Column::Freed),
-                // Traffic, or sockets where traffic is not measured.
-                Sort::by(if elevated {
-                    Column::Network
-                } else {
-                    Column::Connections
-                }),
-                // Physical disk I/O, or file I/O where that is not measured.
-                Sort::by(if elevated {
-                    Column::Disk
-                } else {
-                    Column::FileIo
-                }),
-                Sort::by(Column::Gpu),
-                Sort::by(Column::Npu),
-                Sort::by(Column::Power),
-            ],
             period: Period::LastRefresh,
             data,
             seen: 0,
@@ -972,8 +1047,6 @@ impl ApplicationsView {
             summary_totals: None,
             rows: Vec::new(),
             table,
-            query: String::new(),
-            query_input,
             width: px(0.),
             table_width: px(0.),
             tabs_scroll: ScrollHandle::new(),
@@ -993,9 +1066,14 @@ impl ApplicationsView {
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gpu_engines = gpu_engines(&DataProvider::global(cx).gpu.read(cx).gpus());
-        self.query_input.update(cx, |input, cx| {
-            input.set_placeholder(tr::filter_by_name(), window, cx);
-        });
+        for (list, processes) in [
+            (&self.list, self.processes),
+            (&self.other_list, !self.processes),
+        ] {
+            list.input.update(cx, |input, cx| {
+                input.set_placeholder(filter_hint(processes), window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -1057,9 +1135,10 @@ impl ApplicationsView {
         self.updated_at = Some(power::local_time());
     }
 
-    /// Applies the refresh settings for the current power source.
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
-        self.schedule = cx.global::<Settings>().applications_schedule(self.power);
+        let settings = cx.global::<Settings>();
+        self.show_type = settings.type_column.is_on();
+        self.schedule = settings.applications_schedule(self.power);
         for demand in self.demands.iter().flatten() {
             demand.set_schedule(self.schedule);
         }
@@ -1118,10 +1197,24 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// Selects an application the user clicked, or unselects it when it was
+    /// Selects a row the user clicked, or unselects it when it was
     /// selected. On the CPU page it is sampled at once, so its threads are
     /// described without waiting for the next refresh.
-    fn select(&mut self, key: String, cx: &mut Context<Self>) {
+    fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        let key = match selection {
+            Selection::Process(id) => {
+                if self.processes && self.selected_process == Some(id) {
+                    self.unselect(cx);
+                } else {
+                    self.reveal = !self.processes;
+                    self.set_processes(true, cx);
+                    self.selected_process = Some(id);
+                    cx.notify();
+                }
+                return;
+            }
+            Selection::App(key) => key,
+        };
         if self.selected.as_deref() == Some(key.as_str()) {
             self.unselect(cx);
             return;
@@ -1157,9 +1250,13 @@ impl ApplicationsView {
         }));
     }
 
-    /// Unselects the selected application, closing the detail panel.
+    /// Close the detail panel for the active list.
     fn unselect(&mut self, cx: &mut Context<Self>) {
-        self.selected = None;
+        if self.processes {
+            self.selected_process = None;
+        } else {
+            self.selected = None;
+        }
         self.inspect(None, cx);
         cx.notify();
     }
@@ -1176,7 +1273,7 @@ impl ApplicationsView {
     }
 
     fn sort(&self) -> Sort {
-        self.sorts[self.page as usize]
+        self.list.sorts[self.page as usize].visible(self.show_type)
     }
 
     /// Explains unreadable processes and what would make them readable; when not
@@ -1436,14 +1533,11 @@ impl ApplicationsView {
             .child(
                 // Gives way to the options in a narrow page.
                 div().flex_1().min_w(px(120.)).max_w(px(260.)).child(
-                    Input::new(&self.query_input)
-                        .small()
-                        .cleanable(true)
-                        .prefix(
-                            Icon::empty()
-                                .path(SEARCH_ICON)
-                                .text_color(rgb(theme::text_muted())),
-                        ),
+                    Input::new(&self.list.input).small().cleanable(true).prefix(
+                        Icon::empty()
+                            .path(SEARCH_ICON)
+                            .text_color(rgb(theme::text_muted())),
+                    ),
                 ),
             )
             .child(choice(
@@ -1456,11 +1550,11 @@ impl ApplicationsView {
                     (Some(AppKind::Windows), "Windows"),
                     (Some(AppKind::Kernel), tr::kernel()),
                 ],
-                self.filter,
+                self.list.filter,
                 compact,
                 cx,
                 |this, kind, cx| {
-                    this.filter = kind;
+                    this.list.filter = kind;
                     cx.notify();
                 },
             ));
@@ -1527,7 +1621,7 @@ impl ApplicationsView {
     /// sorted by it already.
     fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
         let page = self.page as usize;
-        self.sorts[page] = self.sorts[page].clicked(column);
+        self.list.sorts[page] = self.sort().clicked(column);
         cx.notify();
     }
 
@@ -1537,21 +1631,38 @@ impl ApplicationsView {
         self.period == Period::SinceClear && self.page.has_period()
     }
 
-    /// The table's columns: the frozen name, the page's own and, on pages with
-    /// one, the bar. The name takes what the others leave of the table's
-    /// width, at least `NAME_MIN`; a narrower table scrolls sideways.
+    /// The name and type stay visible as the page's figures and bar scroll.
     fn table_columns(&self, columns: &[ColumnSpec], bar: bool) -> Vec<TableCol> {
         let others = columns.iter().map(|c| c.width).sum::<f32>() + if bar { COL_BAR } else { 0. };
-        let name = name_width(f32::from(self.table_width), others);
-        let mut cols = Vec::with_capacity(columns.len() + 2);
+        let name = name_width(
+            f32::from(self.table_width),
+            others,
+            self.processes,
+            self.show_type,
+        );
+        let mut cols = Vec::with_capacity(columns.len() + 3);
         cols.push(TableCol {
             key: "name".into(),
-            label: tr::name(),
+            label: if self.processes {
+                tr::process()
+            } else {
+                tr::name()
+            },
             width: name,
             tooltip: None,
             sort: Some(Column::Name),
             right: false,
         });
+        if self.show_type {
+            cols.push(TableCol {
+                key: "kind".into(),
+                label: tr::app_type(),
+                width: COL_KIND,
+                tooltip: None,
+                sort: Some(Column::Kind),
+                right: false,
+            });
+        }
         cols.extend(columns.iter().map(|c| TableCol {
             key: format!("{:?}", c.column).into(),
             label: c.label,
@@ -1573,9 +1684,37 @@ impl ApplicationsView {
         cols
     }
 
-    /// The row of an application: selectable, with an expander when it has
-    /// several processes, its kind icon and name, and its process count. The
-    /// caller adds the values.
+    fn row_tooltip(
+        &self,
+        text: impl Into<SharedString> + 'static,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+        let table = self.table.downgrade();
+        let tip = tooltip::text(text);
+        move |window, cx| {
+            // A tooltip requested before the click can open over the menu.
+            if table.upgrade().is_some_and(|table| {
+                table
+                    .read(cx)
+                    .delegate()
+                    .menu_focus
+                    .as_ref()
+                    .is_some_and(|f| f.is_focused(window))
+            }) {
+                return cx.new(|_| gpui::EmptyView).into();
+            }
+            tip(window, cx)
+        }
+    }
+
+    fn kind_cell(&self, row: usize, kind: AppKind) -> Stateful<Div> {
+        name_cell()
+            .justify_center()
+            .id(("app-type", row))
+            .tooltip(self.row_tooltip(tr::application_kind(kind)))
+            .child(kind_tile(kind))
+    }
+
+    /// The caller adds the page's figures after the application identity.
     fn app_row(&self, i: usize, app: AppIdentity, cx: &mut Context<Self>) -> RowCells {
         let key = app.key.to_string();
         let is_selected = self.selected.as_deref() == Some(app.key);
@@ -1612,25 +1751,23 @@ impl ApplicationsView {
                             .text_color(rgb(theme::text_muted())),
                     )
             });
-        RowCells::new()
-            .selects(key, is_selected)
+        let name = name_cell()
+            .gap_2()
+            .child(expander)
+            .child(app.icon())
+            .child(div().min_w(px(0.)).truncate().child(app.name.to_string()));
+        RowCells::new(name, Some(app.kind), cell(app.processes.len().to_string()))
+            .selects(Selection::App(key), is_selected)
             .dim(app.exited)
-            .child(
-                name_cell()
-                    .gap_2()
-                    .child(expander)
-                    .child(kind_icon(("app-kind", i), app.kind))
-                    .child(div().min_w(px(0.)).truncate().child(app.name.to_string())),
-            )
-            .child(cell(app.processes.len().to_string()))
     }
 }
 
-/// Width of the name column: what the other columns leave of the table's
-/// `table` width (its border and a pixel of rounding off), at least
-/// `NAME_MIN`.
-fn name_width(table: f32, others: f32) -> f32 {
-    crate::components::table::fill_width(table, others, NAME_MIN)
+/// Leave room for the process count or PID even with a wide detail panel.
+fn name_width(table: f32, others: f32, processes: bool, show_type: bool) -> f32 {
+    let next = if processes { COL_PID } else { COL_PROCESSES };
+    let kind = if show_type { COL_KIND } else { 0. };
+    let min = (table - next - kind).clamp(NAME_MIN - kind, NAME_MIN);
+    crate::components::table::fill_width(table, others + kind, min)
 }
 
 /// The detail panel's width on a page `page` wide: `wanted` (as dragged),
@@ -1706,7 +1843,7 @@ impl crate::views::MinSize for ApplicationsView {
 }
 
 impl Render for ApplicationsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fit = Fit::of(f32::from(self.width));
         let view = cx.entity().downgrade();
         let pages = Page::shown(self.present);
@@ -1721,6 +1858,14 @@ impl Render for ApplicationsView {
             .menu(overflow)
             .selected_index(pages.iter().position(|&p| p == self.page).unwrap_or(0))
             .children(pages.iter().map(|page| Tab::new().label(page.label())))
+            .when(!cx.global::<Settings>().processes_tab.is_on(), |tabs| {
+                tabs.prefix(
+                    div()
+                        .flex_none()
+                        .pr_3()
+                        .child(self.grouping_control(fit, cx)),
+                )
+            })
             .suffix(self.refresh_stamp(fit, cx))
             // `RootView` owns navigation: it shows the page and remembers it.
             .on_click(cx.listener(move |_, ix: &usize, _, cx| {
@@ -1771,24 +1916,28 @@ impl Render for ApplicationsView {
             return root.child(frame.child(notice_body(unavailable)));
         }
         let sort = self.sort();
-        let selected = self.selected.as_deref();
         let rows = match (self.page, since_clear) {
-            (Page::Summary, false) => summary::rows(self, sort, selected),
-            (Page::Summary, true) => summary_period::rows(self, sort, selected),
-            (Page::Cpu, false) => cpu::rows(self, sort, selected),
-            (Page::Cpu, true) => period::rows(self, sort, selected),
-            (Page::Memory, _) => memory::rows(self, sort, selected),
-            (Page::Network, false) => network::rows(self, sort, selected),
-            (Page::Network, true) => network_period::rows(self, sort, selected),
-            (Page::Disk, false) => disk::rows(self, sort, selected),
-            (Page::Disk, true) => disk_period::rows(self, sort, selected),
-            (Page::Gpu, false) => gpu::rows(self, sort, selected),
-            (Page::Gpu, true) => gpu_period::rows(self, sort, selected),
-            (Page::Npu, false) => npu::rows(self, sort, selected),
-            (Page::Npu, true) => npu_period::rows(self, sort, selected),
-            (Page::Power, _) => energy::rows(self, sort, selected),
+            (Page::Summary, false) => summary::rows(self),
+            (Page::Summary, true) => summary_period::rows(self),
+            (Page::Cpu, false) => cpu::rows(self),
+            (Page::Cpu, true) => period::rows(self),
+            (Page::Memory, _) => memory::rows(self),
+            (Page::Network, false) => network::rows(self),
+            (Page::Network, true) => network_period::rows(self),
+            (Page::Disk, false) => disk::rows(self),
+            (Page::Disk, true) => disk_period::rows(self),
+            (Page::Gpu, false) => gpu::rows(self),
+            (Page::Gpu, true) => gpu_period::rows(self),
+            (Page::Npu, false) => npu::rows(self),
+            (Page::Npu, true) => npu_period::rows(self),
+            (Page::Power, _) => energy::rows(self),
         };
-        let Some(Rows { rows, selected }) = rows else {
+        let Some(Rows {
+            rows,
+            selected,
+            focus,
+        }) = rows
+        else {
             return root.child(
                 frame.child(notice_body(
                     muted(match (self.page, since_clear) {
@@ -1809,14 +1958,33 @@ impl Render for ApplicationsView {
                 )),
             );
         };
-        self.inspect(
-            selected
-                .as_deref()
-                .filter(|_| self.page == Page::Cpu && self.period == Period::LastRefresh),
-            cx,
-        );
+        // A direct jump may target a row hidden by the other list's filters.
+        // Plain mode switches always preserve both lists, including empty results.
+        let reset = self.reveal
+            && focus.is_none()
+            && (self.list.filter.is_some() || !self.list.query.is_empty());
+        if reset {
+            self.list.filter = None;
+            self.list.query.clear();
+            self.list
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        }
+        let reveal = if self.reveal && !reset {
+            self.reveal = false;
+            focus.and_then(|target| rows.iter().position(|row| *row == target))
+        } else {
+            None
+        };
+        let inspect = selected
+            .as_deref()
+            .filter(|_| self.page == Page::Cpu && !since_clear);
+        if self.inspect(inspect, cx) && inspect.is_some() && self.processes {
+            self.data.read(cx).request(AppPart::Cpu);
+        }
 
-        let (status, columns, bar) = match (self.page, since_clear) {
+        let (status, mut columns, bar) = match (self.page, since_clear) {
             (Page::Summary, false) => (
                 summary::status(self, cx),
                 summary::columns(
@@ -1871,33 +2039,42 @@ impl Render for ApplicationsView {
                 true,
             ),
         };
-        let detail = selected.and_then(|key| match (self.page, since_clear) {
-            (Page::Summary, false) => summary::detail(self, &key, cx),
-            (Page::Summary, true) => summary_period::detail(self, &key, cx),
-            (Page::Cpu, false) => cpu::detail(self, &key, cx),
-            (Page::Cpu, true) => period::detail(self, &key, cx),
-            (Page::Memory, _) => memory::detail(self, &key, cx),
-            (Page::Network, false) => network::detail(self, &key),
-            (Page::Network, true) => network_period::detail(self, &key),
-            (Page::Disk, false) => disk::detail(self, &key),
-            (Page::Gpu, false) => gpu::detail(self, &key),
-            (Page::Gpu, true) => gpu_period::detail(self, &key),
-            (Page::Npu, false) => npu::detail(self, &key),
-            (Page::Npu, true) => npu_period::detail(self, &key),
-            (Page::Disk, true) => disk_period::detail(self, &key),
-            (Page::Power, _) => energy::detail(self, &key),
-        });
+        if self.processes {
+            columns[0] = col(Column::Pid, "PID", COL_PID);
+        }
+        self.summary_totals = (self.page == Page::Summary && !since_clear)
+            .then(|| summary::totals(self, &rows))
+            .flatten();
+        let detail = if self.processes {
+            focus.and_then(|row| self.process_detail(row, &columns, cx))
+        } else {
+            selected.and_then(|key| match (self.page, since_clear) {
+                (Page::Summary, false) => summary::detail(self, &key, cx),
+                (Page::Summary, true) => summary_period::detail(self, &key, cx),
+                (Page::Cpu, false) => cpu::detail(self, &key, cx),
+                (Page::Cpu, true) => period::detail(self, &key, cx),
+                (Page::Memory, _) => memory::detail(self, &key, cx),
+                (Page::Network, false) => network::detail(self, &key),
+                (Page::Network, true) => network_period::detail(self, &key),
+                (Page::Disk, false) => disk::detail(self, &key),
+                (Page::Gpu, false) => gpu::detail(self, &key),
+                (Page::Gpu, true) => gpu_period::detail(self, &key),
+                (Page::Npu, false) => npu::detail(self, &key),
+                (Page::Npu, true) => npu_period::detail(self, &key),
+                (Page::Disk, true) => disk_period::detail(self, &key),
+                (Page::Power, _) => energy::detail(self, &key),
+            })
+        };
 
         let table_columns = self.table_columns(&columns, bar);
-        let empty = if self.filter.is_none() && self.query.trim().is_empty() {
+        let empty = if self.processes
+            || (self.list.filter.is_none() && self.list.query.trim().is_empty())
+        {
             tr::nothing_to_list()
         } else {
             tr::no_application_matches_the_filters()
         };
         let count = rows.len();
-        self.summary_totals = (self.page == Page::Summary && !since_clear)
-            .then(|| summary::totals(self, &rows))
-            .flatten();
         let totals =
             self.summary_totals.is_some() && count > 0 && cx.global::<Settings>().totals.is_on();
         self.rows = rows;
@@ -1909,6 +2086,9 @@ impl Render for ApplicationsView {
                 table.refresh(cx);
             }
             table.set_frozen_rows(usize::from(totals), cx);
+            if let Some(index) = reveal {
+                table.scroll_to_row(index + usize::from(totals), cx);
+            }
         });
 
         let body = div()
@@ -1973,49 +2153,39 @@ impl Render for ApplicationsView {
     }
 }
 
-/// The row of a process of an expanded application, indented under the
-/// application's name; `row` is its index in the table. The caller adds the
-/// values; the process count is left empty.
-fn process_row(row: usize, p: ProcessIdentity, app_image: Option<&str>) -> RowCells {
+/// Expanded children show their PID in the name cell and leave the count empty.
+fn expanded_process_name(
+    name: Stateful<Div>,
+    p: &ProcessIdentity,
+    app_image: &str,
+) -> Stateful<Div> {
     // A window title says the most; the image name only when it is not the
     // application's own or there is no role to tell the processes apart.
     let label = p.window_titles.first().cloned().or_else(|| {
-        (p.role.is_none() || !app_image.is_some_and(|image| p.name.eq_ignore_ascii_case(image)))
-            .then(|| p.name.to_string())
+        (p.role.is_none() || !p.name.eq_ignore_ascii_case(app_image)).then(|| p.name.to_string())
     });
     let suffix = match &p.exit {
         Some(exit) => Some(exit_label(exit)),
         None => more_windows(p.window_titles),
     };
-    RowCells::new()
-        .dim(p.exit.is_some())
+    name.children(p.role.map(role_badge))
+        // Before the label, which takes what is left and truncates.
         .child(
-            name_cell()
-                .id(("process-name", row))
-                .gap_2()
-                .tooltip(tooltip::text(process_tooltip(&p)))
-                // Under the application's kind icon.
-                .child(div().flex_none().w(px(EXPANDER)))
-                .children(p.role.map(role_badge))
-                // Before the label, which takes what is left and truncates.
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(theme::text_muted()))
-                        .child(p.pid.to_string()),
-                )
-                .children(label.map(|label| div().flex_1().min_w(px(0.)).truncate().child(label)))
-                // The other windows are listed in the tooltip.
-                .children(suffix.map(|suffix| {
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(theme::text_muted()))
-                        .child(suffix)
-                })),
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme::text_muted()))
+                .child(p.pid.to_string()),
         )
-        .child(div())
+        .children(label.map(|label| div().flex_1().min_w(px(0.)).truncate().child(label)))
+        // The other windows are listed in the tooltip.
+        .children(suffix.map(|suffix| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme::text_muted()))
+                .child(suffix)
+        }))
 }
 
 /// Most characters of a command line shown in a tooltip.
@@ -2129,22 +2299,18 @@ fn exited_row(row: usize, images: &[&str]) -> RowCells {
         .map(|(name, n)| format!("{n} × {name}"))
         .collect::<Vec<_>>()
         .join("\n");
-    RowCells::new()
-        .dim(true)
+    let name = name_cell()
+        .id(("exited-name", row))
+        .gap_2()
+        .tooltip(tooltip::text(tr::recent_exit_tip(&tooltip)))
+        .child(div().flex_none().w(px(EXPANDER)))
         .child(
-            name_cell()
-                .id(("exited-name", row))
-                .gap_2()
-                .tooltip(tooltip::text(tr::recent_exit_tip(&tooltip)))
-                .child(div().flex_none().w(px(EXPANDER)))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(tr::exited_processes(images.len())),
-                ),
-        )
-        .child(div())
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .child(tr::exited_processes(images.len())),
+        );
+    RowCells::new(name, None, div()).dim(true)
 }
 
 /// What a process does in its application, e.g. "Renderer".
@@ -2216,8 +2382,59 @@ fn app_header(
         })
 }
 
+impl AppIdentity<'_> {
+    fn icon(&self) -> AppIcon {
+        AppIcon {
+            path: self.path.map(str::to_owned),
+            kind: self.kind,
+        }
+    }
+}
+
+// GPUI loads each visible executable once in the background, including misses.
+#[derive(IntoElement)]
+struct AppIcon {
+    path: Option<String>,
+    kind: AppKind,
+}
+
+impl Asset for AppIcon {
+    type Source = String;
+    type Output = Option<Arc<Image>>;
+
+    fn load(path: String, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        // The background future must not capture the UI's &mut App.
+        async fn extract(path: String) -> Option<Arc<Image>> {
+            rwpi_data::collectors::icon::application_bmp(&path)
+                .map(|bmp| Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)))
+        }
+        extract(path)
+    }
+}
+
+impl RenderOnce for AppIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let image = self
+            .path
+            .and_then(|path| window.use_asset::<Self>(&path, cx).flatten());
+        match image {
+            Some(image) => img(image)
+                .size(px(KIND_ICON))
+                .flex_none()
+                .into_any_element(),
+            None => kind_tile(self.kind).into_any_element(),
+        }
+    }
+}
+
 /// Icon of an application kind, naming the kind in a tooltip.
 fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
+    kind_tile(kind)
+        .id(id)
+        .tooltip(tooltip::text(tr::application_kind(kind)))
+}
+
+fn kind_tile(kind: AppKind) -> Div {
     let (icon, color) = match kind {
         AppKind::Application => (KIND_APP_ICON, theme::kind_app()),
         AppKind::Service => (KIND_SERVICE_ICON, theme::KIND_SERVICE),
@@ -2227,7 +2444,6 @@ fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
     // A tinted tile behind the glyph: colour tells kinds apart at a glance, the
     // shape still does without colour vision.
     div()
-        .id(id)
         .flex_none()
         .size(px(KIND_ICON))
         .rounded_md()
@@ -2235,7 +2451,6 @@ fn kind_icon(id: impl Into<ElementId>, kind: AppKind) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(tooltip::text(tr::application_kind(kind)))
         .child(svg().path(icon).size(px(14.)).text_color(rgb(color)))
 }
 
@@ -2549,10 +2764,29 @@ mod tests {
 
     #[test]
     fn the_name_column_takes_what_the_others_leave() {
-        assert_eq!(name_width(1003., 600.), 400.);
-        // Never narrower than its minimum: the table scrolls sideways instead.
-        assert_eq!(name_width(500., 600.), NAME_MIN);
-        assert_eq!(name_width(0., 600.), NAME_MIN);
+        for processes in [false, true] {
+            assert_eq!(name_width(1003., 600., processes, true), 400. - COL_KIND);
+            assert_eq!(name_width(1003., 600., processes, false), 400.);
+            assert_eq!(name_width(500., 600., processes, true), NAME_MIN);
+            assert_eq!(name_width(0., 600., processes, false), NAME_MIN);
+            let next = if processes { COL_PID } else { COL_PROCESSES };
+            assert_eq!(
+                name_width(DETAIL_TABLE_MIN, 600., processes, true) + COL_KIND + next,
+                DETAIL_TABLE_MIN
+            );
+        }
+    }
+
+    #[test]
+    fn hiding_type_only_changes_the_effective_type_sort() {
+        let cpu = Sort::by(Column::Cpu);
+        let kind = cpu.clicked(Column::Kind);
+        let name = cpu.clicked(Column::Name);
+        assert_eq!(kind.visible(false), name);
+        assert_eq!(kind.visible(true), kind);
+        assert_eq!(kind.clicked(Column::Kind).visible(false), name);
+        assert_eq!(cpu.visible(false), cpu);
+        assert!(kind.visible(false).clicked(Column::Name).descending);
     }
 
     #[test]
@@ -2633,6 +2867,63 @@ mod tests {
     }
 
     #[test]
+    fn process_rows_sort_across_groups_and_filter_by_image_owner_kind_or_pid() {
+        let mut data = attribution();
+        data.processes[0].name = "z.exe".into();
+        data.processes[1].name = "helper.exe".into();
+        data.processes[2].name = "service.exe".into();
+        data.apps[0].name = "Browser".into();
+        let source = memory::Source {
+            a: &data,
+            mode: SharedMode::Fair,
+        };
+        let list =
+            |filter, text, sort| processes::process_rows(&source, filter, text, sort, None).rows;
+        let first = TableRow::Process { app: 0, process: 0 };
+        let second = TableRow::Process { app: 0, process: 1 };
+        let service = TableRow::Process { app: 1, process: 2 };
+        let by_commit = Sort::by(Column::Commit);
+        assert_eq!(list(None, "", by_commit), [service, second, first]);
+        let by_type = by_commit.clicked(Column::Kind);
+        assert_eq!(list(None, "", by_type), [first, second, service]);
+        assert_eq!(
+            list(None, "", by_type.clicked(Column::Kind)),
+            [service, first, second]
+        );
+        assert_eq!(list(None, " 11 ", by_commit), [second]);
+        assert_eq!(list(None, "HELPER", by_commit), [second]);
+        assert_eq!(list(None, "browser", by_commit), [second, first]);
+        assert_eq!(list(Some(AppKind::Service), "", by_commit), [service]);
+        assert_eq!(
+            list(None, "", by_commit.clicked(Column::Name)),
+            [second, service, first]
+        );
+        assert_eq!(
+            list(None, "", by_commit.clicked(Column::Pid)),
+            [first, second, service]
+        );
+    }
+
+    #[test]
+    fn type_sort_keeps_children_with_their_app_in_pid_order() {
+        let a = attribution();
+        let expanded = HashSet::from(["b".to_owned()]);
+        let by_type = Sort::by(Column::Commit).clicked(Column::Kind);
+        let app = TableRow::App(0);
+        let service = TableRow::App(1);
+        let first = TableRow::Process { app: 0, process: 0 };
+        let second = TableRow::Process { app: 0, process: 1 };
+        assert_eq!(
+            rows(&a, None, by_type, &expanded),
+            [app, first, second, service]
+        );
+        assert_eq!(
+            rows(&a, None, by_type.clicked(Column::Kind), &expanded),
+            [service, app, first, second]
+        );
+    }
+
+    #[test]
     fn table_rows_list_sorted_apps_with_expanded_processes() {
         let a = attribution();
         let sort = Sort::by(Column::Commit);
@@ -2691,6 +2982,39 @@ mod tests {
             processes,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn flat_rows_keep_exits_distinct_and_selection_never_follows_a_reused_pid() {
+        let mut data = cpu_with_exited(0.1, &[0.5, 0.2, 0.4, 0.3]);
+        data.processes[0].create_time = 20;
+        data.processes[1].pid = 1;
+        data.processes[1].create_time = 10;
+        let selected = ProcessId {
+            pid: 1,
+            create_time: 10,
+        };
+        let list = |cpu: &AppsCpu, query| {
+            processes::process_rows(
+                &cpu::Source { cpu },
+                None,
+                query,
+                Sort::by(Column::Cpu),
+                Some(selected),
+            )
+        };
+        let all = list(&data, "");
+        assert_eq!(all.rows.len(), 5);
+        assert!(all
+            .rows
+            .iter()
+            .all(|row| matches!(row, TableRow::Process { .. })));
+        assert_eq!(all.focus, Some(TableRow::Process { app: 0, process: 1 }));
+        assert_eq!(all.selected.as_deref(), Some("app"));
+        assert_eq!(list(&data, "1").rows.len(), 2);
+        assert!(list(&data, "p1.exe").focus.is_none());
+        data.apps[0].processes.remove(1);
+        assert!(list(&data, "").focus.is_none());
     }
 
     #[test]
