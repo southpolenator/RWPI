@@ -54,6 +54,9 @@ pub fn data_dir() -> PathBuf {
     imp::program_data().join("RWPI")
 }
 
+#[cfg(windows)]
+pub(super) use imp::program_files;
+
 pub use imp::{
     install, open_log, run_as_service, set_setting, setting, start, status, stop, uninstall,
 };

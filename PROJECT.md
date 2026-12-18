@@ -68,6 +68,7 @@ crates/
       privileged.rs       Privileged: what needs administrator rights, behind one interface; Host (in this process), TraceUse
       pipe.rs             the service's pipe: instances, client identity (token), security descriptor
       shm.rs              the service's shared sections: one per client, read-only for it
+      task_manager.rs     Task Manager registration and the separate copy in Program Files
       service_control.rs  the service in Windows: state, install, start, stop, uninstall; running as a service
       window.rs           the main window's minimum size, changeable while it runs (subclass answering WM_GETMINMAXINFO); its title bar dark or light
     src/provider/         worker threads without GPUI (see "Data provider")
@@ -101,13 +102,14 @@ crates/
     src/console.rs        attach to parent terminal console
     src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs, kernel.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
+    src/task_manager.rs   elevated Task Manager actions and filtering of redirected launches
     src/restore.rs        window placement / screen handed to an elevated restart
     src/saved_window.rs   where the window was last closed (display, share of its work area, size), in %APPDATA%\RWPI\window.txt
     src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Appearance, Refresh, Applications, Service; framed groups), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes is a stub); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
@@ -344,7 +346,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   a theme restyles both at once; the other views' controls are still hand-made.
   Options are grouped by what they change into tabs (Appearance; Refresh: how
   often the views read their data, open and, through the service, closed;
-  Applications; Service), each a column of framed groups: a header strip
+  Applications; Service; System), each a column of framed groups: a header strip
   with the group's name, a badge for what it needs ("administrator",
   "service") and a Reset link shown once something in it differs from the
   defaults (`Group`; Reset all in the footer). A setting's explanation is in
@@ -354,6 +356,20 @@ catalog. Check long headings, tooltips and controls in the app too.
   options (the memory scan's) start collapsed. The dialog has a fixed size, shrunk to
   fit a small window, and its tab's content scrolls. It is `deferred` above the
   page.
+- Settings › System reads the machine-wide Task Manager registration on entry,
+  refresh and after each action. It is independent of settings.txt, Reset all
+  and the optional service. A short-lived elevated copy of the UI handles
+  changes off the UI thread. It checks the `Debugger` value under the
+  `taskmgr.exe` Image File Execution Options key before writing. Only the exact
+  RWPI command (case-insensitive) can be removed. An unfamiliar command is
+  displayed read-only. Windows appends Task Manager's command line after
+  `--task-manager`, so the app discards those arguments before interpreting
+  restart or helper options.
+  The target is a copy in `%ProgramFiles%\RWPI Task Manager`, separate from
+  both the versioned package path and the folder removed with the service.
+  Replace and Update copy the UI and its service companion when present.
+  Restore clears the registration first and then attempts to remove the copies.
+  The Windows round-trip test uses a temporary user key and directory.
 - Optional hardware and Windows features are hidden where the machine lacks
   them, not shown empty or as zeros: without a GPU or NPU, its tab, Applications
   page, Summary column (and the NPU's Applications › Memory column) and setting

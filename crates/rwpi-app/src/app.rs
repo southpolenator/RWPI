@@ -820,7 +820,7 @@ impl RootView {
                         output_pipe: pipe.as_ref().map(|p| p.name().to_string()),
                         ..restore
                     };
-                    let args = restore.args(std::env::args().skip(1));
+                    let args = restore.args(crate::task_manager::app_args());
                     let process = match elevation::relaunch_elevated(args)? {
                         Relaunch::Started(process) => process,
                         Relaunch::Cancelled => return Ok(None),

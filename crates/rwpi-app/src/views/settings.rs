@@ -1,5 +1,5 @@
 //! The Settings dialog: a modal panel over the window with one tab per area
-//! (Appearance, Refresh, Applications, Service), each a column of framed groups.
+//! (Appearance, Refresh, Applications, Service, System), each a column of framed groups.
 //! Changes apply and are saved immediately; a group's Reset (shown once it
 //! differs from the defaults) and the footer's Reset all restore them. Escape, a
 //! click outside or "Close" dismisses it. The dialog shrinks with the window and
@@ -16,6 +16,7 @@ use gpui_component::{
 };
 use rwpi_data::collectors::elevation;
 use rwpi_data::collectors::service_control::{self, Status};
+use rwpi_data::collectors::task_manager::{self, Action as ManagerAction, Status as ManagerStatus};
 use rwpi_data::service::client::Refused;
 use rwpi_data::service::history::{Background, BackgroundSpeed};
 use rwpi_data::service::protocol;
@@ -67,14 +68,16 @@ enum Tab {
     Refresh,
     Applications,
     Service,
+    System,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [
+    const ALL: [Tab; 5] = [
         Tab::Appearance,
         Tab::Refresh,
         Tab::Applications,
         Tab::Service,
+        Tab::System,
     ];
 
     fn label(self) -> &'static str {
@@ -83,6 +86,7 @@ impl Tab {
             Tab::Refresh => tr::refresh(),
             Tab::Applications => tr::applications(),
             Tab::Service => tr::service(),
+            Tab::System => tr::system(),
         }
     }
 }
@@ -253,16 +257,16 @@ fn common_speed(settings: &Settings, present: Present) -> Option<UpdateSpeed> {
 /// Emitted when the dialog should close; `RootView` owns it.
 pub struct Dismissed;
 
-// The user can change language while a service action is in progress.
+// The user can change language while an action is in progress.
 type Label = fn() -> &'static str;
 
-enum ServiceOutcome {
+enum ActionOutcome {
     Done(Label),
     Cancelled(Label),
     Failed(Label, anyhow::Error),
 }
 
-impl ServiceOutcome {
+impl ActionOutcome {
     fn message(&self) -> String {
         match self {
             Self::Done(done) => done().into(),
@@ -318,7 +322,10 @@ pub struct SettingsDialog {
     /// A service action is running (its label).
     busy: Option<Label>,
     /// How the last service action ended.
-    outcome: Option<ServiceOutcome>,
+    outcome: Option<ActionOutcome>,
+    manager: std::io::Result<ManagerStatus>,
+    manager_busy: bool,
+    manager_outcome: Option<ActionOutcome>,
     /// Scroll position of the shown tab's content.
     scroll: ScrollState,
 }
@@ -375,6 +382,9 @@ impl SettingsDialog {
             command_lines_unelevated: false,
             busy: None,
             outcome: None,
+            manager: task_manager::status(),
+            manager_busy: false,
+            manager_outcome: None,
             scroll: ScrollState::default(),
         }
     }
@@ -395,6 +405,9 @@ impl SettingsDialog {
             if matches!(tab, Tab::Refresh | Tab::Service) {
                 self.read_service();
                 self.read_background(cx);
+            }
+            if tab == Tab::System {
+                self.read_manager();
             }
             // Each tab opens at its top.
             self.scroll = ScrollState::default();
@@ -439,6 +452,7 @@ impl SettingsDialog {
                 self.counting_group(cx),
                 self.scan_group(cx),
             ],
+            Tab::System => vec![self.task_manager_group(cx)],
             Tab::Service => {
                 let mut groups = vec![self.service_group(cx)];
                 if self.installed() && self.busy.is_none() {
@@ -954,6 +968,100 @@ impl SettingsDialog {
         .detach();
     }
 
+    fn task_manager_group(&self, cx: &mut Context<Self>) -> Div {
+        let mut content = body();
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .when(tr::rtl(), |d| d.flex_row_reverse());
+        match &self.manager {
+            Ok(status) => {
+                let state = match status {
+                    ManagerStatus::Windows => tr::task_manager(),
+                    ManagerStatus::Rwpi => "RWPI",
+                    ManagerStatus::Other(_) => tr::other(),
+                };
+                content = content.child(row(tr::state(), None, div().text_sm().child(state)));
+                if let ManagerStatus::Other(command) = status {
+                    content = content.child(div().text_sm().child(command.clone()));
+                } else {
+                    content = content.child(muted(tr::task_manager_note()));
+                }
+                if !self.manager_busy {
+                    let actions: [(ManagerAction, Label); 3] = [
+                        (ManagerAction::Replace, tr::use_rwpi),
+                        (ManagerAction::Restore, tr::restore_task_manager),
+                        (ManagerAction::Update, tr::update),
+                    ];
+                    for (i, (action, label)) in actions.into_iter().enumerate() {
+                        if action.allowed(status)
+                            && (action != ManagerAction::Update || !task_manager::running_copy())
+                        {
+                            controls = controls.child(
+                                button(("manager-action", i), label()).on_click(cx.listener(
+                                    move |this, _, _, cx| this.change_manager(action, label, cx),
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => content = content.child(muted(format!("{} ({e})", tr::unknown()))),
+        }
+        if self.manager_busy {
+            controls = controls.child(muted(format!("{}…", tr::changing())));
+        } else {
+            controls = controls.child(link("manager-refresh", tr::refresh_now()).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.read_manager();
+                    cx.notify();
+                }),
+            ));
+        }
+        group(
+            tr::task_manager(),
+            Some(badge(tr::admin_badge(), theme::warning())),
+            None,
+            content
+                .child(controls)
+                .when_some(self.manager_outcome.as_ref(), |d, outcome| {
+                    d.child(muted(outcome.message()))
+                }),
+        )
+    }
+
+    fn read_manager(&mut self) {
+        self.manager = task_manager::status();
+        self.manager_outcome = None;
+    }
+
+    fn change_manager(&mut self, action: ManagerAction, label: Label, cx: &mut Context<Self>) {
+        self.manager_busy = true;
+        self.manager_outcome = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::task_manager::change(action) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.manager_busy = false;
+                this.read_manager();
+                this.manager_outcome = match result {
+                    Ok(true) if action == ManagerAction::Update => {
+                        Some(ActionOutcome::Done(tr::installed))
+                    }
+                    Ok(true) => None,
+                    Ok(false) => Some(ActionOutcome::Cancelled(label)),
+                    Err(e) => Some(ActionOutcome::Failed(label, e)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn read_service(&mut self) {
         self.command_lines_unelevated = service_control::command_lines_unelevated();
         self.service = match service_control::status() {
@@ -1103,9 +1211,9 @@ impl SettingsDialog {
                     ServiceCheck::updated(cx);
                 }
                 this.outcome = Some(match result {
-                    Ok(Some(done)) => ServiceOutcome::Done(done),
-                    Ok(None) => ServiceOutcome::Cancelled(label),
-                    Err(e) => ServiceOutcome::Failed(label, e),
+                    Ok(Some(done)) => ActionOutcome::Done(done),
+                    Ok(None) => ActionOutcome::Cancelled(label),
+                    Err(e) => ActionOutcome::Failed(label, e),
                 });
                 this.read_service();
                 this.read_background(cx);
@@ -1164,7 +1272,9 @@ impl Render for SettingsDialog {
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(muted(tr::settings_saved())),
+                    .when(self.tab != Tab::System, |d| {
+                        d.child(muted(tr::settings_saved()))
+                    }),
             )
             .child(
                 link("settings-reset-all", tr::reset_all())

@@ -142,6 +142,24 @@ that test package, Windows may see the new local package as the same version.
 Launch **RWPI – Performance Insights** from Start. The service remains optional. If you install it
 from Settings, remove it from Settings before uninstalling RWPI to remove both.
 
+### Use RWPI as Task Manager
+
+Open **Settings › System › Windows Task Manager** to see what Windows launches.
+Choose **Use RWPI** and approve the administrator prompt. This affects all users.
+Starting Task Manager, including with **Ctrl+Shift+Esc**, opens RWPI. The
+RWPI service is optional.
+
+If another app is registered, Settings shows its command and leaves it alone.
+Undo the replacement in that app, then choose **Refresh now** in RWPI.
+
+Windows launches a separate copy in `%ProgramFiles%\RWPI Task Manager`.
+After upgrading RWPI, close the Task Manager copy, open the new build from
+Start or its folder, and choose **Update** on the same tab. Before uninstalling,
+choose **Restore Task Manager** there to return to Windows Task Manager.
+Restoring works from either copy, though Windows may keep a running executable
+on disk until you remove it after closing RWPI. **Reset all** leaves this
+machine-wide setting alone.
+
 ### The RWPI service: elevated data without running the UI as administrator
 
 To install or update the service, close RWPI and build both executables together.
