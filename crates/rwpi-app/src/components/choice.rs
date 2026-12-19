@@ -106,11 +106,21 @@ pub fn switch<V: 'static>(
     cx: &mut Context<V>,
     pick: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
 ) -> AnyElement {
+    labeled_switch(id, if on { tr::on() } else { tr::off() }, on, cx, pick)
+}
+
+pub fn labeled_switch<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    cx: &mut Context<V>,
+    pick: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
+) -> AnyElement {
     let view = cx.entity().downgrade();
     Switch::new(id)
         .checked(on)
         .small()
-        .label(if on { tr::on() } else { tr::off() })
+        .label(label)
         .on_change(move |&on, _, cx| {
             let _ = view.update(cx, |this, cx| pick(this, on, cx));
         })

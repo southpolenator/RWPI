@@ -427,7 +427,62 @@ impl TableDelegate for AppsTable {
                     None => div().into_any_element(),
                 });
                 let target = view.targets.get(row_ix).and_then(Option::as_ref);
-                let jump = match target.map(|t| &t.selection) {
+                let selection = target.map(|t| &t.selection);
+                let branch =
+                    selection
+                        .and_then(|s| view.process_branch(s))
+                        .map(|(id, branch)| {
+                            // The omitted parent marker occupies the last indent.
+                            let levels = branch
+                                .depth
+                                .saturating_sub(usize::from(branch.skipped.is_some()));
+                            let indent = levels as f32 * super::EXPANDER;
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .ml(px(indent + if view.processes { 8. } else { 4. }))
+                                .w(px(super::EXPANDER
+                                    * if branch.skipped.is_some() { 2. } else { 1. }))
+                                .when_some(branch.skipped, |d, parent| {
+                                    let tip = format!(
+                                        "{} · {} {} · {}",
+                                        view.ancestry
+                                            .exited
+                                            .get(&parent)
+                                            .map_or(tr::unknown(), |p| p.name.as_str()),
+                                        tr::parent_pid(),
+                                        parent.pid,
+                                        tr::exited_lower()
+                                    );
+                                    d.child(
+                                        div()
+                                            .id(("skipped-parent", row_ix))
+                                            .flex_none()
+                                            .w(px(super::EXPANDER))
+                                            .text_color(rgb(theme::text_muted()))
+                                            .tooltip(view.row_tooltip(tip))
+                                            .child("⋯"),
+                                    )
+                                })
+                                .when_some(branch.expanded, |d, expanded| {
+                                    let icon = if expanded {
+                                        crate::assets::CHEVRON_DOWN_ICON
+                                    } else {
+                                        crate::assets::CHEVRON_RIGHT_ICON
+                                    };
+                                    d.child(
+                                        super::row_chevron(("expand-process", row_ix), icon)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.table.focus_handle(cx).focus(window, cx);
+                                                this.set_branch(id, !expanded);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                        });
+                let jump = match selection {
                     Some(Selection::Process(id)) if !view.processes => {
                         let id = *id;
                         let button = super::row_chevron(
@@ -441,6 +496,7 @@ impl TableDelegate for AppsTable {
                         }));
                         Some(
                             super::child_indent()
+                                .when(branch.is_some(), |d| d.w(px(super::EXPANDER)))
                                 .ml_2()
                                 .flex()
                                 .justify_end()
@@ -451,12 +507,13 @@ impl TableDelegate for AppsTable {
                     _ => None,
                 };
                 let admin = target.is_some_and(|t| t.admin);
-                if jump.is_some() || admin {
+                if jump.is_some() || branch.is_some() || admin {
                     name = div()
                         .size_full()
                         .flex()
                         .items_center()
                         .children(jump)
+                        .children(branch)
                         .child(div().flex_1().min_w(gpui::px(0.)).h_full().child(name))
                         .when(admin, |d| {
                             d.child(

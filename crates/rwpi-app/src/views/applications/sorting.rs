@@ -37,6 +37,7 @@ type Pages = [Preferences; Page::ALL.len()];
 pub(super) struct TablePreferences {
     applications: Pages,
     processes: Pages,
+    pub(super) tree: bool,
     changed: bool,
 }
 
@@ -58,6 +59,11 @@ impl TablePreferences {
             &self.applications
         };
         &orders[page as usize]
+    }
+
+    pub(super) fn set_tree(&mut self, tree: bool) {
+        self.tree = tree;
+        self.changed = true;
     }
 
     pub(super) fn set(&mut self, processes: bool, page: Page, sort: Sort) {
@@ -139,6 +145,10 @@ impl TablePreferences {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
+            if key.trim() == "process_tree" {
+                saved.tree = value.trim() == "on";
+                continue;
+            }
             let Some((group, page)) = key.trim().split_once('.') else {
                 continue;
             };
@@ -176,6 +186,9 @@ impl TablePreferences {
 
     fn format(&self) -> String {
         let mut text = String::new();
+        if self.tree {
+            text.push_str("process_tree = on\n");
+        }
         for (group, orders) in [
             ("applications", &self.applications),
             ("processes", &self.processes),
@@ -208,6 +221,17 @@ impl TablePreferences {
 mod tests {
     use super::super::{col, cpu, network};
     use super::*;
+
+    #[test]
+    fn tree_mode_is_opt_in_and_shared_between_lists() {
+        let mut prefs = TablePreferences::parse("applications.cpu = Cpu desc");
+        assert!(!prefs.tree);
+        prefs.set_tree(true);
+        let mut saved = TablePreferences::parse(&prefs.format());
+        assert!(saved.tree);
+        saved.set_tree(false);
+        assert!(!TablePreferences::parse(&saved.format()).tree);
+    }
 
     #[test]
     fn layouts_are_per_list_page_and_period_and_keep_legacy_sorts() {

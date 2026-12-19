@@ -223,6 +223,7 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (period, disk) = data(view)?;
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&period.apps);
             cells(row, totals(period, disk, &ids), 8.)

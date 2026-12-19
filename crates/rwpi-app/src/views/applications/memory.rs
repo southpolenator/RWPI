@@ -353,8 +353,9 @@ pub(super) fn row(
     let a = &view.memory.as_ref()?.attribution;
     let marks = cx.global::<Settings>().uncertainty_marks;
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
-            let (applications, total) = totals(a, &view.rows, view.processes);
+            let (applications, total) = totals(a, view.filtered_rows(), view.processes);
             let row = view.totals_header(applications, total.processes.len());
             // The scan cannot tell what would be freed by closing several
             // independent entries together.

@@ -132,6 +132,7 @@ pub(super) fn row(
     let (period, npu) = data(view)?;
     let average = |busy| npu.share(busy, period.measured);
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&period.apps);
             let busy = busy_of(period, npu, &ids);

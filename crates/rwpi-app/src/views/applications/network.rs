@@ -273,6 +273,7 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (cpu, network) = (view.cpu.as_ref()?, view.network.as_ref()?);
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&cpu.apps);
             cells(row, &use_of(cpu, network, &ids), network, 8.)

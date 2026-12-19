@@ -195,6 +195,7 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (period, network) = data(view)?;
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&period.apps);
             cells(row, traffic_of(period, network, &ids), network, 8.)

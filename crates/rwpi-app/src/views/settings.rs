@@ -148,6 +148,7 @@ impl Group {
             Group::Table => {
                 s.type_column = d.type_column;
                 s.user_column = d.user_column;
+                s.exited_ancestors = d.exited_ancestors;
                 s.cache_misses = d.cache_misses;
                 s.totals = d.totals;
                 s.shading = d.shading;
@@ -846,6 +847,18 @@ impl SettingsDialog {
                     ),
                 ))
                 .child(row(
+                    tr::exited_ancestors(),
+                    Some(tr::show_exited_ancestors()),
+                    choice::switch(
+                        "applications-exited-ancestors",
+                        settings.exited_ancestors.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| {
+                            this.update(cx, |s| s.exited_ancestors = on_off(on))
+                        },
+                    ),
+                ))
+                .child(row(
                     tr::user_column(),
                     None,
                     choice::switch(
@@ -1461,7 +1474,13 @@ fn row(label: &'static str, tip: Option<&'static str>, control: impl IntoElement
                 .items_center()
                 .gap_1p5()
                 .text_sm()
-                .child(label)
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .child(label),
+                )
                 .when_some(tip, |d, tip| d.child(info(label, tip))),
         )
         .child(control)
@@ -1487,7 +1506,13 @@ fn sub_row(label: &'static str, tip: Option<&'static str>, control: impl IntoEle
                 .map(|d| if tr::rtl() { d.pr_4() } else { d.pl_4() })
                 .text_sm()
                 .text_color(rgb(theme::text_muted()))
-                .child(label)
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .child(label),
+                )
                 .when_some(tip, |d, tip| d.child(info(label, tip))),
         )
         .child(control)
@@ -1734,6 +1759,7 @@ mod tests {
             processes_tab: Switch::On,
             type_column: Switch::Off,
             user_column: Switch::Off,
+            exited_ancestors: Switch::On,
             cache_misses: Switch::On,
             totals: Switch::Off,
             shading: Switch::Off,

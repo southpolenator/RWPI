@@ -110,7 +110,7 @@ impl Target {
                     ids,
                 )
             }
-            TableRow::Exited { .. } | TableRow::Totals => return None,
+            TableRow::Ancestor(_) | TableRow::Exited { .. } | TableRow::Totals => return None,
         };
         let enabled = !ids.is_empty()
             && ids.iter().all(|&id| {

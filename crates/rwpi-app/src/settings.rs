@@ -44,6 +44,7 @@ const LANGUAGE_KEY: &str = "language";
 const THEME_KEY: &str = "theme";
 const PROCESSES_TAB_KEY: &str = "processes_tab";
 const TYPE_COLUMN_KEY: &str = "applications_type_column";
+const EXITED_ANCESTORS_KEY: &str = "applications_exited_ancestors";
 const USER_COLUMN_KEY: &str = "applications_user_column";
 const CACHE_MISSES_KEY: &str = "applications_cache_misses";
 const TOTALS_KEY: &str = "applications_totals";
@@ -555,6 +556,7 @@ pub struct Settings {
     /// Show the Type column in Applications and Processes.
     pub type_column: Switch,
     pub user_column: Switch,
+    pub exited_ancestors: Switch,
     pub cache_misses: Switch,
     /// Totals in the headers of Applications and Processes tables.
     pub totals: Switch,
@@ -599,6 +601,7 @@ impl Default for Settings {
             processes_tab: Switch::Off,
             type_column: Switch::On,
             user_column: Switch::On,
+            exited_ancestors: Switch::Off,
             cache_misses: Switch::Off,
             totals: Switch::On,
             shading: Switch::On,
@@ -689,6 +692,7 @@ impl Settings {
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 (PROCESSES_TAB_KEY, _) => parse_into(&mut settings.processes_tab, value),
                 (TYPE_COLUMN_KEY, _) => parse_into(&mut settings.type_column, value),
+                (EXITED_ANCESTORS_KEY, _) => parse_into(&mut settings.exited_ancestors, value),
                 (USER_COLUMN_KEY, _) => parse_into(&mut settings.user_column, value),
                 (CACHE_MISSES_KEY, _) => parse_into(&mut settings.cache_misses, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
@@ -734,6 +738,7 @@ impl Settings {
              {THEME_KEY} = {}\n\
              {PROCESSES_TAB_KEY} = {}\n\
              {TYPE_COLUMN_KEY} = {}\n\
+             {EXITED_ANCESTORS_KEY} = {}\n\
              {USER_COLUMN_KEY} = {}\n\
              {CACHE_MISSES_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
@@ -769,6 +774,7 @@ impl Settings {
             self.theme.key(),
             self.processes_tab.key(),
             self.type_column.key(),
+            self.exited_ancestors.key(),
             self.user_column.key(),
             self.cache_misses.key(),
             self.totals.key(),
@@ -831,6 +837,7 @@ mod tests {
             processes_tab: Switch::On,
             type_column: Switch::Off,
             user_column: Switch::Off,
+            exited_ancestors: Switch::On,
             cache_misses: Switch::On,
             totals: Switch::Off,
             shading: Switch::Off,

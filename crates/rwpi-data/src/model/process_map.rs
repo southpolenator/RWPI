@@ -135,7 +135,21 @@ impl AppMap {
     }
 }
 
+/// Links involving an exited instance. The table already has live parent links.
+#[derive(Default)]
+pub struct Ancestry {
+    pub parents: HashMap<ProcessId, ProcessId>,
+    pub exited: HashMap<ProcessId, ExitedAncestor>,
+}
+
+pub struct ExitedAncestor {
+    pub name: String,
+    pub app_key: String,
+}
+
 struct Entry {
+    /// Last observation or recorded exit, never the later discovery of an absence.
+    alive_until: u64,
     info: ProcessInfo,
     /// When it was found to have exited (FILETIME units); `None` while running.
     exited: Option<u64>,
@@ -170,6 +184,7 @@ impl ProcessMap {
                 Entry {
                     info: info.clone(),
                     exited: None,
+                    alive_until: now,
                 },
             );
         }
@@ -180,20 +195,84 @@ impl ProcessMap {
     /// Takes in processes known to have exited (from exit tracking); those it
     /// already knows keep what it knows of them.
     pub fn add_exited(&mut self, exited: &[ProcessInfo], now: u64) {
+        self.add_exited_at(exited.iter().map(|info| (info, 0)), now);
+    }
+
+    pub(crate) fn add_exited_at<'a>(
+        &mut self,
+        exited: impl Iterator<Item = (&'a ProcessInfo, u64)>,
+        now: u64,
+    ) {
         let mut added = false;
-        for info in exited {
+        for (info, exit_time) in exited {
             let entry = self.entries.entry(ProcessId::of(info)).or_insert_with(|| {
                 added = true;
                 Entry {
                     info: info.clone(),
                     exited: Some(now),
+                    alive_until: exit_time,
                 }
             });
             entry.exited.get_or_insert(now);
+            if exit_time != 0 {
+                entry.alive_until = exit_time;
+            }
         }
         if added {
             self.regroup();
         }
+    }
+
+    /// Only include links supported by the parent's observed lifetime. A PID
+    /// alone cannot bridge a gap between samples, even for a retained entry.
+    pub fn ancestry(&self) -> Ancestry {
+        let mut result = Ancestry::default();
+        if self.entries.values().all(|entry| entry.exited.is_none()) {
+            return result;
+        }
+        let mut by_pid = HashMap::<u32, Vec<ProcessId>>::new();
+        for &id in self.entries.keys() {
+            if id.create_time != 0 {
+                by_pid.entry(id.pid).or_default().push(id);
+            }
+        }
+        for (&child, entry) in &self.entries {
+            let pid = entry.info.parent_pid;
+            if pid == 0 || pid == child.pid {
+                continue;
+            }
+            let Some(parent) = by_pid
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| id.create_time <= child.create_time)
+                .max_by_key(|id| id.create_time)
+            else {
+                continue;
+            };
+            let p = &self.entries[&parent];
+            if p.exited.is_some() {
+                if p.alive_until < child.create_time {
+                    continue;
+                }
+                result
+                    .exited
+                    .entry(parent)
+                    .or_insert_with(|| ExitedAncestor {
+                        name: p.info.name.clone(),
+                        app_key: self
+                            .apps
+                            .group_of(parent)
+                            .map(|i| self.apps.groups()[i].key.clone())
+                            .unwrap_or_default(),
+                    });
+            } else if entry.exited.is_none() {
+                continue;
+            }
+            result.parents.insert(child, parent);
+        }
+        result
     }
 
     pub fn apps(&self) -> &AppMap {
@@ -360,6 +439,26 @@ mod tests {
         map.update(std::slice::from_ref(&parent), 100);
         map.add_exited(std::slice::from_ref(&short_lived), 110);
         assert_eq!(key_of(&map, &short_lived).as_deref(), Some("app:code.exe"));
+    }
+
+    #[test]
+    fn ancestry_needs_evidence_of_a_parent_alive_at_creation() {
+        let root = process(1, 0, "root.exe", 1);
+        let parent = process(2, 1, "launcher.exe", 2);
+        let child = process(3, 2, "browser.exe", 5);
+        let replacement = process(2, 0, "other.exe", 8);
+        let mut map = ProcessMap::new();
+        map.update(&[root.clone(), parent.clone()], 3);
+        let running = [root.clone(), child.clone(), replacement];
+        map.update(&running, 10);
+        assert!(!map.ancestry().parents.contains_key(&ProcessId::of(&child)));
+        map.add_exited_at([(&parent, 6)].into_iter(), 10);
+        map.update(&running, 20 + EXITED_RETENTION);
+        let chain = map.ancestry();
+        let middle = chain.parents[&ProcessId::of(&child)];
+        assert_eq!(middle, ProcessId::of(&parent));
+        assert_eq!(chain.exited[&middle].name, "launcher.exe");
+        assert_eq!(chain.parents[&middle], ProcessId::of(&root));
     }
 
     #[test]

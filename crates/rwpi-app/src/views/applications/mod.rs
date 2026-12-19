@@ -30,6 +30,7 @@ mod sorting;
 mod summary;
 mod summary_period;
 mod table;
+mod tree;
 
 use crate::i18n as tr;
 use std::cmp::Ordering;
@@ -64,7 +65,7 @@ use rwpi_data::model::disk::{AppsDisk, DiskPeriod};
 use rwpi_data::model::gpu::{AppsGpu, EngineKind, GpuInfo, GpuPeriod};
 use rwpi_data::model::network::{AppsNetwork, NetworkPeriod};
 use rwpi_data::model::npu::{AppsNpu, NpuPeriod};
-use rwpi_data::model::process_map::ProcessId;
+use rwpi_data::model::process_map::{Ancestry, ProcessId};
 use rwpi_data::model::roles::MAIN_ROLE;
 
 use crate::{
@@ -498,6 +499,8 @@ enum TableRow {
     App(usize),
     /// Indices in the page's data, shared by expanded and flat rows.
     Process { app: usize, process: usize },
+    /// A retained ancestor outside the sample. It has no figures or row actions.
+    Ancestor(ProcessId),
     /// The exited processes of an expanded application with more than
     /// `EXITED_ROWS` of them, as one row.
     Exited { app: usize },
@@ -528,8 +531,19 @@ where
 /// the table.
 const EXITED_ROWS: usize = 3;
 
+#[derive(Default)]
+struct RowOptions<'a> {
+    selected: Option<&'a Selection>,
+    /// None for a flat list. Trees start fully expanded.
+    collapsed: Option<&'a HashSet<ProcessId>>,
+    ancestry: Option<&'a Ancestry>,
+    show_ancestors: bool,
+    reveal: bool,
+}
+
 /// A page's table in display order.
 struct Rows {
+    tree: Option<tree::Tree>,
     targets: Vec<Option<actions::Target>>,
     rows: Vec<TableRow>,
     /// The selected application or the selected process's owner, if listed.
@@ -543,9 +557,20 @@ impl Rows {
     fn new(
         source: &impl TableSource,
         accounts: &Accounts,
-        rows: Vec<TableRow>,
-        selection: Option<&Selection>,
+        mut rows: Vec<TableRow>,
+        options: RowOptions<'_>,
     ) -> Self {
+        let selection = options.selected;
+        let tree = options.collapsed.map(|collapsed| {
+            tree::Tree::arrange(
+                source,
+                &mut rows,
+                collapsed,
+                selection.filter(|_| options.reveal),
+                options.ancestry,
+                options.show_ancestors,
+            )
+        });
         let targets: Vec<_> = rows
             .iter()
             .map(|&row| actions::Target::of(source, row, accounts))
@@ -563,6 +588,7 @@ impl Rows {
             _ => None,
         };
         Self {
+            tree,
             rows,
             targets,
             focus,
@@ -582,8 +608,8 @@ fn matches_query(s: &impl TableSource, app: usize, query: &str) -> bool {
 
 /// The applications of kind `filter` (all when `None`) whose name or
 /// processes' names contain `query` (case-insensitive), sorted by `sort`, each
-/// followed by its processes when its key is in `expanded`. Running processes
-/// come first, then exited ones (summed up in one row when there are
+/// followed by its processes when its key is in `expanded`. In flat mode running
+/// processes come first, then exited ones (summed up in one row when there are
 /// more than `EXITED_ROWS`). Ties are ordered by name (applications) or PID
 /// (processes), so rows keep their places across samples.
 fn table_rows(
@@ -593,7 +619,7 @@ fn table_rows(
     query: &str,
     sort: Sort,
     expanded: &HashSet<String>,
-    selected: Option<&Selection>,
+    options: RowOptions<'_>,
 ) -> Rows {
     let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
     let app_names = |a: usize, b: usize| {
@@ -651,12 +677,17 @@ fn table_rows(
                     column => s.compare_processes(a, b, column),
                 };
                 sort.apply(order)
-                    .then_with(|| s.process(a).pid.cmp(&s.process(b).pid))
+                    .then_with(|| s.process(a).id().cmp(&s.process(b).id()))
             });
+            let process_row = |process| TableRow::Process { app: i, process };
+            if options.collapsed.is_some() {
+                // Even exited processes can be parents of running helpers.
+                rows.extend(processes.into_iter().map(process_row));
+                continue;
+            }
             let (exited, running): (Vec<usize>, Vec<usize>) = processes
                 .into_iter()
                 .partition(|&p| s.process(p).exit.is_some());
-            let process_row = |process| TableRow::Process { app: i, process };
             rows.extend(running.into_iter().map(process_row));
             if exited.len() > EXITED_ROWS {
                 rows.push(TableRow::Exited { app: i });
@@ -665,7 +696,7 @@ fn table_rows(
             }
         }
     }
-    Rows::new(s, accounts, rows, selected)
+    Rows::new(s, accounts, rows, options)
 }
 
 /// Data a page shows.
@@ -900,6 +931,7 @@ enum Selection {
 
 /// Each grouping keeps its own filters, cursor and detail panel selection.
 struct ListState {
+    collapsed: HashSet<ProcessId>,
     selected: Option<Selection>,
     /// Keyboard navigation moves the highlight independently of the detail panel.
     cursor: Option<Selection>,
@@ -949,6 +981,8 @@ pub struct ApplicationsView {
     processes: bool,
     show_type: bool,
     show_user: bool,
+    show_ancestors: bool,
+    ancestry: Arc<Ancestry>,
     show_cache_misses: bool,
     cache_demand: Option<Demand>,
     accounts: Arc<Accounts>,
@@ -985,6 +1019,7 @@ pub struct ApplicationsView {
     summary_totals: Option<summary::Totals>,
     /// The shown page's rows, in display order, as the table lists them.
     rows: Vec<TableRow>,
+    tree: Option<tree::Tree>,
     table: Entity<TableState<AppsTable>>,
     /// Width of the page and of the table, as last laid out.
     width: Pixels,
@@ -1070,6 +1105,7 @@ impl ApplicationsView {
             })
             .detach();
             ListState {
+                collapsed: HashSet::new(),
                 selected: None,
                 cursor: None,
                 filter: None,
@@ -1128,6 +1164,8 @@ impl ApplicationsView {
             processes: false,
             show_type: cx.global::<Settings>().type_column.is_on(),
             show_user: cx.global::<Settings>().user_column.is_on(),
+            show_ancestors: cx.global::<Settings>().exited_ancestors.is_on(),
+            ancestry: Default::default(),
             show_cache_misses: cx.global::<Settings>().cache_misses.is_on(),
             cache_demand: None,
             accounts: Default::default(),
@@ -1153,6 +1191,7 @@ impl ApplicationsView {
             updated_at: None,
             summary_totals: None,
             rows: Vec::new(),
+            tree: None,
             table,
             width: px(0.),
             table_width: px(0.),
@@ -1201,6 +1240,7 @@ impl ApplicationsView {
         }
         self.accounts = data.accounts.clone();
         self.process_icons = data.process_icons.clone();
+        self.ancestry = data.ancestry.clone();
         if data.period_reset() > seen {
             self.period_data = None;
             self.power_period = None;
@@ -1257,6 +1297,7 @@ impl ApplicationsView {
         let settings = cx.global::<Settings>();
         self.show_type = settings.type_column.is_on();
         self.show_user = settings.user_column.is_on();
+        self.show_ancestors = settings.exited_ancestors.is_on();
         self.show_cache_misses = settings.cache_misses.is_on();
         self.schedule = settings.applications_schedule(self.power);
         for demand in self.demands.iter().flatten() {
@@ -1630,12 +1671,11 @@ impl ApplicationsView {
     /// when even the menus do not fit.
     fn controls(&self, fit: Fit, cx: &mut Context<Self>) -> Div {
         let compact = fit != Fit::Wide;
-        // No `min_w(0)`: the group keeps the filter's minimum and Show, so when
-        // they and the options do not fit the options wrap onto a line of their own
-        // instead of overlapping Show.
+        // Keep the switch next to Show, allowing long labels to wrap on narrow pages.
         let filters = div()
             .flex_1()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
@@ -1663,6 +1703,18 @@ impl ApplicationsView {
                 cx,
                 |this, kind, cx| {
                     this.list.filter = kind;
+                    cx.notify();
+                },
+            ))
+            .child(choice::labeled_switch(
+                "process-tree",
+                tr::process_tree(),
+                self.preferences.tree,
+                cx,
+                |this, tree, cx| {
+                    this.preferences.set_tree(tree);
+                    this.focus_table = true;
+                    this.reveal_cursor = true;
                     cx.notify();
                 },
             ));
@@ -1716,7 +1768,14 @@ impl ApplicationsView {
     /// it out, so only rows in view are built.
     fn row_cells(&mut self, i: usize, cx: &mut Context<Self>) -> Option<RowCells> {
         let row = *self.rows.get(i)?;
+        if let TableRow::Ancestor(id) = row {
+            return self.ancestor_row(i, id);
+        }
         self.table_row(i, row, cx)
+    }
+
+    fn filtered_rows(&self) -> &[TableRow] {
+        self.tree.as_ref().map_or(&self.rows, |tree| &tree.all)
     }
 
     /// Start the header totals and collect the indices used by this page's sample.
@@ -1726,7 +1785,7 @@ impl ApplicationsView {
     {
         let mut applications = 0;
         let mut processes = Vec::new();
-        for (app, ids) in contributors(apps, &self.rows, self.processes) {
+        for (app, ids) in contributors(apps, self.filtered_rows(), self.processes) {
             applications += usize::from(app.is_some());
             processes.extend_from_slice(ids);
         }
@@ -2106,6 +2165,7 @@ impl Render for ApplicationsView {
             (Page::Power, _) => energy::rows(self),
         };
         let Some(Rows {
+            mut tree,
             rows,
             targets,
             selected,
@@ -2159,8 +2219,15 @@ impl Render for ApplicationsView {
             self.data.read(cx).request(AppPart::Cpu);
         }
 
+        if let Some(tree) = &mut tree {
+            for id in tree.opened.drain() {
+                self.list.collapsed.remove(&id);
+            }
+        }
+        self.tree = tree;
+        self.rows = rows;
         self.summary_totals = (self.page == Page::Summary && !since_clear)
-            .then(|| summary::totals(self, &rows))
+            .then(|| summary::totals(self, self.filtered_rows()))
             .flatten();
         let detail = if let Some(row @ TableRow::Process { .. }) = focus {
             self.process_detail(row, &columns, cx)
@@ -2192,10 +2259,9 @@ impl Render for ApplicationsView {
         } else {
             tr::no_application_matches_the_filters()
         };
-        let count = rows.len();
+        let count = self.rows.len();
         let totals = count > 0 && cx.global::<Settings>().totals.is_on();
         self.targets = targets;
-        self.rows = rows;
         let cursor = std::mem::take(&mut self.reveal_cursor)
             .then(|| self.cursor_index())
             .flatten();
@@ -2886,7 +2952,16 @@ mod tests {
             a,
             mode: SharedMode::Fair,
         };
-        table_rows(&source, &Accounts::new(), filter, "", sort, expanded, None).rows
+        table_rows(
+            &source,
+            &Accounts::new(),
+            filter,
+            "",
+            sort,
+            expanded,
+            RowOptions::default(),
+        )
+        .rows
     }
 
     fn sorted(apps: Vec<AppAttribution>, sort: Sort) -> Vec<String> {
@@ -2905,7 +2980,10 @@ mod tests {
             .into_iter()
             .map(|row| match row {
                 TableRow::App(i) => a.apps[i].name.clone(),
-                TableRow::Totals | TableRow::Process { .. } | TableRow::Exited { .. } => {
+                TableRow::Ancestor(_)
+                | TableRow::Totals
+                | TableRow::Process { .. }
+                | TableRow::Exited { .. } => {
                     unreachable!("nothing is expanded")
                 }
             })
@@ -3083,7 +3161,7 @@ mod tests {
                 query,
                 by_name,
                 &HashSet::new(),
-                None,
+                RowOptions::default(),
             )
             .rows
         };
@@ -3108,7 +3186,15 @@ mod tests {
             mode: SharedMode::Fair,
         };
         let list = |filter, text, sort| {
-            processes::process_rows(&source, &Accounts::new(), filter, text, sort, None).rows
+            processes::process_rows(
+                &source,
+                &Accounts::new(),
+                filter,
+                text,
+                sort,
+                RowOptions::default(),
+            )
+            .rows
         };
         let first = TableRow::Process { app: 0, process: 0 };
         let second = TableRow::Process { app: 0, process: 1 };
@@ -3157,7 +3243,8 @@ mod tests {
             })
             .collect();
         let sort = Sort::by(Column::Cpu).clicked(Column::User);
-        let flat = processes::process_rows(&source, &accounts, None, "", sort, None);
+        let flat =
+            processes::process_rows(&source, &accounts, None, "", sort, RowOptions::default());
         let grouped = table_rows(
             &source,
             &accounts,
@@ -3165,7 +3252,7 @@ mod tests {
             "",
             sort,
             &HashSet::from(["b".into()]),
-            None,
+            RowOptions::default(),
         );
         let first = TableRow::Process { app: 0, process: 0 };
         let second = TableRow::Process { app: 0, process: 1 };
@@ -3275,7 +3362,10 @@ mod tests {
                 query,
                 Sort::by(Column::Cpu),
                 expanded,
-                Some(&selected),
+                RowOptions {
+                    selected: Some(&selected),
+                    ..Default::default()
+                },
             )
         };
         let shown = list(&data, &expanded, "");
@@ -3301,7 +3391,15 @@ mod tests {
         let source = cpu::Source { cpu: &cpu };
         let sort = Sort::by(Column::Cpu);
         let expanded = ["app".to_owned()].into();
-        let groups = table_rows(&source, &Accounts::new(), None, "", sort, &expanded, None);
+        let groups = table_rows(
+            &source,
+            &Accounts::new(),
+            None,
+            "",
+            sort,
+            &expanded,
+            RowOptions::default(),
+        );
         let usage = |rows: &Rows, flat| {
             let indices: Vec<_> = contributors(&cpu.apps, &rows.rows, flat)
                 .flat_map(|(_, ids)| ids.iter().copied())
@@ -3312,7 +3410,14 @@ mod tests {
             usage(&groups, false),
             0.25 + 0.125 * (EXITED_ROWS + 1) as f64
         );
-        let filtered = processes::process_rows(&source, &Accounts::new(), None, "10", sort, None);
+        let filtered = processes::process_rows(
+            &source,
+            &Accounts::new(),
+            None,
+            "10",
+            sort,
+            RowOptions::default(),
+        );
         assert_eq!(usage(&filtered, true), 0.125);
     }
 
@@ -3333,7 +3438,10 @@ mod tests {
                 None,
                 query,
                 Sort::by(Column::Cpu),
-                Some(&Selection::Process(selected)),
+                RowOptions {
+                    selected: Some(&Selection::Process(selected)),
+                    ..Default::default()
+                },
             )
         };
         let all = list(&data, "");
@@ -3362,7 +3470,7 @@ mod tests {
                 "",
                 sort,
                 &expanded,
-                None,
+                RowOptions::default(),
             )
             .rows
         };
@@ -3611,7 +3719,10 @@ mod tests {
                 "",
                 sort,
                 &none,
-                selection.as_ref(),
+                RowOptions {
+                    selected: selection.as_ref(),
+                    ..Default::default()
+                },
             )
             .selected
         };
@@ -3652,7 +3763,10 @@ mod tests {
                 .into_iter()
                 .filter_map(|row| match row {
                     TableRow::Process { process, .. } => Some(a.processes[process].pid),
-                    TableRow::Totals | TableRow::App(_) | TableRow::Exited { .. } => None,
+                    TableRow::Ancestor(_)
+                    | TableRow::Totals
+                    | TableRow::App(_)
+                    | TableRow::Exited { .. } => None,
                 })
                 .collect::<Vec<_>>()
         };

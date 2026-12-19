@@ -36,7 +36,7 @@ use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
 use crate::model::power::EnergyEstimate;
-use crate::model::process_map::{ProcessId, ProcessMap};
+use crate::model::process_map::{Ancestry, ProcessId, ProcessMap};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::channel::Sender;
@@ -143,6 +143,9 @@ pub struct Control {
 /// One pass: what was asked for at the time.
 #[derive(Serialize, Deserialize)]
 pub struct Reading {
+    /// Retained parent links from the local worker, never sent to the service.
+    #[serde(skip)]
+    pub ancestry: Arc<Ancestry>,
     /// File identities already known locally, including period exits.
     #[serde(skip)]
     pub process_icons: Arc<ProcessIcons>,
@@ -524,6 +527,7 @@ fn collect(
         None
     };
     Ok(Reading {
+        ancestry: Arc::new(collectors.map.ancestry()),
         process_icons: Arc::new(process_icons(&collectors.map)),
         accounts: collectors.accounts.sample(&collectors.map, privileged),
         taken: Instant::now(),

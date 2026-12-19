@@ -305,6 +305,7 @@ pub(super) fn row(
     let period = period(view)?;
     let yes = |b: bool| if b { tr::yes_lower() } else { "" }.to_string();
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&period.apps);
             let (usage, started, exited) = totals(period, &ids);

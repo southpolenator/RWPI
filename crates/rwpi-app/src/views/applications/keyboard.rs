@@ -69,8 +69,22 @@ impl ApplicationsView {
             let Some(target) = self.cursor_index().and_then(|i| self.targets[i].as_ref()) else {
                 return;
             };
-            match key {
-                "left" | "right" if !self.processes => {
+            match (key, self.process_branch(&target.selection)) {
+                ("left" | "right", Some((id, branch))) => {
+                    let expand = key == "right";
+                    if branch.expanded == Some(!expand) {
+                        self.set_branch(id, expand);
+                    } else if !expand {
+                        if let Some(parent) = branch.parent {
+                            self.list.cursor = Some(Selection::Process(parent));
+                        } else if !self.processes {
+                            self.list.cursor.clone_from(&target.destination);
+                        }
+                    }
+                    self.reveal_cursor = true;
+                    cx.notify();
+                }
+                ("left" | "right", None) if !self.processes => {
                     if let Some(app) = change_expansion(
                         &mut self.expanded,
                         key,
@@ -82,9 +96,9 @@ impl ApplicationsView {
                         cx.notify();
                     }
                 }
-                "enter" => self.select(target.selection.clone(), cx),
-                "delete" => self.confirm_end(target.clone(), window, cx),
-                "p" if !self.processes => {
+                ("enter", _) => self.select(target.selection.clone(), cx),
+                ("delete", _) => self.confirm_end(target.clone(), window, cx),
+                ("p", _) if !self.processes => {
                     let process = match &target.selection {
                         Selection::App(_) => target.destination.as_ref(),
                         process => Some(process),
@@ -93,7 +107,7 @@ impl ApplicationsView {
                         self.go_to(process.clone(), cx);
                     }
                 }
-                "a" if matches!(target.selection, Selection::Process(_)) => {
+                ("a", _) if matches!(target.selection, Selection::Process(_)) => {
                     if let Some(app) = &target.destination {
                         self.go_to(app.clone(), cx);
                     }

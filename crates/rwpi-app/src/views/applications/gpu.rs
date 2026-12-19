@@ -349,6 +349,7 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (cpu, gpu) = data(view)?;
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&cpu.apps);
             cells(view, row, gpu, &figures(view, cpu, gpu, &ids), 8., true)

@@ -321,10 +321,11 @@ pub(super) fn row(
         network(view).map(|n| format_bytes(traffic_of(period, n, processes).external_bytes()))
     };
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&period.apps);
             let time = ids.iter().map(|&i| period.processes[i].totals.time()).sum();
-            let ram = memory.map(|m| fair_ram(period, m, &view.rows, view.processes));
+            let ram = memory.map(|m| fair_ram(period, m, view.filtered_rows(), view.processes));
             row.child(super::summary::total_ram(ram, units))
                 .child(cell(units.cpu(period.share(time))))
                 .children(data(&ids).map(cell))

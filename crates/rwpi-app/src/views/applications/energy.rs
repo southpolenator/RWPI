@@ -300,6 +300,7 @@ pub(super) fn row(
 ) -> Option<RowCells> {
     let (cpu, energy) = data(view)?;
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&cpu.apps);
             cells(row, view, power_of(cpu, energy, &ids), 8.)
@@ -449,7 +450,7 @@ mod tests {
 
     #[test]
     fn power_period_preserves_selection_when_an_exited_process_has_the_same_pid() {
-        use super::super::{processes, Accounts, Selection, Sort};
+        use super::super::{processes, Accounts, RowOptions, Selection, Sort};
         use rwpi_data::model::app_cpu::AppCpu;
         let process = |create_time| ProcessCpu {
             pid: 42,
@@ -473,7 +474,10 @@ mod tests {
                 None,
                 "42",
                 Sort::by(Column::Power),
-                Some(&current),
+                RowOptions {
+                    selected: Some(&current),
+                    ..Default::default()
+                },
             )
             .focus
         };

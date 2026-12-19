@@ -383,8 +383,10 @@ mod imp {
     /// Has `map` know processes that exited, so their figures can be grouped.
     fn add_exited(map: &mut ProcessMap, exited: &[ExitedProcess]) {
         if !exited.is_empty() {
-            let infos: Vec<_> = exited.iter().map(|e| e.info.clone()).collect();
-            map.add_exited(&infos, power::filetime_now());
+            map.add_exited_at(
+                exited.iter().map(|e| (&e.info, e.exit.time)),
+                power::filetime_now(),
+            );
         }
     }
 

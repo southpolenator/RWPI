@@ -388,6 +388,7 @@ pub(super) fn row(
         .as_ref()
         .filter(|_| cx.global::<Settings>().shading.is_on());
     Some(match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => return totals_row(view),
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;

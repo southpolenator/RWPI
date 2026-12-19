@@ -1,4 +1,4 @@
-//! A flat projection of the same sample as the grouped Applications table.
+//! Individual processes from the same sample as the grouped Applications table.
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Div, EventEmitter};
 use rwpi_data::model::apps::AppKind;
@@ -6,8 +6,8 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::{
     expanded_process_name, name_cell, process_tooltip, role_badge, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells, Rows, Selection,
-    Sort, TableRow, TableSource,
+    ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells, RowOptions, Rows,
+    Selection, Sort, TableRow, TableSource,
 };
 use crate::{
     components::{
@@ -21,6 +21,15 @@ pub struct GroupingChanged;
 impl EventEmitter<GroupingChanged> for ApplicationsView {}
 
 impl ProcessIdentity<'_> {
+    pub(super) fn is_parent_of(&self, child: &ProcessIdentity) -> bool {
+        child.parent_pid != 0
+            && child.parent_pid != child.pid
+            && self.pid == child.parent_pid
+            && self.create_time != 0
+            && self.create_time <= child.create_time
+            && self.exit.is_none_or(|exit| exit.time >= child.create_time)
+    }
+
     pub(super) fn id(&self) -> ProcessId {
         ProcessId {
             pid: self.pid,
@@ -35,7 +44,7 @@ pub(super) fn process_rows(
     filter: Option<AppKind>,
     query: &str,
     sort: Sort,
-    selected: Option<&Selection>,
+    options: RowOptions<'_>,
 ) -> Rows {
     let query = query.trim().to_lowercase();
     let pid = query.parse::<u32>().ok();
@@ -78,7 +87,7 @@ pub(super) fn process_rows(
         .into_iter()
         .map(|(app, process)| TableRow::Process { app, process })
         .collect();
-    Rows::new(source, accounts, rows, selected)
+    Rows::new(source, accounts, rows, options)
 }
 
 // A PID alone can name a different process by the time a sample is taken.
@@ -87,18 +96,10 @@ fn parent_id<'a, T>(child: &ProcessIdentity<'_>, processes: &'a [T]) -> Option<P
 where
     ProcessIdentity<'a>: From<&'a T>,
 {
-    if child.parent_pid == 0 || child.parent_pid == child.pid {
-        return None;
-    }
     processes
         .iter()
         .map(ProcessIdentity::from)
-        .filter(|p| {
-            p.pid == child.parent_pid
-                && p.create_time != 0
-                && p.create_time <= child.create_time
-                && p.exit.is_none_or(|exit| exit.time >= child.create_time)
-        })
+        .filter(|p| p.is_parent_of(child))
         .max_by_key(|p| p.create_time)
         .map(|p| p.id())
 }
@@ -161,6 +162,13 @@ impl ApplicationsView {
 
     pub(super) fn table_rows(&self, source: &impl TableSource) -> Rows {
         let list = &self.list;
+        let options = RowOptions {
+            selected: list.selected.as_ref(),
+            collapsed: self.preferences.tree.then_some(&list.collapsed),
+            reveal: self.reveal,
+            ancestry: Some(&self.ancestry),
+            show_ancestors: self.show_ancestors,
+        };
         if self.processes {
             process_rows(
                 source,
@@ -168,7 +176,7 @@ impl ApplicationsView {
                 list.filter,
                 &list.query,
                 self.active_sort,
-                list.selected.as_ref(),
+                options,
             )
         } else {
             table_rows(
@@ -178,7 +186,7 @@ impl ApplicationsView {
                 &list.query,
                 self.active_sort,
                 &self.expanded,
-                list.selected.as_ref(),
+                options,
             )
         }
     }
@@ -195,10 +203,19 @@ impl ApplicationsView {
     }
 
     pub(super) fn process_row(&self, row: usize, p: ProcessIdentity, app: AppIdentity) -> RowCells {
+        let missing = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.branches.get(&p.id()))
+            .and_then(|branch| branch.missing_parent);
+        let mut tip = process_tooltip(&p);
+        if let Some(pid) = missing {
+            tip = format!("{} {pid} · {}\n{tip}", tr::parent_pid(), tr::unknown());
+        }
         let name = name_cell()
             .id(("process-name", row))
             .gap_2()
-            .tooltip(self.row_tooltip(process_tooltip(&p)))
+            .tooltip(self.row_tooltip(tip))
             .child(self.process_icon(&app, &p));
         let (name, pid) = if self.processes {
             let name = name
@@ -212,6 +229,16 @@ impl ApplicationsView {
         } else {
             (expanded_process_name(name, &p, app.image), div())
         };
+        let name = name.when_some(missing, |d, pid| {
+            d.child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::text_muted()))
+                    .child(format!("PPID {pid} ?")),
+            )
+        });
         RowCells::new(name, Some(app.kind), pid).dim(p.exit.is_some())
     }
 

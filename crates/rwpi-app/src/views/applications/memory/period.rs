@@ -171,9 +171,10 @@ pub(in crate::views::applications) fn row(
 ) -> Option<RowCells> {
     let source = Source::of(view)?;
     let (header, peaks, misses, single) = match row {
+        TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let filtered = view.list.filter.is_some() || !view.list.query.trim().is_empty();
-            let t = source.totals(&view.rows, view.processes, filtered);
+            let t = source.totals(view.filtered_rows(), view.processes, filtered);
             (
                 view.totals_header(t.count, t.processes),
                 t.peaks,

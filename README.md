@@ -85,6 +85,30 @@ name, or enter a complete PID. Click a column to sort or a process to see its
 details, including the parent PID. On CPU, choose **Last refresh** to inspect
 its busiest threads.
 
+Turn on **Process tree** beside the filters to see which process started
+each helper. In **Applications**, expand an application to see its own
+processes as a tree. In **Processes**, the tree follows parent links across
+applications. A later process with the same PID cannot inherit children.
+
+When an exited parent drops out of the table, RWPI connects its children to
+the nearest visible ancestor it can verify. Hover over **⋯** to see the
+skipped parent’s name and PID. The details panel keeps the original parent
+PID. If Windows reports a parent PID but RWPI has no matching process or
+recorded link, the child stays at the top level. A label such as **PPID
+24372 ?** shows the missing parent’s PID. A parent hidden by a filter or
+listed under another application does not trigger this label.
+
+To see the missing steps, turn on **Settings › Applications › Table ›
+Exited ancestors**. These dimmed rows have no resource figures or actions
+and do not affect totals. Exited processes with readings
+of their own remain in the table in either mode, including in **Since clear**.
+
+Branches start open. Click a chevron to collapse or expand a branch.
+Sorting orders the roots and each set of siblings separately. Collapsing
+a branch leaves the totals unchanged. Each view keeps its branch choices
+across refreshes. RWPI remembers the **Process tree** switch for both views
+when you close the window. Turn it off to return to the flat list.
+
 Application rows show the application's EXE icon. Process rows, including
 expanded children, use the process's own icon. RWPI tries the hosted DLL
 when it can identify one, then the process EXE, then the application icon.
@@ -224,7 +248,7 @@ With the Applications or Processes table focused, use these shortcuts.
 | Key | Action |
 | --- | --- |
 | **↑** / **↓** | Move the highlight one row. |
-| **←** / **→** | Collapse or expand the highlighted application. On a child, **←** collapses the group and highlights its application. |
+| **←** / **→** | Collapse or expand the highlighted application or process branch. In a tree, **←** on a leaf or collapsed branch moves to its parent. In a flat list, **←** on a child collapses its application. |
 | **Page Up** / **Page Down** | Move one page. |
 | **Home** / **End** | Jump to the first or last row. |
 | **1**–**9**, **0** | Sort by the first through tenth visible columns. Press again to reverse the order. |
@@ -256,7 +280,7 @@ processes, even if it has only one. Click an indented process to see its
 details on the right. Click its double chevron or press **P** with the process
 highlighted to select it in **Processes**.
 Click the application name in the process details to go back. A direct jump
-clears filters in the destination if they hide the requested row.
+opens the branches leading to the process and clears filters if needed.
 
 To put **Processes** on the main toolbar, open **Settings › Applications › Navigation**
 and choose **Separate toolbar tab**. With short labels, the tabs read **Apps**

@@ -62,6 +62,7 @@ fn apply_settings(options: &mut Options, settings: &Settings) {
 }
 
 pub struct AppsData {
+    pub ancestry: Arc<rwpi_data::model::process_map::Ancestry>,
     pub process_icons: Arc<rwpi_data::collectors::icon::ProcessIcons>,
     pub accounts: Arc<rwpi_data::collectors::process_control::Accounts>,
     worker: Worker,
@@ -123,6 +124,7 @@ impl AppsData {
         });
         Self {
             worker,
+            ancestry: Default::default(),
             process_icons: Default::default(),
             accounts: Default::default(),
             control,
@@ -150,6 +152,7 @@ impl AppsData {
     }
 
     fn receive(&mut self, reading: Reading) {
+        self.ancestry = reading.ancestry;
         self.process_icons = reading.process_icons;
         self.accounts = reading.accounts;
         self.seq += 1;

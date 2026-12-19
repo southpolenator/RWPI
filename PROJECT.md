@@ -469,6 +469,27 @@ catalog. Check long headings, tooltips and controls in the app too.
   application or the executable. A numeric query selects an exact PID.
   The PID column replaces the process count. Details reuse the page's values
   and the CPU sample's thread information. Grouping changes no demands.
+  The Process tree switch beside the filters defaults to off. Both lists
+  share the setting (`process_tree = on` in `sorts.txt`). Each list keeps
+  its own collapsed process instances (PID and creation time) across
+  refreshes. `applications/tree.rs` groups the sorted, filtered rows by
+  parent, preserving sibling order in an iterative depth-first traversal.
+  Application headers delimit independent trees. In Processes, parents
+  can belong to another application. Parent navigation and the tree use
+  the same lifetime check. A direct jump opens the target's ancestors.
+  When a parent drops out of the sample, the tree follows retained links
+  through exited processes to the nearest visible ancestor. A missing
+  link or a hidden live parent ends the chain. The ellipsis identifies
+  a skipped parent. A root with a nonzero parent PID that cannot be
+  resolved in the full sample or retained history shows `PPID <number> ?`.
+  Looking up parents before filtering distinguishes missing parents from
+  known parents outside a group or filter.
+  Settings › Applications › Table › Exited ancestors
+  (`applications_exited_ancestors`, off by default)
+  inserts one dimmed `TableRow::Ancestor` per retained instance at the
+  position of its first sorted child. These rows have no figures, targets
+  or account actions. The keyboard skips them. Exits with measurements
+  keep their individual rows in both tree modes.
   In both lists the sortable Type column follows the name by default. Settings ›
   Applications › Table › Type column (`applications_type_column = on` by
   default) controls both lists. When hidden, a Type sort displays rows in
@@ -505,8 +526,9 @@ catalog. Check long headings, tooltips and controls in the app too.
 - **Table keyboard navigation** in `applications/keyboard.rs` keeps a cursor
   for each grouping, keyed by application or by PID and creation time.
   Up/Down, Page Up/Down and Home/End skip totals and grouped exits.
-  Right expands the highlighted application. Left collapses it and moves
-  the cursor to the application if a child was highlighted.
+  Right expands the highlighted application or process branch. Left
+  collapses it. From a leaf or closed branch in a tree, Left moves to
+  its parent. From a flat child, Left collapses its application.
   Enter uses the row click handler. Digits sort by visible column order,
   with 0 for the tenth column. P and A use the displayed sample to jump
   between an application and its processes. P prefers a running main process,
@@ -535,8 +557,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   fit, shown only then) and, at their end, a chip with the schedule (and "On
   battery"), when the data is from and the refresh button; under it, on the
   left, the name filter (gpui-component `Input`: the application's name or one
-  of its processes' image names, case-insensitive) and Show (kind), on the
-  right Summary's Values, Memory's Shared pages and Bars, and the Period with
+  of its processes' image names, case-insensitive), Show (kind) and the
+  Process tree switch, on the right Summary's Values, Memory's Shared pages and Bars, and the Period with
   Clear (always buttons: it changes what the figures mean); the table, which
   takes the height left (and the detail panel beside it, 360 px wide until
   its left edge is dragged, gpui-component's `resize_handle`: at least
@@ -584,7 +606,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   center their labels vertically. Empty tables and tables with totals
   switched off use the standard single-line header.
   `contributors` takes only the filtered applications or the individual
-  processes in the flat list, so expanding a group never counts it twice.
+  processes in Processes. `filtered_rows` includes collapsed descendants,
+  so expansion changes neither totals nor Summary shading.
   Each page uses its own sample and columns. GPU use comes from the busiest
   engine after combining the listed work. GPU memory totals require the
   allocation trace. Memory sums the selected full or fair shares at the
@@ -2316,8 +2339,8 @@ readings would never be seen. Windows does not add a child's time to its parent.
 Exited processes stay listed for 10 s, dimmed, with "exited hh:mm:ss" and exit
 code in the tooltip; their time counts only in the interval they ran in. An app
 whose processes have all exited is dimmed; more than three exited processes of an
-app are summed up in one row (`TableRow::Exited`), with the image names in its
-tooltip. Thread detail ends with the process.
+app are summed up in one row (`TableRow::Exited`) in flat mode, with the image
+names in its tooltip. Thread detail ends with the process.
 
 While nothing is sampled (the view hidden, or the Memory page shown),
 the worker (`pause`) and `rwpi_data::provider::apps::collect` call `AppCpuCollector::pause`, which
@@ -2418,6 +2441,12 @@ the same application on every page.
   after the parent's exit made the child an application of its own). The period's
   exited processes, which may have left the map long ago, are added back before the
   period is grouped.
+- The local worker includes `ProcessMap::ancestry` in each reading. It
+  maps process instances across exits using the parent's last observation
+  or recorded exit time. Discovering an absence later does not establish
+  that the parent lived until that reading. The UI receives only the links,
+  names and application keys it needs. No extra trace or service request
+  is required. History lasts only as long as the worker retains it.
 - Cost: one `group_processes` and `process_roles` over the map (live and retained
   processes) per reading, where each result used to group its own list; not timed
   separately. With the map, the app used ~9 ms of CPU per second on Applications ›
