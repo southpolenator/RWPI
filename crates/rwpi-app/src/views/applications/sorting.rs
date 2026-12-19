@@ -1,10 +1,10 @@
-//! The sort chosen on each resource page, separately for each grouping.
+//! Table preferences for each resource page, separately for each grouping.
 //! Only explicit choices persist. The defaults adapt to the available metrics.
 
 use anyhow::Context as _;
 use std::io::ErrorKind;
 
-use super::{Column, ColumnSpec, Page, Sort};
+use super::{layout::Layout, Column, ColumnSpec, Page, Sort};
 use crate::settings::app_data_file;
 
 const FILE: &str = "sorts.txt";
@@ -24,36 +24,69 @@ impl Page {
     }
 }
 
-type PageSorts = [Option<Sort>; Page::ALL.len()];
+#[derive(Debug, Default, PartialEq)]
+struct Preferences {
+    sort: Option<Sort>,
+    live: Layout,
+    period: Layout,
+}
+
+type Pages = [Preferences; Page::ALL.len()];
 
 #[derive(Default)]
-pub(super) struct SavedSorts {
-    applications: PageSorts,
-    processes: PageSorts,
+pub(super) struct TablePreferences {
+    applications: Pages,
+    processes: Pages,
     changed: bool,
 }
 
-impl SavedSorts {
-    pub(super) fn set(&mut self, processes: bool, page: Page, sort: Sort) {
+impl TablePreferences {
+    fn edit(&mut self, processes: bool, page: Page) -> &mut Preferences {
+        self.changed = true;
         let orders = if processes {
             &mut self.processes
         } else {
             &mut self.applications
         };
-        orders[page as usize] = Some(sort);
-        self.changed = true;
+        &mut orders[page as usize]
     }
 
-    pub(super) fn order(&self, processes: bool, page: Page, columns: &[ColumnSpec]) -> Sort {
+    fn get(&self, processes: bool, page: Page) -> &Preferences {
         let orders = if processes {
             &self.processes
         } else {
             &self.applications
         };
+        &orders[page as usize]
+    }
+
+    pub(super) fn set(&mut self, processes: bool, page: Page, sort: Sort) {
+        self.edit(processes, page).sort = Some(sort);
+    }
+
+    pub(super) fn layout(&self, processes: bool, page: Page, period: bool) -> &Layout {
+        let p = self.get(processes, page);
+        if period {
+            &p.period
+        } else {
+            &p.live
+        }
+    }
+
+    pub(super) fn edit_layout(&mut self, processes: bool, page: Page, period: bool) -> &mut Layout {
+        let p = self.edit(processes, page);
+        if period {
+            &mut p.period
+        } else {
+            &mut p.live
+        }
+    }
+
+    pub(super) fn order(&self, processes: bool, page: Page, columns: &[ColumnSpec]) -> Sort {
         let available = |column| columns.iter().any(|spec| spec.column == column);
         // Period, hardware and elevation can all change which metrics are
         // available. Keep the preference for when its column returns.
-        if let Some(sort) = orders[page as usize] {
+        if let Some(sort) = self.get(processes, page).sort {
             if matches!(sort.column, Column::Kind | Column::User | Column::Name)
                 || available(sort.column)
             {
@@ -114,9 +147,19 @@ impl SavedSorts {
                 "processes" => &mut saved.processes,
                 _ => continue,
             };
+            let (page, section) = page.split_once('.').unwrap_or((page, ""));
             let Some(page) = Page::ALL.into_iter().find(|p| p.sort_key() == page) else {
                 continue;
             };
+            let prefs = &mut orders[page as usize];
+            if !section.is_empty() {
+                match section {
+                    "live" => prefs.live = Layout::parse(value),
+                    "period" => prefs.period = Layout::parse(value),
+                    _ => {}
+                }
+                continue;
+            }
             let mut fields = value.split_whitespace();
             let Some(column) = fields.next().and_then(Column::from_key) else {
                 continue;
@@ -126,7 +169,7 @@ impl SavedSorts {
                 (Some("desc"), None) => true,
                 _ => continue,
             };
-            orders[page as usize] = Some(Sort { column, descending });
+            prefs.sort = Some(Sort { column, descending });
         }
         saved
     }
@@ -138,13 +181,22 @@ impl SavedSorts {
             ("processes", &self.processes),
         ] {
             for page in Page::ALL {
-                if let Some(sort) = orders[page as usize] {
+                let prefs = &orders[page as usize];
+                if let Some(sort) = prefs.sort {
                     let direction = if sort.descending { "desc" } else { "asc" };
                     text.push_str(&format!(
                         "{group}.{} = {} {direction}\n",
                         page.sort_key(),
                         sort.column.key()
                     ));
+                }
+                for (section, layout) in [("live", &prefs.live), ("period", &prefs.period)] {
+                    if let Some(value) = layout.format() {
+                        text.push_str(&format!(
+                            "{group}.{}.{section} = {value}\n",
+                            page.sort_key()
+                        ));
+                    }
                 }
             }
         }
@@ -158,8 +210,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layouts_are_per_list_page_and_period_and_keep_legacy_sorts() {
+        let mut saved = TablePreferences::parse("applications.cpu = Name asc\n");
+        *saved.edit_layout(false, Page::Cpu, false) = Layout::parse("Name:220 Cpu Processes Bar");
+        *saved.edit_layout(false, Page::Cpu, true) = Layout::parse("Name CpuTime:90 Cpu");
+        *saved.edit_layout(true, Page::Cpu, false) = Layout::parse("Name Pid:75 Cpu");
+        assert!(saved.changed);
+        let restored = TablePreferences::parse(&saved.format());
+        assert_eq!(restored.applications, saved.applications);
+        assert_eq!(restored.processes, saved.processes);
+        assert_eq!(
+            restored.layout(false, Page::Memory, false),
+            &Layout::default()
+        );
+        assert_eq!(
+            restored.order(false, Page::Cpu, &cpu::columns()).column,
+            Column::Name
+        );
+        assert!(!restored.changed);
+    }
+
+    #[test]
     fn round_trips_both_lists_and_all_pages_independently() {
-        let mut saved = SavedSorts::default();
+        let mut saved = TablePreferences::default();
         for page in Page::ALL {
             let descending = (page as usize).is_multiple_of(2);
             saved.set(
@@ -179,7 +252,7 @@ mod tests {
                 },
             );
         }
-        let restored = SavedSorts::parse(&saved.format());
+        let restored = TablePreferences::parse(&saved.format());
         assert_eq!(restored.applications, saved.applications);
         assert_eq!(restored.processes, saved.processes);
         assert!(!restored.changed);
@@ -188,11 +261,11 @@ mod tests {
     #[test]
     fn restores_column_identity_and_direction_even_when_columns_change() {
         let sort = Sort::by(Column::Cpu).clicked(Column::Cpu);
-        let mut saved = SavedSorts::default();
+        let mut saved = TablePreferences::default();
         saved.set(false, Page::Cpu, sort);
         saved.set(true, Page::Cpu, Sort::by(Column::User));
         saved.set(false, Page::Network, Sort::by(Column::Received));
-        let restored = SavedSorts::parse(&saved.format());
+        let restored = TablePreferences::parse(&saved.format());
         let mut columns = cpu::columns();
         columns.reverse();
         assert_eq!(restored.order(false, Page::Cpu, &columns), sort);
@@ -212,7 +285,7 @@ mod tests {
 
     #[test]
     fn missing_invalid_and_out_of_page_choices_leave_usable_defaults() {
-        let saved = SavedSorts::parse(
+        let saved = TablePreferences::parse(
             "applications.cpu = Missing desc\napplications.gpu = User wrong\nprocesses.other = Gpu desc\napplications.disk = Threads asc\nprocesses.memory = Name asc\n"
         );
         assert_eq!(

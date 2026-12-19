@@ -1,7 +1,7 @@
 //! One look for every table (Applications' pages, RAM › Pools and Drivers), on
 //! gpui-component's `DataTable`: no borders or stripes, the first column frozen,
 //! header labels small and muted (the sorted one in the text colour, with ▾ or
-//! ▴), cells padding themselves, columns neither resizable nor movable, and one
+//! ▴), cells padding themselves, columns fixed by default, and one
 //! column taking the width the others leave. Sorting is the view's: a click on
 //! a header sorts by it (amounts largest first, text A to Z), again reverses.
 
@@ -58,10 +58,10 @@ pub fn column(
 /// `Some(descending)` for the column sorted by. The caller adds the click.
 pub fn header(
     col_ix: usize,
-    label: &'static str,
+    label: impl Into<SharedString>,
     right: bool,
     sorted: Option<bool>,
-    tip: Option<&'static str>,
+    tip: SharedString,
 ) -> Stateful<Div> {
     let arrow = match sorted {
         Some(true) => " ▾",
@@ -86,13 +86,8 @@ pub fn header(
         }))
         // Translated headings may be longer than the numeric column beneath
         // them. Keep the sort arrow visible and the full label available.
-        .when(!label.is_empty(), |d| {
-            d.tooltip(tooltip::text(tip.map_or_else(
-                || SharedString::from(label),
-                |text| format!("{label}\n{text}").into(),
-            )))
-        })
-        .child(div().min_w(px(0.)).truncate().child(label))
+        .when(!tip.is_empty(), |d| d.tooltip(tooltip::text(tip)))
+        .child(div().min_w(px(0.)).truncate().child(label.into()))
         .child(div().flex_none().child(arrow))
 }
 
@@ -339,7 +334,10 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
             col.label(),
             col.right(),
             sorted,
-            col.tooltip(),
+            col.tooltip().map_or_else(
+                || SharedString::from(col.label()),
+                |text| format!("{}\n{text}", col.label()).into(),
+            ),
         ))
         .on_click(cx.listener(move |table, _, _, cx| {
             table.delegate_mut().sort_clicked(col_ix);

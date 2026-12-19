@@ -16,6 +16,7 @@ mod energy;
 mod gpu;
 mod gpu_period;
 mod keyboard;
+mod layout;
 mod memory;
 mod network;
 mod network_period;
@@ -48,7 +49,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     resizable::{resize_handle, HandleEdge},
     tab::{Tab, TabBar},
-    table::TableState,
+    table::{TableEvent, TableState},
     Icon, InteractiveElementExt as _, Sizable as _,
 };
 use rwpi_data::collectors::icon::{IconSource, ProcessIcon, ProcessIcons};
@@ -960,7 +961,7 @@ pub struct ApplicationsView {
     reveal: bool,
     list: ListState,
     other_list: ListState,
-    sorts: sorting::SavedSorts,
+    preferences: sorting::TablePreferences,
     /// The order in use with the current set of columns.
     active_sort: Sort,
     mode: SharedMode,
@@ -1037,7 +1038,23 @@ impl ApplicationsView {
                 window,
                 cx,
             ))
+            .col_resizable(true)
+            .col_movable(true)
         });
+        cx.subscribe(&table, |view, table, event: &TableEvent, cx| {
+            let columns = table.read(cx).delegate().columns();
+            match event {
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    view.edit_layout().resize(columns, widths)
+                }
+                TableEvent::MoveColumn(from, to) => {
+                    view.edit_layout().move_column(columns, *from, *to)
+                }
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
         let mut new_list = |processes: bool| {
             let input =
                 cx.new(|cx| InputState::new(window, cx).placeholder(filter_hint(processes)));
@@ -1123,7 +1140,7 @@ impl ApplicationsView {
             reveal: false,
             list,
             other_list,
-            sorts: sorting::SavedSorts::load(),
+            preferences: sorting::TablePreferences::load(),
             active_sort: Sort::by(Column::Freed),
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
@@ -1362,9 +1379,9 @@ impl ApplicationsView {
         self.network.as_ref().is_some_and(|n| n.traffic)
     }
 
-    pub(crate) fn save_sorts(&self) {
-        if let Err(error) = self.sorts.save() {
-            tracing::warn!("cannot save application table sorts: {error:#}");
+    pub(crate) fn save_table_preferences(&self) {
+        if let Err(error) = self.preferences.save() {
+            tracing::warn!("cannot save application table preferences: {error:#}");
         }
     }
 
@@ -1731,7 +1748,8 @@ impl ApplicationsView {
     /// sorted by it already.
     fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
         self.active_sort = self.active_sort.clicked(column);
-        self.sorts.set(self.processes, self.page, self.active_sort);
+        self.preferences
+            .set(self.processes, self.page, self.active_sort);
         cx.notify();
     }
 
@@ -1739,70 +1757,55 @@ impl ApplicationsView {
         self.period == Period::SinceClear
     }
 
-    /// The name and type stay visible as the page's figures and bar scroll.
+    fn edit_layout(&mut self) -> &mut layout::Layout {
+        self.preferences
+            .edit_layout(self.processes, self.page, self.since_clear())
+    }
+
+    /// Build columns in RowCells order before applying the user's layout.
     fn table_columns(&self, columns: &[ColumnSpec], bar: bool) -> Vec<TableCol> {
-        let others = columns.iter().map(|c| c.width).sum::<f32>() + if bar { COL_BAR } else { 0. };
-        let name = name_width(
-            f32::from(self.table_width),
-            others + if self.show_user { COL_USER } else { 0. },
-            self.processes,
-            self.show_type,
-        );
-        let mut cols = Vec::with_capacity(columns.len() + 3);
-        cols.push(TableCol {
-            key: "name".into(),
-            label: if self.processes {
-                tr::process()
-            } else {
-                tr::name()
-            },
-            width: name,
-            tooltip: None,
-            sort: Some(Column::Name),
-            right: false,
-        });
+        let mut cols = Vec::with_capacity(columns.len() + 4);
+        let name = if self.processes {
+            tr::process()
+        } else {
+            tr::name()
+        };
+        cols.push(TableCol::new(
+            Some(Column::Name),
+            name,
+            NAME_MIN,
+            Some(filter_hint(self.processes)),
+        ));
         if self.show_type {
-            cols.push(TableCol {
-                key: "kind".into(),
-                label: tr::app_type(),
-                width: COL_KIND,
-                tooltip: None,
-                sort: Some(Column::Kind),
-                right: false,
-            });
+            cols.push(TableCol::new(
+                Some(Column::Kind),
+                tr::app_type(),
+                COL_KIND,
+                None,
+            ));
         }
-        cols.extend(columns.iter().map(|c| TableCol {
-            key: c.column.key().into(),
-            label: c.label,
-            width: c.width,
-            tooltip: c.tooltip,
-            sort: Some(c.column),
-            right: true,
-        }));
+        cols.extend(
+            columns
+                .iter()
+                .map(|c| TableCol::new(Some(c.column), c.label, c.width, c.tooltip)),
+        );
         if self.show_user {
-            // Keep the count or PID directly beside the frozen columns.
             cols.insert(
                 2 + usize::from(self.show_type),
-                TableCol {
-                    key: "user".into(),
-                    label: tr::user(),
-                    width: COL_USER,
-                    tooltip: None,
-                    sort: Some(Column::User),
-                    right: false,
-                },
+                TableCol::new(Some(Column::User), tr::user(), COL_USER, None),
             );
         }
         if bar {
-            cols.push(TableCol {
-                key: "bar".into(),
-                label: "",
-                width: COL_BAR,
-                tooltip: None,
-                sort: None,
-                right: false,
-            });
+            cols.push(TableCol::new(None, tr::bars(), COL_BAR, None));
         }
+        self.preferences
+            .layout(self.processes, self.page, self.since_clear())
+            .apply(
+                &mut cols,
+                f32::from(self.table_width),
+                self.processes,
+                self.show_type,
+            );
         cols
     }
 
@@ -1864,9 +1867,8 @@ impl ApplicationsView {
 }
 
 /// Leave room for the process count or PID even with a wide detail panel.
-fn name_width(table: f32, others: f32, processes: bool, show_type: bool) -> f32 {
+fn name_width(table: f32, others: f32, processes: bool, kind: f32) -> f32 {
     let next = if processes { COL_PID } else { COL_PROCESSES };
-    let kind = if show_type { COL_KIND } else { 0. };
     let min = (table - next - kind).clamp(NAME_MIN - kind, NAME_MIN);
     crate::components::table::fill_width(table, others + kind, min)
 }
@@ -2083,7 +2085,7 @@ impl Render for ApplicationsView {
             columns[0] = col(Column::Pid, "PID", COL_PID);
         }
         let sort = self
-            .sorts
+            .preferences
             .order(self.processes, self.page, &columns)
             .visible(self.show_type, self.show_user);
         self.active_sort = sort;
@@ -2982,13 +2984,16 @@ mod tests {
     #[test]
     fn the_name_column_takes_what_the_others_leave() {
         for processes in [false, true] {
-            assert_eq!(name_width(1003., 600., processes, true), 400. - COL_KIND);
-            assert_eq!(name_width(1003., 600., processes, false), 400.);
-            assert_eq!(name_width(500., 600., processes, true), NAME_MIN);
-            assert_eq!(name_width(0., 600., processes, false), NAME_MIN);
+            assert_eq!(
+                name_width(1003., 600., processes, COL_KIND),
+                400. - COL_KIND
+            );
+            assert_eq!(name_width(1003., 600., processes, 0.), 400.);
+            assert_eq!(name_width(500., 600., processes, COL_KIND), NAME_MIN);
+            assert_eq!(name_width(0., 600., processes, 0.), NAME_MIN);
             let next = if processes { COL_PID } else { COL_PROCESSES };
             assert_eq!(
-                name_width(DETAIL_TABLE_MIN, 600., processes, true) + COL_KIND + next,
+                name_width(DETAIL_TABLE_MIN, 600., processes, COL_KIND) + COL_KIND + next,
                 DETAIL_TABLE_MIN
             );
         }

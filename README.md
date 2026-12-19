@@ -90,13 +90,25 @@ expanded children, use the process's own icon. RWPI tries the hosted DLL
 when it can identify one, then the process EXE, then the application icon.
 The details panel shows a larger version. RWPI chooses an embedded icon
 size for each location based on the monitor's scaling. The category icon
-appears while icons load or if none is available. The next column,
-**Type**, shows the category icon. Hover over it to see the category or
+appears while icons load or if none is available. The **Type** column
+shows the category icon. Hover over it to see the category or
 click the heading to sort by type. Both columns stay visible as you scroll
 sideways.
 
+Drag a heading to move its column. You can swap the two frozen columns
+and reorder the scrolling columns separately. Drag a divider to resize
+the column on its left. Double-click it to fit the widest cell in the
+filtered list, including rows off screen and any totals row. The heading
+doesn't count toward the width. Frozen columns leave room to scroll, so
+long names can still be clipped in a narrow window. Headings shorten as
+space runs out. Hover over one for its full meaning.
+
+RWPI remembers widths and order separately for each resource page in
+**Applications** and **Processes**, with separate layouts for **Last refresh**
+and **Since clear**.
+
 Turn on **Settings › Applications › Table › Totals row** to pin totals below
-the headings on every page in both lists, including **Since clear**. The first
+the headings on every page in both lists, including **Since clear**. The name
 column counts the applications or processes matching the current filters.
 Expanding an application leaves the totals unchanged.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
@@ -149,8 +161,8 @@ show non-loopback traffic for both applications and processes. On **Network**,
 **Total** adds **Received** and **Sent**. The separate **↓ Loopback** and
 **↑ Loopback** columns show data exchanged over loopback on this computer.
 An app whose processes communicate only over loopback shows zero in the
-first three columns. **Last refresh** shows rates and **Since clear** shows
-byte counts and the average non-loopback rate.
+**Total**, **Received** and **Sent** columns. **Last refresh** shows rates
+and **Since clear** shows byte counts and the average non-loopback rate.
 
 On **Apps › Power**, **Last refresh** shows the average power from the
 latest Windows estimate in W or mW. **Since clear** shows estimated

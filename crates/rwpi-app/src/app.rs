@@ -626,7 +626,7 @@ impl RootView {
         let tables = applications.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(tables) = tables.upgrade() {
-                tables.read(cx).save_sorts();
+                tables.read(cx).save_table_preferences();
             }
             save_window(window, cx);
             true
@@ -812,7 +812,7 @@ impl RootView {
         self.relaunching = true;
         // The elevated copy starts before this window is removed, and
         // removing it bypasses the normal close callback.
-        self.applications.read(cx).save_sorts();
+        self.applications.read(cx).save_table_preferences();
         cx.notify();
         let (maximized, bounds) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (false, b),

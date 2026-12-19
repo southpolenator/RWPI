@@ -1,13 +1,15 @@
 //! Applications and Processes on gpui-component's `DataTable`: the name and
-//! optional type stay frozen as figures scroll sideways. Only rows in view are
-//! built. Each page still builds a whole row at once (`RowCells`); the table
+//! optional type stay frozen as figures scroll sideways. Only fitting a column
+//! needs off-screen rows. Each page builds a whole row at once (`RowCells`); the table
 //! asks for a row when it lays it out and then takes its cells one by one.
+
+mod heading;
 
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::*, rgb, AnyElement, App, Context, Div, FocusHandle, Focusable, ParentElement,
-    SharedString, Stateful, WeakEntity, Window,
+    div, prelude::*, px, rgb, size, AnyElement, App, AvailableSpace, Context, Div, FocusHandle,
+    Focusable, ParentElement, Pixels, Stateful, WeakEntity, Window,
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::table::{Column as TableColumn, TableDelegate, TableState};
@@ -63,9 +65,11 @@ impl FluentBuilder for RowCells {}
 /// A column of the shown page's table.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TableCol {
-    pub key: SharedString,
+    /// Index in the row as assembled by the page, before header drags.
+    pub source: usize,
     pub label: &'static str,
     pub width: f32,
+    pub max_width: f32,
     pub tooltip: Option<&'static str>,
     /// The order clicking the header sorts by; `None`: not sortable (the bar).
     pub sort: Option<Column>,
@@ -81,6 +85,7 @@ pub(super) struct AppsTable {
     /// A totals row comes first, frozen under the header.
     pub(super) totals: bool,
     columns: Vec<TableCol>,
+    fit: Option<usize>,
     sort: Sort,
     /// Shown when no row is listed.
     empty: &'static str,
@@ -97,6 +102,7 @@ impl AppsTable {
             menu_focus: None,
             totals: false,
             columns: Vec::new(),
+            fit: None,
             sort,
             empty: "",
             cells: HashMap::new(),
@@ -127,6 +133,39 @@ impl AppsTable {
     pub(super) fn sort_column(&self, index: usize) -> Option<Column> {
         self.columns.get(index)?.sort
     }
+
+    pub(super) fn columns(&self) -> &[TableCol] {
+        &self.columns
+    }
+
+    fn content_width(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let column = self.columns.get(index)?;
+        if column.sort.is_none() {
+            return Some(px(super::COL_BAR));
+        }
+        let source = column.source;
+        let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        // Build even the off-screen rows for this one gesture. Measuring the
+        // actual cells includes indentation, icons, badges and font weights.
+        (0..self.rows_count(cx))
+            .filter_map(|row| {
+                let _ = self.render_tr(row, window, cx);
+                let cell = self.cells.remove(&row)?.get_mut(source)?.take()?;
+                let mut element = div()
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .child(cell)
+                    .into_any_element();
+                Some(element.layout_as_root(space, window, cx).width)
+            })
+            .max()
+            .map(|width| width + px(2.))
+    }
 }
 
 impl TableDelegate for AppsTable {
@@ -140,30 +179,59 @@ impl TableDelegate for AppsTable {
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
         let c = &self.columns[col_ix];
-        let frozen = matches!(c.sort, Some(Column::Kind | Column::Name));
-        table::column(c.key.clone(), c.label, c.width, c.right, frozen)
+        table::column(c.key(), c.label, c.width, c.right, c.frozen())
+            .resizable(true)
+            .movable(true)
+            .min_width(px(c.minimum()))
+            .max_width(px(c.max_width))
+    }
+
+    fn fit_column(
+        &mut self,
+        index: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        // GPUI can only lay out elements during drawing. Acknowledge the
+        // double-click now so its second press cannot also drag the divider.
+        let width = self.columns.get(index)?.width;
+        self.fit = Some(index);
+        cx.notify();
+        Some(px(width))
+    }
+
+    fn render_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        if let Some((index, width)) = self.fit.take().and_then(|index| {
+            self.content_width(index, window, cx)
+                .map(|width| (index, width))
+        }) {
+            let key = self.columns[index].key();
+            cx.defer_in(window, move |table, _, cx| {
+                let delegate = table.delegate();
+                let _ = delegate.view.update(cx, |view, cx| {
+                    view.edit_layout()
+                        .set_width(&delegate.columns, key, f32::from(width));
+                    cx.notify();
+                });
+            });
+        }
+        div().id("header")
     }
 
     fn render_th(
         &mut self,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let c = &self.columns[col_ix];
-        let sorted = c
-            .sort
-            .filter(|&column| column == self.sort.column)
-            .map(|_| self.sort.descending);
-        let view = self.view.clone();
-        table::header(col_ix, c.label, c.right, sorted, c.tooltip).when_some(c.sort, |d, column| {
-            table::sortable(d).on_click(move |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.table.focus_handle(cx).focus(window, cx);
-                    view.sort_by(column, cx);
-                });
-            })
-        })
+        heading::Heading {
+            table: cx.entity(),
+            index: col_ix,
+        }
     }
 
     fn context_menu(
@@ -346,9 +414,10 @@ impl TableDelegate for AppsTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let source = self.columns.get(col_ix).map(|col| col.source);
         self.cells
             .get_mut(&row_ix)
-            .and_then(|cells| cells.get_mut(col_ix))
+            .and_then(|cells| cells.get_mut(source?))
             .and_then(Option::take)
             .unwrap_or_else(|| div().into_any_element())
     }

@@ -434,7 +434,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   `DataTable`, all set up by `components::table` so they look and sort alike:
   no borders or stripes, the first column frozen (also Type when shown), small muted header labels
   (the sorted one in the text colour with ▾ or ▴), one column taking the width
-  the others leave; a click on a header sorts by it (amounts largest first,
+  the others leave by default. A click on a header sorts by it (amounts largest first,
   text A to Z), again reverses. Applications has its own delegate
   (`views/applications/table.rs`: expandable rows, bars); the RAM pages'
   lists are a `ListTable` with a `ListColumn` per page.
@@ -452,6 +452,13 @@ catalog. Check long headings, tooltips and controls in the app too.
   and column identifiers independent of language and column positions.
   Both periods share the page's choice. Unavailable metrics temporarily use
   the page default. Hidden Type and User columns temporarily use name order.
+  Widths and column order use the same file with separate `.live` and
+  `.period` entries per list and page. Each entry lists column keys in
+  display order with optional widths in logical pixels, e.g.
+  `Name Kind Cpu:96 Processes User`. Hidden columns retain their settings.
+  `applications/layout.rs` applies the saved order within the frozen and
+  scrolling sections, retaining
+  each column's original cell index for all rows including totals.
   A child's double chevron or P jumps to that instance in Processes. A jump to
   a process or its owner reveals the row and clears filters if it was hidden.
   `applications/processes.rs` sorts the page's processes across groups,
@@ -459,7 +466,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   application or the executable. A numeric query selects an exact PID.
   The PID column replaces the process count. Details reuse the page's values
   and the CPU sample's thread information. Grouping changes no demands.
-  In both lists the sortable Type column follows the name. Settings ›
+  In both lists the sortable Type column follows the name by default. Settings ›
   Applications › Table › Type column (`applications_type_column = on` by
   default) controls both lists. When hidden, a Type sort displays rows in
   name order while preserving the user's sort choice. Sorting by type
@@ -548,11 +555,16 @@ catalog. Check long headings, tooltips and controls in the app too.
   (`choice`), below 700 px the filter is narrower and the chip and refresh time
   short (in full in the chip's tooltip).
   The table (`AppsTable`, a `TableDelegate`) freezes the name and the optional
-  64 px Type column on the left. The name fills the remaining space, normally at
-  least 220 px. In a narrow table it can shrink to leave room for the
-  process count or PID.
+  Type column (initially 64 px) on the left. Until resized, the name fills
+  the remaining space, normally at least 220 px. In narrow tables the frozen
+  columns shrink to leave room to scroll. Dragging a header moves it within
+  its section. The header chooses the most descriptive localized caption
+  that fits alongside the sort arrow and explains the column on hover.
   Each page still builds a whole row (`RowCells`): the table asks for a row as
-  it lays it out, so only rows in view are built, and takes its cells one by one.
+  it lays it out and takes its cells one by one. Only a double-click on a
+  divider builds every listed row. On the next draw, GPUI measures the
+  selected cells at their natural width, including padding, icons and badges,
+  excluding the header. The bar column returns to its default width.
 - **Totals row** (Settings › Applications › Table, off by default). Every
   nonempty Applications and Processes table can freeze `TableRow::Totals`
   under the header in both periods. Its name cell shows the application or
@@ -2116,11 +2128,11 @@ Browser tab reading was removed (see "Applications, services, Windows, kernel").
 
 Each row's bar shows what the app or process consists of (by sharing or by
 content), always full width, not its size relative to other rows; the columns
-give the sizes. The Name column takes the width the fixed columns leave, down to
-220 px; a narrower table scrolls horizontally under the frozen Name column.
+give the sizes. By default the Name column takes the width the other columns
+leave. A narrower table scrolls horizontally under the frozen columns.
 
 The Applications table is gpui-component's `DataTable`, a `uniform_list` inside:
-only the visible rows are built and laid out, which matters because every hover
+ordinary draws only build and lay out visible rows, which matters because every hover
 change redraws the window. Moving the mouse over the table for 5 s cost ~500 ms
 of CPU with all ~215 rows built and ~70 ms afterwards. GPUI itself wakes the main
 thread on every vsync even when idle (~19 ms of CPU per second at this revision).
