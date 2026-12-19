@@ -396,7 +396,10 @@ catalog. Check long headings, tooltips and controls in the app too.
   a page file (`MemoryCounters::no_page_file`), the Commit panel's page file rows.
   A new optional component follows the same rule, with a test of what is hidden.
 - Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
-  `AssetSource`). Tooltips use `components::tooltip::text`.
+  `AssetSource`). Tooltips use `components::tooltip::text` for plain text
+  and `components::tooltip::Header` for table headings. Every heading tooltip
+  pairs its title with an icon. Map new columns in `TableCol::icon` or
+  `ListColumn::icon` and register new SVGs in `assets.rs` with `icons!`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
 - **New views must work in small windows.** Implement `views::MinSize` using
@@ -559,16 +562,27 @@ catalog. Check long headings, tooltips and controls in the app too.
   the remaining space, normally at least 220 px. In narrow tables the frozen
   columns shrink to leave room to scroll. Dragging a header moves it within
   its section. The header chooses the most descriptive localized caption
-  that fits alongside the sort arrow and explains the column on hover.
+  that fits alongside the sort arrow. The entire header cell shares one
+  tooltip, including any explanation attached to its total. Type shows
+  the same category tiles as the rows. Drag previews have no tooltips.
+  The app handles header drags in `applications/table/drag.rs` so the
+  preview can reuse that caption, arrow, width and total. On each draw
+  it looks up the latest formatted `Figure` by column key. Crossing
+  a column's midpoint changes the insertion position. A drop emits
+  `TableEvent::MoveColumn` for the existing layout handler.
   Each page still builds a whole row (`RowCells`): the table asks for a row as
   it lays it out and takes its cells one by one. Only a double-click on a
   divider builds every listed row. On the next draw, GPUI measures the
-  selected cells at their natural width, including padding, icons and badges,
-  excluding the header. The bar column returns to its default width.
-- **Totals row** (Settings › Applications › Table, off by default). Every
-  nonempty Applications and Processes table can freeze `TableRow::Totals`
-  under the header in both periods. Its name cell shows the application or
-  process count after filtering. The row stays outside the sorted data.
+  selected cells and visible totals at their natural width, including
+  padding, icons and badges. Captions are excluded. The bar column
+  returns to its default width.
+- **Totals row** (Settings › Applications › Table, on by default). For
+  nonempty Applications and Processes tables in both periods, `AppsTable`
+  builds `TableRow::Totals` once per header, outside the sorted data.
+  The 40 px header stacks each caption above its total. The filtered count
+  sits beside the name label when space permits. Columns without totals
+  center their labels vertically. Empty tables and tables with totals
+  switched off use the standard single-line header.
   `contributors` takes only the filtered applications or the individual
   processes in the flat list, so expanding a group never counts it twice.
   Each page uses its own sample and columns. GPU use comes from the busiest

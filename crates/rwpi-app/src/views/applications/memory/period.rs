@@ -228,10 +228,7 @@ pub(in crate::views::applications) fn row(
             })
             .child(value(Column::Commit))
             .when(view.show_cache_misses, |r| r.child(miss_cell(misses)))
-            .child(bar_cell(composition_bar(
-                &bar,
-                px(if process { 6. } else { 8. }),
-            ))),
+            .child(bar_cell(bar, px(if process { 6. } else { 8. }))),
     )
 }
 

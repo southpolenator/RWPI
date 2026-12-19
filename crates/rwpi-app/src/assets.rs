@@ -5,95 +5,73 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, SharedString};
 
-pub const SHIELD_ICON: &str = "icons/shield.svg";
-pub const SETTINGS_ICON: &str = "icons/settings.svg";
-pub const OVERVIEW_ICON: &str = "icons/overview.svg";
-pub const MEMORY_ICON: &str = "icons/memory.svg";
-pub const CPU_ICON: &str = "icons/cpu.svg";
-pub const NETWORK_ICON: &str = "icons/network.svg";
-pub const DISK_ICON: &str = "icons/disk.svg";
-pub const GPU_ICON: &str = "icons/gpu.svg";
-pub const NPU_ICON: &str = "icons/npu.svg";
-pub const BLUETOOTH_ICON: &str = "icons/bluetooth.svg";
-pub const POWER_ICON: &str = "icons/power.svg";
-pub const PROCESSES_ICON: &str = "icons/processes.svg";
-pub const APPLICATIONS_ICON: &str = "icons/applications.svg";
-/// Kinds of process groups: application, service, Windows component, kernel.
-pub const KIND_APP_ICON: &str = "icons/kind-app.svg";
-pub const KIND_SERVICE_ICON: &str = "icons/kind-service.svg";
-pub const KIND_WINDOWS_ICON: &str = "icons/kind-windows.svg";
-pub const KIND_KERNEL_ICON: &str = "icons/kind-kernel.svg";
-/// Expander of a collapsed / expanded table row.
-pub const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
-pub const CHEVRONS_RIGHT_ICON: &str = "icons/chevrons-right.svg";
-pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
-pub const REFRESH_ICON: &str = "icons/refresh.svg";
-pub const CLOSE_ICON: &str = "icons/close.svg";
+// Keep the GPUI path and the embedded file in sync.
+macro_rules! icons {
+    ($($name:ident => $path:literal,)+) => {
+        $(pub const $name: &str = $path;)+
+        const ASSETS: &[(&str, &[u8])] = &[
+            $(($name, include_bytes!(concat!("../assets/", $path))),)+
+        ];
+    };
+}
+
+icons! {
+    SHIELD_ICON => "icons/shield.svg",
+    SETTINGS_ICON => "icons/settings.svg",
+    OVERVIEW_ICON => "icons/overview.svg",
+    MEMORY_ICON => "icons/memory.svg",
+    CPU_ICON => "icons/cpu.svg",
+    NETWORK_ICON => "icons/network.svg",
+    DISK_ICON => "icons/disk.svg",
+    GPU_ICON => "icons/gpu.svg",
+    NPU_ICON => "icons/npu.svg",
+    BLUETOOTH_ICON => "icons/bluetooth.svg",
+    POWER_ICON => "icons/power.svg",
+    PROCESSES_ICON => "icons/processes.svg",
+    APPLICATIONS_ICON => "icons/applications.svg",
+    // Kinds of process groups: application, service, Windows component, kernel.
+    KIND_APP_ICON => "icons/kind-app.svg",
+    KIND_SERVICE_ICON => "icons/kind-service.svg",
+    KIND_WINDOWS_ICON => "icons/kind-windows.svg",
+    KIND_KERNEL_ICON => "icons/kind-kernel.svg",
+    // Expander of a collapsed / expanded table row.
+    CHEVRON_RIGHT_ICON => "icons/chevron-right.svg",
+    CHEVRONS_RIGHT_ICON => "icons/chevrons-right.svg",
+    CHEVRON_DOWN_ICON => "icons/chevron-down.svg",
+    REFRESH_ICON => "icons/refresh.svg",
+    CLOSE_ICON => "icons/close.svg",
+    // Table column tooltips.
+    USER_ICON => "icons/columns/user.svg",
+    PID_ICON => "icons/columns/pid.svg",
+    THREADS_ICON => "icons/columns/threads.svg",
+    HANDLES_ICON => "icons/columns/handles.svg",
+    SWITCHES_ICON => "icons/columns/switches.svg",
+    FAULTS_ICON => "icons/columns/faults.svg",
+    IO_ICON => "icons/columns/io.svg",
+    STARTED_ICON => "icons/columns/started.svg",
+    EXITED_ICON => "icons/columns/exited.svg",
+    CACHE_MISSES_ICON => "icons/columns/cache-misses.svg",
+    BARS_ICON => "icons/columns/bars.svg",
+    DISPLAY_ICON => "icons/columns/display.svg",
+    TAG_ICON => "icons/columns/tag.svg",
+    LAYERS_ICON => "icons/columns/layers.svg",
+    NON_PAGED_ICON => "icons/columns/non-paged.svg",
+    PAGED_ICON => "icons/columns/paged.svg",
+    RESIDENT_ICON => "icons/columns/resident.svg",
+    ALLOCATIONS_ICON => "icons/columns/allocations.svg",
+    DESCRIPTION_ICON => "icons/columns/description.svg",
+    DRIVER_IMAGE_ICON => "icons/columns/driver-image.svg",
+    SIZE_ICON => "icons/columns/size.svg",
+    VERSION_ICON => "icons/columns/version.svg",
+    ADDRESS_ICON => "icons/columns/address.svg",
+    FOLDER_ICON => "icons/columns/folder.svg",
+    COMPANY_ICON => "icons/columns/company.svg",
+}
+
 /// gpui-component's (Lucide) icons, served by `gpui_kit_assets`.
 pub const SEARCH_ICON: &str = "icons/search.svg";
 pub const CHEVRON_LEFT_ICON: &str = "icons/chevron-left.svg";
 pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
-
-const ASSETS: &[(&str, &[u8])] = &[
-    (
-        PROCESSES_ICON,
-        include_bytes!("../assets/icons/processes.svg"),
-    ),
-    (REFRESH_ICON, include_bytes!("../assets/icons/refresh.svg")),
-    (CLOSE_ICON, include_bytes!("../assets/icons/close.svg")),
-    (
-        CHEVRON_RIGHT_ICON,
-        include_bytes!("../assets/icons/chevron-right.svg"),
-    ),
-    (
-        CHEVRONS_RIGHT_ICON,
-        include_bytes!("../assets/icons/chevrons-right.svg"),
-    ),
-    (
-        CHEVRON_DOWN_ICON,
-        include_bytes!("../assets/icons/chevron-down.svg"),
-    ),
-    (
-        KIND_APP_ICON,
-        include_bytes!("../assets/icons/kind-app.svg"),
-    ),
-    (
-        KIND_SERVICE_ICON,
-        include_bytes!("../assets/icons/kind-service.svg"),
-    ),
-    (
-        KIND_WINDOWS_ICON,
-        include_bytes!("../assets/icons/kind-windows.svg"),
-    ),
-    (
-        KIND_KERNEL_ICON,
-        include_bytes!("../assets/icons/kind-kernel.svg"),
-    ),
-    (SHIELD_ICON, include_bytes!("../assets/icons/shield.svg")),
-    (
-        SETTINGS_ICON,
-        include_bytes!("../assets/icons/settings.svg"),
-    ),
-    (
-        OVERVIEW_ICON,
-        include_bytes!("../assets/icons/overview.svg"),
-    ),
-    (MEMORY_ICON, include_bytes!("../assets/icons/memory.svg")),
-    (CPU_ICON, include_bytes!("../assets/icons/cpu.svg")),
-    (DISK_ICON, include_bytes!("../assets/icons/disk.svg")),
-    (GPU_ICON, include_bytes!("../assets/icons/gpu.svg")),
-    (NPU_ICON, include_bytes!("../assets/icons/npu.svg")),
-    (
-        BLUETOOTH_ICON,
-        include_bytes!("../assets/icons/bluetooth.svg"),
-    ),
-    (NETWORK_ICON, include_bytes!("../assets/icons/network.svg")),
-    (POWER_ICON, include_bytes!("../assets/icons/power.svg")),
-    (
-        APPLICATIONS_ICON,
-        include_bytes!("../assets/icons/applications.svg"),
-    ),
-];
 
 pub struct Assets;
 
@@ -114,5 +92,27 @@ impl AssetSource for Assets {
             .collect();
         names.extend(gpui_kit_assets::Assets.list(path)?);
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn embedded_icons_render_visible_pixels() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(Assets));
+        for &(path, _) in ASSETS {
+            let bytes = Assets.load(path).unwrap().unwrap();
+            let image = renderer
+                .render_single_frame(&bytes, 1.)
+                .unwrap_or_else(|err| {
+                    panic!("{path}: {err}");
+                });
+            let pixels = image.as_bytes(0).unwrap();
+            let (pixels, _) = pixels.as_chunks::<4>();
+            assert!(pixels.iter().any(|p| p[3] > 0), "{path} is blank");
+        }
     }
 }

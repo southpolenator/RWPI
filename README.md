@@ -95,22 +95,26 @@ shows the category icon. Hover over it to see the category or
 click the heading to sort by type. Both columns stay visible as you scroll
 sideways.
 
-Drag a heading to move its column. You can swap the two frozen columns
-and reorder the scrolling columns separately. Drag a divider to resize
-the column on its left. Double-click it to fit the widest cell in the
-filtered list, including rows off screen and any totals row. The heading
-doesn't count toward the width. Frozen columns leave room to scroll, so
-long names can still be clipped in a narrow window. Headings shorten as
-space runs out. Hover over one for its full meaning.
+Drag a heading to move its column. The preview keeps the sort arrow and
+updates its total whenever the table refreshes. You can swap
+the two frozen columns and reorder the scrolling columns separately.
+Drag a divider to resize the column on its left. Double-click it to fit
+the widest cell in the filtered list, including rows off screen and visible
+totals. The column label doesn't count toward the width. Frozen columns
+leave room to scroll, so long names can still be clipped in a narrow window.
+Headings shorten as space runs out. Hover anywhere in a heading, including
+its total, for an icon alongside the full label and an explanation where
+available. In Summary, the RAM and GPU tips also explain how their totals
+are calculated. Hover over **Type** for a guide to the category icons.
 
 RWPI remembers widths and order separately for each resource page in
 **Applications** and **Processes**, with separate layouts for **Last refresh**
 and **Since clear**.
 
-Turn on **Settings › Applications › Table › Totals row** to pin totals below
-the headings on every page in both lists, including **Since clear**. The name
-column counts the applications or processes matching the current filters.
-Expanding an application leaves the totals unchanged.
+By default, totals appear below the column labels, including in **Since clear**.
+The name column counts the applications or processes matching the current
+filters. Expanding an application leaves the totals unchanged. To hide the
+totals, turn off **Settings › Applications › Table › Totals row**.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
 multiple entries because closing them together can free additional pages.
 

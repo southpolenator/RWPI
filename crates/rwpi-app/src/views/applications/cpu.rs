@@ -17,9 +17,9 @@ use rwpi_data::model::cpu_period::format_period;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
-    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, exited_row,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::{
@@ -214,7 +214,7 @@ fn cells(row: RowCells, usage: &CpuUse, height: f32) -> RowCells {
         .child(cell(format_rate(usage.page_faults)))
         .child(cell(format_rate(usage.io())))
         .child(cell(format_cpu_time(usage.cpu_time)))
-        .child(bar_cell(composition_bar(&parts(usage), px(height))))
+        .child(bar_cell(parts(usage), px(height)))
 }
 
 pub(super) fn row(

@@ -21,9 +21,9 @@ use rwpi_data::model::memory::format_bytes;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
-    ColumnSpec, Part, Period, PeriodView, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, exited_row,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, Period, PeriodView, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
     DETAIL_PROCESSES,
 };
 use crate::{
@@ -280,7 +280,7 @@ fn cells(
         .child(cell(count(t.io())))
         .child(cell(started))
         .child(cell(exited))
-        .child(bar_cell(composition_bar(&parts(t), px(height))))
+        .child(bar_cell(parts(t), px(height)))
 }
 
 fn totals(period: &CpuPeriod, processes: &[usize]) -> (CpuTotals, usize, usize) {

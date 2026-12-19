@@ -8,7 +8,7 @@ use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight};
+use gpui::{prelude::*, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::gpu::GpuPeriod;
@@ -155,7 +155,7 @@ fn cells(
     row.child(cell(format_busy(busiest_time(busy))).font_weight(FontWeight::SEMIBOLD))
         .child(cell(format_share(average(period, busy))))
         .child(cell(engine_name(view, busy)))
-        .child(div().w(px(super::COL_BAR)).flex_none())
+        .child(super::table::Figure::Empty)
 }
 
 pub(super) fn row(

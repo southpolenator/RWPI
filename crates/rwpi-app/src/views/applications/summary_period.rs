@@ -326,15 +326,11 @@ pub(super) fn row(
             let time = ids.iter().map(|&i| period.processes[i].totals.time()).sum();
             let ram = memory.map(|m| fair_ram(period, m, &view.rows, view.processes));
             row.child(super::summary::total_ram(ram, units))
-                .child(super::total_cell(units.cpu(period.share(time))))
-                .children(data(&ids).map(super::total_cell))
-                .child(super::total_cell(format_bytes(io_bytes(
-                    period,
-                    disk(view),
-                    &ids,
-                ))))
-                .children(average_gpu(&ids).map(super::total_cell))
-                .children(average_npu(&ids).map(super::total_cell))
+                .child(cell(units.cpu(period.share(time))))
+                .children(data(&ids).map(cell))
+                .child(cell(format_bytes(io_bytes(period, disk(view), &ids))))
+                .children(average_gpu(&ids).map(cell))
+                .children(average_npu(&ids).map(cell))
         }
         TableRow::App(app) => {
             let a = period.apps.get(app)?;

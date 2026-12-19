@@ -492,7 +492,7 @@ trait TableSource {
 /// One row of an applications table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableRow {
-    /// Frozen above the sorted rows and excluded from selection.
+    /// Built separately for the header and excluded from selection.
     Totals,
     /// Index of an application in the page's data.
     App(usize),
@@ -1039,7 +1039,6 @@ impl ApplicationsView {
                 cx,
             ))
             .col_resizable(true)
-            .col_movable(true)
         });
         cx.subscribe(&table, |view, table, event: &TableEvent, cx| {
             let columns = table.read(cx).delegate().columns();
@@ -1720,7 +1719,7 @@ impl ApplicationsView {
         self.table_row(i, row, cx)
     }
 
-    /// Start the frozen row and collect the indices used by this page's sample.
+    /// Start the header totals and collect the indices used by this page's sample.
     fn totals_row<'a, T>(&'a self, apps: &'a [T]) -> (RowCells, Vec<usize>)
     where
         AppIdentity<'a>: From<&'a T>,
@@ -1736,12 +1735,7 @@ impl ApplicationsView {
 
     fn totals_header(&self, applications: usize, processes: usize) -> RowCells {
         let name = totals_name(self.processes, applications, processes);
-        let count = if self.processes {
-            String::new()
-        } else {
-            processes.to_string()
-        };
-        RowCells::new(total_name_cell(name), None, total_cell(count))
+        RowCells::totals(name, (!self.processes).then_some(processes))
     }
 
     /// Sorts the shown page's table by `column`, or reverses it when it is
@@ -1862,7 +1856,12 @@ impl ApplicationsView {
             .child(expander)
             .child(app.icon())
             .child(div().min_w(px(0.)).truncate().child(app.name.to_string()));
-        RowCells::new(name, Some(app.kind), cell(app.processes.len().to_string())).dim(app.exited)
+        RowCells::new(
+            name,
+            Some(app.kind),
+            crate::components::table::cell(app.processes.len().to_string(), true),
+        )
+        .dim(app.exited)
     }
 }
 
@@ -2207,11 +2206,10 @@ impl Render for ApplicationsView {
             {
                 table.refresh(cx);
             }
-            table.set_frozen_rows(usize::from(totals), cx);
             if let Some(index) = reveal {
-                table.scroll_to_row(index + usize::from(totals), cx);
+                table.scroll_to_row(index, cx);
             } else if let Some(index) = cursor {
-                keyboard::scroll_to(table, index, cx);
+                keyboard::scroll_to(table, index);
             }
         });
 
@@ -2241,7 +2239,11 @@ impl Render for ApplicationsView {
                     .child(measure(view, |v| &mut v.table_width))
                     .key_context("ApplicationsTable")
                     .on_key_down(cx.listener(Self::table_key))
-                    .child(crate::components::table::table(&self.table)),
+                    .child(
+                        crate::components::table::table(&self.table).when(totals, |table| {
+                            table.header_row_height(table::TOTALS_HEIGHT)
+                        }),
+                    ),
             )
             .children(detail.map(|panel| {
                 // Part of the frame: no box of its own.
@@ -2685,8 +2687,12 @@ fn child_indent() -> Div {
 }
 
 /// A right-aligned amount filling the table's cell (the column sets the width).
-fn cell(text: impl Into<SharedString>) -> Div {
-    crate::components::table::cell(text, true)
+fn cell(text: impl Into<SharedString>) -> table::Figure {
+    table::Figure::Text {
+        value: text.into(),
+        weight: None,
+        tip: None,
+    }
 }
 
 /// Shading of the largest figure in a column; the smallest non-zero one gets
@@ -2708,10 +2714,12 @@ fn heat(amount: f64, max: f64) -> f64 {
 /// `amount` ("–"), the text as it is.
 fn amount_cell(text: String, amount: Option<f64>, max: f64, color: u32) -> Div {
     if amount.is_some_and(|a| a <= 0.) {
-        return cell("·").text_color(rgb(theme::text_muted()));
+        return crate::components::table::cell("·", true).text_color(rgb(theme::text_muted()));
     }
     let alpha = heat(amount.unwrap_or(0.), max);
-    let figure = cell(text).px_1().font_weight(gpui::FontWeight::SEMIBOLD);
+    let figure = crate::components::table::cell(text, true)
+        .px_1()
+        .font_weight(gpui::FontWeight::SEMIBOLD);
     div().size_full().px_1().py(px(5.)).child(if alpha > 0. {
         figure
             .rounded(px(4.))
@@ -2719,14 +2727,6 @@ fn amount_cell(text: String, amount: Option<f64>, max: f64, color: u32) -> Div {
     } else {
         figure
     })
-}
-
-/// A figure of the totals row.
-fn total_cell(text: String) -> Div {
-    cell(text)
-        .bg(rgb(theme::chrome()))
-        .text_sm()
-        .text_color(rgb(theme::text_muted()))
 }
 
 fn totals_name(flat: bool, applications: usize, processes: usize) -> String {
@@ -2738,14 +2738,9 @@ fn totals_name(flat: bool, applications: usize, processes: usize) -> String {
     }
 }
 
-/// The totals row's name cell.
-fn total_name_cell(text: String) -> Div {
-    name_cell().bg(rgb(theme::chrome())).text_sm().child(text)
-}
-
 /// The bar column of a row.
-fn bar_cell(bar: Div) -> Div {
-    div().size_full().px_2().flex().items_center().child(bar)
+fn bar_cell(parts: impl Into<Vec<Part>>, height: Pixels) -> table::Figure {
+    table::Figure::Bar(parts.into(), height)
 }
 
 /// One coloured part of a bar.
@@ -2757,8 +2752,9 @@ struct Part {
 
 /// A full-width bar of what `parts` are made of, whatever their total, so rows
 /// compare by structure rather than size (the columns give the sizes).
-fn composition_bar(parts: &[Part], height: gpui::Pixels) -> Div {
-    stacked_bar(parts, parts.iter().map(|part| part.amount).sum(), height)
+fn render_bar(parts: &[Part], height: gpui::Pixels) -> Div {
+    let bar = stacked_bar(parts, parts.iter().map(|part| part.amount).sum(), height);
+    div().size_full().px_2().flex().items_center().child(bar)
 }
 
 /// One continuous horizontal bar, segment lengths relative to `max`; only the

@@ -16,9 +16,9 @@ use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::memory::format_bytes;
 
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
-    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, process_label,
+    small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec, Part,
+    ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use super::{MemoryData, Note, Selection};
 use crate::{
@@ -56,7 +56,7 @@ fn misses(a: &Attribution, app: &AppAttribution) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-fn miss_cell(rate: Option<u64>) -> Div {
+fn miss_cell(rate: Option<u64>) -> super::table::Figure {
     cell(rate.map(format_count).unwrap_or_else(|| "–".to_string()))
 }
 
@@ -374,10 +374,10 @@ pub(super) fn row(
             .when(view.show_cache_misses, |row| {
                 row.child(miss_cell(misses(a, &total)))
             })
-            .child(bar_cell(composition_bar(
-                &parts(&total.usage, view.mode, view.breakdown),
+            .child(bar_cell(
+                parts(&total.usage, view.mode, view.breakdown),
                 px(8.),
-            )))
+            ))
         }
         TableRow::App(app) => {
             let app = a.apps.get(app)?;
@@ -392,10 +392,10 @@ pub(super) fn row(
             .when(view.show_cache_misses, |row| {
                 row.child(miss_cell(misses(a, app)))
             })
-            .child(bar_cell(composition_bar(
-                &parts(&app.usage, view.mode, view.breakdown),
+            .child(bar_cell(
+                parts(&app.usage, view.mode, view.breakdown),
                 px(8.),
-            )))
+            ))
         }
         TableRow::Process { app, process } => {
             let p = a.processes.get(process)?;
@@ -408,10 +408,7 @@ pub(super) fn row(
             .when(view.show_cache_misses, |row| {
                 row.child(miss_cell(p.cache_misses_per_sec))
             })
-            .child(bar_cell(composition_bar(
-                &parts(&p.usage, view.mode, view.breakdown),
-                px(6.),
-            )))
+            .child(bar_cell(parts(&p.usage, view.mode, view.breakdown), px(6.)))
         }
         // A memory scan lists only running processes.
         TableRow::Exited { .. } => return None,

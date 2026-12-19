@@ -1,15 +1,32 @@
 //! Choose a localized caption using the live width, including during a drag.
 
-use gpui::{prelude::*, px, rems, App, Entity, Focusable, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, rems, rgb, AnyElement, App, Div, Entity, Focusable, FontWeight,
+    WeakEntity, Window,
+};
 use gpui_component::table::TableState;
 
-use super::{AppsTable, Column, TableCol};
-use crate::{components::table, i18n as tr};
+use super::{drag, AppsTable, Column, Figure, TableCol};
+use crate::{
+    assets,
+    components::{table, tooltip},
+    i18n as tr, theme,
+};
+use rwpi_data::model::apps::AppKind;
 
 #[derive(IntoElement)]
 pub(super) struct Heading {
     pub table: Entity<TableState<AppsTable>>,
     pub index: usize,
+}
+
+pub(super) fn total_cell(cell: AnyElement) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::text()))
+        .line_height(px(18.))
+        .child(cell)
 }
 
 impl RenderOnce for Heading {
@@ -44,22 +61,116 @@ impl RenderOnce for Heading {
         let period = view.upgrade().is_some_and(|v| v.read(cx).since_clear());
         let captions = col.captions(period);
         let label = choose(captions, |text| measure(text) <= available);
-        table::header(
-            self.index,
+        let preview = Preview {
+            table: self.table.downgrade(),
+            key: col.key(),
+            index: self.index,
             label,
-            col.right,
             sorted,
-            col.help(captions[0], period),
-        )
-        .when_some(col.sort, |d, column| {
+            right: col.right,
+            width,
+            height: if delegate.show_totals {
+                super::TOTALS_HEIGHT
+            } else {
+                gpui_component::Size::default().table_row_height()
+            },
+            inline: col.sort == Some(Column::Name) && available >= measure(label) + px(140.),
+        };
+        let total = delegate.totals.get(col.source).and_then(Option::as_ref);
+        let header = preview
+            .content(total, col.sort.is_some())
+            .tooltip(col.help(captions[0], period, total).builder());
+        let header = header.when_some(col.sort, |d, column| {
             table::sortable(d).on_click(move |_, window, cx| {
                 let _ = view.update(cx, |view, cx| {
                     view.table.focus_handle(cx).focus(window, cx);
                     view.sort_by(column, cx);
                 });
             })
-        })
+        });
+        drag::source(header, &self.table, self.index, preview, cx)
     }
+}
+
+#[derive(Clone)]
+pub(super) struct Preview {
+    table: WeakEntity<TableState<AppsTable>>,
+    key: &'static str,
+    index: usize,
+    label: &'static str,
+    sorted: Option<bool>,
+    right: bool,
+    width: gpui::Pixels,
+    height: gpui::Pixels,
+    inline: bool,
+}
+
+impl Preview {
+    fn content(&self, total: Option<&Figure>, sortable: bool) -> gpui::Stateful<Div> {
+        // DataTable reserves 8 px for its sort icon. Include that space in
+        // the hover target while keeping the caption aligned with the cells.
+        let header = div()
+            .id(("heading", self.index))
+            .group("heading")
+            .w(self.width)
+            .h_full()
+            .flex_none()
+            .pr(px(8.))
+            .flex();
+        let caption = table::header(self.index, self.label, self.right, self.sorted)
+            .when(sortable, |d| {
+                d.group_hover("heading", |s| s.text_color(rgb(theme::text())))
+            });
+        let Some(total) = total else {
+            return header.child(caption);
+        };
+        // Extend the body's padded cell through DataTable's sort icon space.
+        let total = total_cell(total.clone().element(self.right))
+            .mr(-px(8.))
+            .min_w(px(0.));
+        if self.inline {
+            header
+                .items_center()
+                .child(caption.w_auto().flex_none().pr_0())
+                .child(total.flex_1().h_full())
+        } else {
+            header
+                .flex_col()
+                .justify_center()
+                .child(caption.h(px(16.)).line_height(px(16.)))
+                .child(total.h(px(18.)))
+        }
+    }
+}
+
+impl Render for Preview {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        use gpui_component::ActiveTheme;
+        let table = self.table.upgrade();
+        let total = table.as_ref().and_then(|table| {
+            let delegate = table.read(cx).delegate();
+            current_total(&delegate.columns, &delegate.totals, self.key)
+        });
+        div()
+            .w(self.width)
+            .h(self.height)
+            .bg(cx.theme().tokens.table_head)
+            .shadow_md()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(self.content(total, false))
+    }
+}
+
+// Optional columns can appear or disappear during a drag. Resolve the
+// original column by key against the same sample that supplied the totals.
+fn current_total<'a>(
+    columns: &[TableCol],
+    totals: &'a [Option<Figure>],
+    key: &str,
+) -> Option<&'a Figure> {
+    let column = columns.iter().find(|col| col.key() == key)?;
+    totals.get(column.source)?.as_ref()
 }
 
 fn choose(labels: [&'static str; 3], fits: impl Fn(&'static str) -> bool) -> &'static str {
@@ -111,18 +222,12 @@ impl TableCol {
         [wide, normal, short]
     }
 
-    fn help(&self, wide: &'static str, period: bool) -> SharedString {
+    fn help(&self, wide: &'static str, period: bool, total: Option<&Figure>) -> tooltip::Header {
         use Column::*;
         if self.sort == Some(Kind) {
-            return format!(
-                "{}\n{} · {} · {} · {}",
-                self.label,
-                tr::app_kind(),
-                tr::service_kind(),
-                tr::component_kind(),
-                tr::kernel_kind()
-            )
-            .into();
+            let mut help = tooltip::Header::new(self.label, None, self.icon());
+            help.legend = Some(kind_legend);
+            return help;
         }
         let explanation = self.tooltip.unwrap_or_else(|| match self.sort {
             Some(User) => tr::account_tip(),
@@ -151,13 +256,127 @@ impl TableCol {
         } else {
             wide
         };
-        format!("{title}\n{explanation}").into()
+        let mut help = tooltip::Header::new(title, Some(explanation), self.icon());
+        if let Some(Figure::Text { tip, .. }) = total {
+            help.total = *tip;
+        }
+        help
     }
+
+    fn icon(&self) -> &'static str {
+        use Column::*;
+        match self.sort {
+            Some(User) => assets::USER_ICON,
+            Some(Kind) => assets::OVERVIEW_ICON,
+            Some(Name) => assets::APPLICATIONS_ICON,
+            Some(Pid) => assets::PID_ICON,
+            Some(Processes) => assets::PROCESSES_ICON,
+            Some(Freed | Private | Shared | Total | Commit | DeviceMemory) => assets::MEMORY_ICON,
+            Some(Cpu | CpuTime | Kernel | PowerCpu) => assets::CPU_ICON,
+            Some(Threads) => assets::THREADS_ICON,
+            Some(Handles) => assets::HANDLES_ICON,
+            Some(Switches) => assets::SWITCHES_ICON,
+            Some(Faults) => assets::FAULTS_ICON,
+            Some(Io) => assets::IO_ICON,
+            Some(Started) => assets::STARTED_ICON,
+            Some(Exited) => assets::EXITED_ICON,
+            Some(CacheMisses) => assets::CACHE_MISSES_ICON,
+            Some(
+                Network | Received | Sent | LoopbackReceived | LoopbackSent | Average | Connections
+                | Listening | Udp | PowerNetwork,
+            ) => assets::NETWORK_ICON,
+            Some(Disk | DiskRead | DiskWrite | FileIo | FileRead | FileWrite | PowerDisk) => {
+                assets::DISK_ICON
+            }
+            Some(
+                Gpu | GpuEngine | GpuTime | GpuDedicated | GpuShared | GpuMemory | GpuAllocated
+                | GpuPinned | GpuVramOnly | PowerGpu,
+            ) => assets::GPU_ICON,
+            Some(Npu | NpuTime | PowerNpu) => assets::NPU_ICON,
+            Some(PowerDisplay) => assets::DISPLAY_ICON,
+            Some(Power | PowerOther) => assets::POWER_ICON,
+            None => assets::BARS_ICON,
+        }
+    }
+}
+
+fn kind_legend() -> Div {
+    use AppKind::*;
+    div().flex().flex_col().gap_1().children(
+        [Application, Service, Windows, Kernel]
+            .into_iter()
+            .map(|kind| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
+                    .child(super::super::kind_tile(kind, 20.))
+                    .child(tr::application_kind(kind))
+            }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_help_includes_only_the_visible_totals_note() {
+        use crate::views::applications::cell;
+
+        let col = TableCol::new(Some(Column::Freed), "RAM", 104., Some("Per entry"));
+        let ram = cell("21 GB").tip("Split shared pages fairly");
+        let help = col.help("RAM freed if closed", false, Some(&ram));
+        assert_eq!(help.title, "RAM freed if closed");
+        assert_eq!(help.explanation, Some("Per entry"));
+        assert_eq!(help.icon, assets::MEMORY_ICON);
+        assert_eq!(help.total, Some("Split shared pages fairly"));
+        assert_eq!(col.help("RAM freed if closed", false, None).total, None);
+        assert_eq!(
+            col.help("RAM freed if closed", false, Some(&cell("–")))
+                .total,
+            None
+        );
+    }
+
+    #[test]
+    fn type_has_a_legend_and_plain_captions_are_not_repeated() {
+        let kind = TableCol::new(Some(Column::Kind), "Type", 64., None);
+        let help = kind.help("Type", false, None);
+        assert_eq!(help.icon, assets::OVERVIEW_ICON);
+        assert!(help.legend.is_some());
+        assert!(help.explanation.is_none());
+        let gpu = TableCol::new(Some(Column::Gpu), "GPU", 88., None);
+        assert!(gpu.help("GPU", false, None).explanation.is_none());
+    }
+
+    #[test]
+    fn preview_follows_new_samples_even_when_the_column_moves() {
+        use crate::views::applications::cell;
+
+        let mut cpu = TableCol::new(Some(Column::Cpu), "CPU", 104., None);
+        let disk = TableCol::new(Some(Column::Disk), "Disk", 104., None);
+        let first = [Some(cell("0.75"))];
+        let next = [None, Some(cell("1.20"))];
+        let value = |columns: &[TableCol], totals: &[Option<Figure>]| match current_total(
+            columns, totals, "Cpu",
+        ) {
+            Some(Figure::Text { value, .. }) => Some(value.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            value(std::slice::from_ref(&cpu), &first).as_deref(),
+            Some("0.75")
+        );
+        cpu.source = 1;
+        assert_eq!(
+            value(&[disk.clone(), cpu.clone()], &next).as_deref(),
+            Some("1.20")
+        );
+        assert_eq!(value(&[cpu], &[]), None);
+        assert_eq!(value(&[disk], &first), None);
+    }
 
     #[test]
     fn prefers_the_most_descriptive_caption_that_fits() {

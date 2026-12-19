@@ -135,7 +135,7 @@ fn column_index(key: &str) -> Option<usize> {
     }
 }
 
-// Measure the scrolling body only, excluding the header and frozen totals.
+// Measure the scrolling body only, excluding the header.
 fn page_size(table: &TableState<AppsTable>) -> usize {
     let scroll = table.vertical_scroll_handle.0.borrow();
     let height = scroll.base_handle.bounds().size.height;
@@ -143,12 +143,10 @@ fn page_size(table: &TableState<AppsTable>) -> usize {
     ((height / row_height).floor() as usize).max(1)
 }
 
-pub(super) fn scroll_to(table: &TableState<AppsTable>, index: usize, cx: &App) {
-    // In a very short window the totals row can become scrollable.
-    let body = index + usize::from(table.delegate().totals) - table.frozen_row_count(cx);
+pub(super) fn scroll_to(table: &TableState<AppsTable>, index: usize) {
     table
         .vertical_scroll_handle
-        .scroll_to_item(body, ScrollStrategy::Nearest);
+        .scroll_to_item(index, ScrollStrategy::Nearest);
 }
 
 // Grouped exits have no selectable identity. Count them towards the height

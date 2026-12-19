@@ -5,7 +5,7 @@ use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{
-    cell, expanded_process_name, name_cell, process_tooltip, role_badge, table_rows, AppIdentity,
+    expanded_process_name, name_cell, process_tooltip, role_badge, table_rows, AppIdentity,
     ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells, Rows, Selection,
     Sort, TableRow, TableSource,
 };
@@ -205,7 +205,10 @@ impl ApplicationsView {
                 .child(div().min_w(px(0.)).truncate().child(p.name.to_string()))
                 .children(p.role.map(role_badge))
                 .children(p.exit.as_ref().map(|e| muted(super::exit_label(e))));
-            (name, cell(p.pid.to_string()))
+            (
+                name,
+                crate::components::table::cell(p.pid.to_string(), true),
+            )
         } else {
             (expanded_process_name(name, &p, app.image), div())
         };

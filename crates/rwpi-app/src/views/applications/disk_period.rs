@@ -16,9 +16,9 @@ use super::disk::{READ_COLOR, WRITE_COLOR};
 use super::summary_period::instance;
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
-    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, exited_row,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, kv, muted};
 
@@ -212,7 +212,7 @@ fn cells(row: RowCells, t: Totals, height: f32) -> RowCells {
     )
     .child(cell(format_bytes(t.file.0)))
     .child(cell(format_bytes(t.file.1)))
-    .child(bar_cell(composition_bar(&parts(t.shown()), px(height))))
+    .child(bar_cell(parts(t.shown()), px(height)))
 }
 
 pub(super) fn row(

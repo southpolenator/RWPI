@@ -3,6 +3,7 @@
 //! needs off-screen rows. Each page builds a whole row at once (`RowCells`); the table
 //! asks for a row when it lays it out and then takes its cells one by one.
 
+mod drag;
 mod heading;
 
 use std::collections::HashMap;
@@ -18,13 +19,68 @@ use rwpi_data::model::apps::AppKind;
 use super::{ApplicationsView, Column, Selection, Sort, EXITED_OPACITY};
 use crate::{components::table, i18n as tr, theme};
 
-/// The cells of one row, in column order, and how the row looks.
+pub(super) const TOTALS_HEIGHT: Pixels = px(40.);
+
+/// GPUI elements belong to one frame. Both the header and drag preview
+/// draw from the same formatted values on each refresh.
+#[derive(Clone)]
+pub(super) enum Figure {
+    Text {
+        value: gpui::SharedString,
+        weight: Option<gpui::FontWeight>,
+        tip: Option<&'static str>,
+    },
+    Bar(Vec<super::Part>, Pixels),
+    Shaded(String, Option<f64>, f64, u32),
+    Empty,
+}
+
+impl FluentBuilder for Figure {}
+
+impl Figure {
+    pub(super) fn font_weight(mut self, weight: gpui::FontWeight) -> Self {
+        if let Self::Text { weight: w, .. } = &mut self {
+            *w = Some(weight);
+        }
+        self
+    }
+
+    pub(super) fn tip(mut self, text: &'static str) -> Self {
+        if let Self::Text { tip, .. } = &mut self {
+            *tip = Some(text);
+        }
+        self
+    }
+
+    fn element(self, right: bool) -> AnyElement {
+        match self {
+            Self::Text { value, weight, .. } => table::cell(value, right)
+                .when_some(weight, |d, w| d.font_weight(w))
+                .into_any_element(),
+            Self::Bar(parts, height) => super::render_bar(&parts, height).into_any_element(),
+            Self::Shaded(text, amount, max, color) => {
+                super::amount_cell(text, amount, max, color).into_any_element()
+            }
+            Self::Empty => div().w(px(super::COL_BAR)).flex_none().into_any_element(),
+        }
+    }
+}
+
+enum Identity {
+    Entry {
+        name: AnyElement,
+        kind: Option<AppKind>,
+        count_or_pid: AnyElement,
+    },
+    Totals {
+        name: String,
+        processes: Option<usize>,
+    },
+}
+
 pub(super) struct RowCells {
-    name: AnyElement,
-    kind: Option<AppKind>,
-    count_or_pid: AnyElement,
-    figures: Vec<AnyElement>,
-    /// Exited processes are listed a while longer, dimmed.
+    identity: Identity,
+    figures: Vec<Figure>,
     dim: bool,
 }
 
@@ -35,9 +91,19 @@ impl RowCells {
         count_or_pid: impl IntoElement,
     ) -> Self {
         Self {
-            name: name.into_any_element(),
-            kind,
-            count_or_pid: count_or_pid.into_any_element(),
+            identity: Identity::Entry {
+                name: name.into_any_element(),
+                kind,
+                count_or_pid: count_or_pid.into_any_element(),
+            },
+            figures: Vec::new(),
+            dim: false,
+        }
+    }
+
+    pub(super) fn totals(name: String, processes: Option<usize>) -> Self {
+        Self {
+            identity: Identity::Totals { name, processes },
             figures: Vec::new(),
             dim: false,
         }
@@ -48,15 +114,35 @@ impl RowCells {
         self
     }
 
-    /// The detail panel uses the same figures regardless of which columns are visible.
-    pub(super) fn process_figures(self) -> impl Iterator<Item = AnyElement> {
-        self.figures.into_iter()
+    pub(super) fn child(mut self, figure: Figure) -> Self {
+        self.figures.push(figure);
+        self
     }
-}
 
-impl ParentElement for RowCells {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.figures.extend(elements);
+    pub(super) fn children(mut self, figures: impl IntoIterator<Item = Figure>) -> Self {
+        self.figures.extend(figures);
+        self
+    }
+
+    /// Keep source indices for the optional columns even when they have no total.
+    fn into_totals(self, show_type: bool, show_user: bool) -> Vec<Option<Figure>> {
+        let Identity::Totals { name, processes } = self.identity else {
+            return Vec::new();
+        };
+        let mut cells = vec![Some(super::cell(name))];
+        if show_type {
+            cells.push(None);
+        }
+        cells.push(processes.map(|n| super::cell(n.to_string())));
+        if show_user {
+            cells.push(None);
+        }
+        cells.extend(self.figures.into_iter().map(Some));
+        cells
+    }
+
+    pub(super) fn process_figures(self) -> impl Iterator<Item = AnyElement> {
+        self.figures.into_iter().map(|figure| figure.element(true))
     }
 }
 
@@ -82,8 +168,10 @@ pub(super) struct AppsTable {
     view: WeakEntity<ApplicationsView>,
     rows: usize,
     pub(super) menu_focus: Option<FocusHandle>,
-    /// A totals row comes first, frozen under the header.
-    pub(super) totals: bool,
+    show_totals: bool,
+    /// Rebuilt once per header, in the page's original column order.
+    totals: Vec<Option<Figure>>,
+    insertion: Option<drag::Insertion>,
     columns: Vec<TableCol>,
     fit: Option<usize>,
     sort: Sort,
@@ -100,7 +188,9 @@ impl AppsTable {
             view,
             rows: 0,
             menu_focus: None,
-            totals: false,
+            show_totals: false,
+            totals: Vec::new(),
+            insertion: None,
             columns: Vec::new(),
             fit: None,
             sort,
@@ -120,12 +210,15 @@ impl AppsTable {
         empty: &'static str,
     ) -> bool {
         self.rows = rows;
-        self.totals = totals;
+        self.show_totals = totals;
         self.sort = sort;
         self.empty = empty;
         // Built for rows that may have changed since.
         self.cells.clear();
         let changed = self.columns != columns;
+        if changed {
+            self.insertion = None;
+        }
         self.columns = columns;
         changed
     }
@@ -136,6 +229,20 @@ impl AppsTable {
 
     pub(super) fn columns(&self) -> &[TableCol] {
         &self.columns
+    }
+
+    fn header_totals(&self, cx: &mut Context<TableState<Self>>) -> Vec<Option<Figure>> {
+        if !self.show_totals {
+            return Vec::new();
+        }
+        self.view
+            .update(cx, |view, cx| {
+                let row = view.table_row(0, super::TableRow::Totals, cx)?;
+                Some(row.into_totals(view.show_type, view.show_user))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     fn content_width(
@@ -152,6 +259,16 @@ impl AppsTable {
         let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         // Build even the off-screen rows for this one gesture. Measuring the
         // actual cells includes indentation, icons, badges and font weights.
+        let total = self
+            .header_totals(cx)
+            .get_mut(source)
+            .and_then(Option::take);
+        let total = total.map(|cell| {
+            let mut element = heading::total_cell(cell.element(column.right))
+                .whitespace_nowrap()
+                .into_any_element();
+            element.layout_as_root(space, window, cx).width
+        });
         (0..self.rows_count(cx))
             .filter_map(|row| {
                 let _ = self.render_tr(row, window, cx);
@@ -163,6 +280,7 @@ impl AppsTable {
                     .into_any_element();
                 Some(element.layout_as_root(space, window, cx).width)
             })
+            .chain(total)
             .max()
             .map(|width| width + px(2.))
     }
@@ -174,14 +292,13 @@ impl TableDelegate for AppsTable {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows + usize::from(self.totals)
+        self.rows
     }
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
         let c = &self.columns[col_ix];
         table::column(c.key(), c.label, c.width, c.right, c.frozen())
             .resizable(true)
-            .movable(true)
             .min_width(px(c.minimum()))
             .max_width(px(c.max_width))
     }
@@ -219,7 +336,8 @@ impl TableDelegate for AppsTable {
                 });
             });
         }
-        div().id("header")
+        self.totals = self.header_totals(cx);
+        drag::drop_target(cx)
     }
 
     fn render_th(
@@ -241,15 +359,12 @@ impl TableDelegate for AppsTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        let Some(index) = row_ix.checked_sub(usize::from(self.totals)) else {
-            return menu;
-        };
         // The table can refresh and reorder while the menu is open.
         let Some(view) = self.view.upgrade() else {
             return menu;
         };
         let view = view.read(cx);
-        let Some(Some(target)) = view.targets.get(index).cloned() else {
+        let Some(Some(target)) = view.targets.get(row_ix).cloned() else {
             return menu;
         };
         self.menu_focus = Some(menu.focus_handle(cx));
@@ -261,7 +376,7 @@ impl TableDelegate for AppsTable {
         let menu = menu.item(end.on_click(move |_, window, cx| {
             let _ = end_view.update(cx, |v, cx| v.confirm_end(target.clone(), window, cx));
         }));
-        let Some((key, parent)) = view.process_targets(index) else {
+        let Some((key, parent)) = view.process_targets(row_ix) else {
             return menu;
         };
         let owner_view = self.view.clone();
@@ -294,24 +409,24 @@ impl TableDelegate for AppsTable {
         if row_ix >= self.rows_count(cx) {
             return tr;
         }
-        let totals = self.totals && row_ix == 0;
         let row = self
             .view
             .update(cx, |view, cx| {
-                let mut row = if totals {
-                    view.table_row(row_ix, super::TableRow::Totals, cx)
-                } else {
-                    view.row_cells(row_ix - usize::from(self.totals), cx)
-                }?;
-                // Totals and grouped exits leave the Type cell blank when shown.
-                let kind = view.show_type.then(|| match row.kind {
+                let row = view.row_cells(row_ix, cx)?;
+                let Identity::Entry {
+                    mut name,
+                    kind,
+                    count_or_pid,
+                } = row.identity
+                else {
+                    return None;
+                };
+                // Grouped exits leave the Type cell blank when shown.
+                let kind = view.show_type.then(|| match kind {
                     Some(kind) => view.kind_cell(row_ix, kind).into_any_element(),
                     None => div().into_any_element(),
                 });
-                let target = row_ix
-                    .checked_sub(usize::from(self.totals))
-                    .and_then(|i| view.targets.get(i))
-                    .and_then(Option::as_ref);
+                let target = view.targets.get(row_ix).and_then(Option::as_ref);
                 let jump = match target.map(|t| &t.selection) {
                     Some(Selection::Process(id)) if !view.processes => {
                         let id = *id;
@@ -337,12 +452,12 @@ impl TableDelegate for AppsTable {
                 };
                 let admin = target.is_some_and(|t| t.admin);
                 if jump.is_some() || admin {
-                    row.name = div()
+                    name = div()
                         .size_full()
                         .flex()
                         .items_center()
                         .children(jump)
-                        .child(div().flex_1().min_w(gpui::px(0.)).h_full().child(row.name))
+                        .child(div().flex_1().min_w(gpui::px(0.)).h_full().child(name))
                         .when(admin, |d| {
                             d.child(
                                 div()
@@ -369,42 +484,38 @@ impl TableDelegate for AppsTable {
                 });
                 let highlighted =
                     target.is_some_and(|t| view.list.cursor.as_ref() == Some(&t.selection));
+                let cells = std::iter::once(name)
+                    .chain(kind)
+                    .chain([count_or_pid])
+                    .chain(user)
+                    .chain(row.figures.into_iter().map(|f| f.element(true)))
+                    .map(Some)
+                    .collect();
                 Some((
-                    row,
-                    kind,
-                    user,
+                    cells,
+                    row.dim,
                     highlighted,
                     target.map(|t| t.selection.clone()),
                 ))
             })
             .ok()
             .flatten();
-        let Some((row, kind, user, highlighted, selection)) = row else {
+        let Some((cells, dim, highlighted, selection)) = row else {
             self.cells.remove(&row_ix);
             return tr;
         };
-        let cells = std::iter::once(row.name)
-            .chain(kind)
-            .chain([row.count_or_pid])
-            .chain(user)
-            .chain(row.figures);
-        self.cells.insert(row_ix, cells.map(Some).collect());
+        self.cells.insert(row_ix, cells);
         let view = self.view.clone();
-        tr.when(totals, |d| {
-            d.bg(rgb(theme::chrome()))
-                .text_color(rgb(theme::text_muted()))
-                .text_sm()
-        })
-        .when(row.dim, |d| d.opacity(EXITED_OPACITY))
-        .when(highlighted, |d| d.bg(rgb(theme::selected())))
-        .when_some(selection, |d, key| {
-            d.cursor_pointer().on_click(move |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.table.focus_handle(cx).focus(window, cx);
-                    view.select(key.clone(), cx);
-                });
+        tr.when(dim, |d| d.opacity(EXITED_OPACITY))
+            .when(highlighted, |d| d.bg(rgb(theme::selected())))
+            .when_some(selection, |d, key| {
+                d.cursor_pointer().on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.table.focus_handle(cx).focus(window, cx);
+                        view.select(key.clone(), cx);
+                    });
+                })
             })
-        })
     }
 
     fn render_td(
@@ -428,5 +539,27 @@ impl TableDelegate for AppsTable {
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         table::empty(self.empty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_keep_figures_aligned_with_optional_columns_and_pid() {
+        let present = |kind, user, processes: bool| {
+            RowCells::totals("3 applications".into(), (!processes).then_some(4))
+                .child(super::super::cell("0.75"))
+                .into_totals(kind, user)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(present(true, true, false), [true, false, true, false, true]);
+        assert_eq!(present(true, true, true), [true, false, false, false, true]);
+        assert_eq!(present(false, true, false), [true, true, false, true]);
+        assert_eq!(present(true, false, false), [true, false, true, true]);
+        assert_eq!(present(false, false, true), [true, false, true]);
     }
 }

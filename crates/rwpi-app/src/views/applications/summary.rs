@@ -22,9 +22,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells, Rows, ShowPage, TableRow,
-    TableSource, DETAIL_PROCESSES,
+    app_header, cell, exited_row, process_label, small_header, small_row, AppIdentity,
+    ApplicationsView, Column, ColumnSpec, MemoryData, Page, ProcessIdentity, RowCells, Rows,
+    ShowPage, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, muted},
@@ -574,36 +574,30 @@ pub(super) fn totals(view: &ApplicationsView, rows: &[TableRow]) -> Option<Total
     Some(t)
 }
 
-pub(super) fn total_ram(fair: Option<u64>, units: Units) -> gpui::AnyElement {
+pub(super) fn total_ram(fair: Option<u64>, units: Units) -> super::table::Figure {
     match fair {
-        Some(bytes) => super::total_cell(units.ram(bytes))
-            .id("total-ram")
-            .tooltip(crate::components::tooltip::text(tr::ram_total_tip()))
-            .into_any_element(),
-        None => super::total_cell(UNKNOWN.into()).into_any_element(),
+        Some(bytes) => cell(units.ram(bytes)).tip(tr::ram_total_tip()),
+        None => cell(UNKNOWN),
     }
 }
 
-/// The totals row, frozen under the header: what the listed applications
-/// use together.
+/// What the listed applications use together, shown in the header.
 fn totals_row(view: &ApplicationsView) -> Option<RowCells> {
     let t = view.summary_totals.as_ref()?;
     let cpu = view.cpu.as_ref()?;
     let units = Units::of(view, cpu);
-    let total = |text: String| super::total_cell(text);
     let row = view
         .totals_header(t.applications, t.processes)
         .child(total_ram(t.ram.map(|(_, fair)| fair), units))
-        .child(total(units.cpu(t.cpu.total)))
-        .children(t.network.map(|s| total(format_throughput(s.total))))
-        .child(total(format_rate(t.io.total)))
-        .children(t.gpu.map(|(_, all)| {
-            total(format_share(all))
-                .id("total-gpu")
-                .tooltip(crate::components::tooltip::text(tr::gpu_total_tip()))
-        }))
-        .children(t.npu.map(|s| total(format_share(s.total))))
-        .children(t.power.map(|s| total(format_watts(s.total))));
+        .child(cell(units.cpu(t.cpu.total)))
+        .children(t.network.map(|s| cell(format_throughput(s.total))))
+        .child(cell(format_rate(t.io.total)))
+        .children(
+            t.gpu
+                .map(|(_, all)| cell(format_share(all)).tip(tr::gpu_total_tip())),
+        )
+        .children(t.npu.map(|s| cell(format_share(s.total))))
+        .children(t.power.map(|s| cell(format_watts(s.total))));
     Some(row)
 }
 
@@ -727,6 +721,8 @@ const NPU_COLOR: u32 = theme::SERIES[6];
 const POWER_COLOR: u32 = theme::SERIES[5];
 
 fn cells(row: RowCells, figures: Figures, scale: Option<&Totals>) -> RowCells {
+    use super::table::Figure::Shaded;
+
     let Figures {
         ram,
         cpu,
@@ -738,20 +734,18 @@ fn cells(row: RowCells, figures: Figures, scale: Option<&Totals>) -> RowCells {
     } = figures;
     let max = |span: Option<Span>| span.map_or(0., |s| s.max);
     let s = scale.cloned().unwrap_or_default();
-    row.child(super::amount_cell(
+    row.child(Shaded(
         ram.text,
         ram.amount,
         max(s.ram.map(|r| r.0)),
         RAM_COLOR,
     ))
-    .child(super::amount_cell(
-        cpu.text, cpu.amount, s.cpu.max, CPU_COLOR,
-    ))
-    .children(network.map(|f| super::amount_cell(f.text, f.amount, max(s.network), NETWORK_COLOR)))
-    .child(super::amount_cell(io.text, io.amount, s.io.max, IO_COLOR))
-    .children(gpu.map(|f| super::amount_cell(f.text, f.amount, max(s.gpu.map(|g| g.0)), GPU_COLOR)))
-    .children(npu.map(|f| super::amount_cell(f.text, f.amount, max(s.npu), NPU_COLOR)))
-    .children(power.map(|f| super::amount_cell(f.text, f.amount, max(s.power), POWER_COLOR)))
+    .child(Shaded(cpu.text, cpu.amount, s.cpu.max, CPU_COLOR))
+    .children(network.map(|f| Shaded(f.text, f.amount, max(s.network), NETWORK_COLOR)))
+    .child(Shaded(io.text, io.amount, s.io.max, IO_COLOR))
+    .children(gpu.map(|f| Shaded(f.text, f.amount, max(s.gpu.map(|g| g.0)), GPU_COLOR)))
+    .children(npu.map(|f| Shaded(f.text, f.amount, max(s.npu), NPU_COLOR)))
+    .children(power.map(|f| Shaded(f.text, f.amount, max(s.power), POWER_COLOR)))
 }
 
 /// A link to `page`, for the selected application.

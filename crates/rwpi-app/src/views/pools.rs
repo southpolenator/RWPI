@@ -20,7 +20,7 @@ use rwpi_data::model::memory::{format_bytes, MemoryCounters};
 
 use super::kernel_feed::KernelFeed;
 use crate::{
-    assets::SEARCH_ICON,
+    assets::{self, SEARCH_ICON},
     components::{
         choice,
         table::{self, ListColumn, ListTable},
@@ -215,6 +215,19 @@ impl ListColumn for Col {
 
     fn label(self) -> &'static str {
         Col::label(self)
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Col::Tag => assets::TAG_ICON,
+            Col::Owner => assets::KIND_KERNEL_ICON,
+            Col::Total => assets::LAYERS_ICON,
+            Col::NonPaged => assets::NON_PAGED_ICON,
+            Col::Paged => assets::PAGED_ICON,
+            Col::PagedInRam => assets::RESIDENT_ICON,
+            Col::Allocations => assets::ALLOCATIONS_ICON,
+            Col::Description => assets::DESCRIPTION_ICON,
+        }
     }
 
     fn width(self) -> f32 {

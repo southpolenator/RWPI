@@ -20,10 +20,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, notice, process_label, small_header, small_row, AppIdentity, ApplicationsView,
-    Column, ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource,
-    DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, exited_row, notice,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::components::widgets::{heading, muted};
 use crate::theme;
@@ -290,7 +289,7 @@ fn cells(
         .when(view.present.npu, |row| row.child(field(|c| c.npu)))
         .child(field(EnergyComponents::rest));
     let bar = c.map(parts).unwrap_or_default();
-    row.child(bar_cell(composition_bar(&bar, px(height))))
+    row.child(bar_cell(bar, px(height)))
 }
 
 pub(super) fn row(

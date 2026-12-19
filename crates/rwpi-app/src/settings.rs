@@ -556,7 +556,7 @@ pub struct Settings {
     pub type_column: Switch,
     pub user_column: Switch,
     pub cache_misses: Switch,
-    /// Frozen totals row on every Applications and Processes page.
+    /// Totals in the headers of Applications and Processes tables.
     pub totals: Switch,
     /// Show Processes on the toolbar instead of inside Applications.
     pub processes_tab: Switch,
@@ -600,7 +600,7 @@ impl Default for Settings {
             type_column: Switch::On,
             user_column: Switch::On,
             cache_misses: Switch::Off,
-            totals: Switch::Off,
+            totals: Switch::On,
             shading: Switch::On,
             detail_share: None,
         }
@@ -832,7 +832,7 @@ mod tests {
             type_column: Switch::Off,
             user_column: Switch::Off,
             cache_misses: Switch::On,
-            totals: Switch::On,
+            totals: Switch::Off,
             shading: Switch::Off,
             detail_share: Some(0.375),
         };
@@ -842,6 +842,14 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&off.format()), off);
+    }
+
+    #[test]
+    fn totals_default_to_on_and_respect_a_saved_opt_out() {
+        assert!(Settings::parse("").totals.is_on());
+        assert!(!Settings::parse("applications_totals = off\n")
+            .totals
+            .is_on());
     }
 
     #[test]

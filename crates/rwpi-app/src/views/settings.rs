@@ -1735,7 +1735,7 @@ mod tests {
             type_column: Switch::Off,
             user_column: Switch::Off,
             cache_misses: Switch::On,
-            totals: Switch::On,
+            totals: Switch::Off,
             shading: Switch::Off,
             detail_share: None,
         }

@@ -61,7 +61,6 @@ pub fn header(
     label: impl Into<SharedString>,
     right: bool,
     sorted: Option<bool>,
-    tip: SharedString,
 ) -> Stateful<Div> {
     let arrow = match sorted {
         Some(true) => " ▾",
@@ -86,7 +85,6 @@ pub fn header(
         }))
         // Translated headings may be longer than the numeric column beneath
         // them. Keep the sort arrow visible and the full label available.
-        .when(!tip.is_empty(), |d| d.tooltip(tooltip::text(tip)))
         .child(div().min_w(px(0.)).truncate().child(label.into()))
         .child(div().flex_none().child(arrow))
 }
@@ -167,6 +165,7 @@ pub trait ListColumn: Copy + PartialEq + 'static {
     type Row: 'static;
 
     fn label(self) -> &'static str;
+    fn icon(self) -> &'static str;
     fn width(self) -> f32;
     /// Amounts: right-aligned, and sorted largest first on a first click.
     fn right(self) -> bool;
@@ -329,20 +328,15 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
     ) -> impl IntoElement {
         let col = self.columns[col_ix];
         let sorted = (self.sort.0 == col).then_some(self.sort.1);
-        sortable(header(
-            col_ix,
-            col.label(),
-            col.right(),
-            sorted,
-            col.tooltip().map_or_else(
-                || SharedString::from(col.label()),
-                |text| format!("{}\n{text}", col.label()).into(),
-            ),
-        ))
-        .on_click(cx.listener(move |table, _, _, cx| {
-            table.delegate_mut().sort_clicked(col_ix);
-            table.refresh(cx);
-        }))
+        sortable(header(col_ix, col.label(), col.right(), sorted))
+            .flex_1()
+            .mr(-px(8.))
+            .pr(px(8.))
+            .tooltip(tooltip::Header::new(col.label(), col.tooltip(), col.icon()).builder())
+            .on_click(cx.listener(move |table, _, _, cx| {
+                table.delegate_mut().sort_clicked(col_ix);
+                table.refresh(cx);
+            }))
     }
 
     fn render_td(

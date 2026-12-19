@@ -26,9 +26,9 @@ use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
 use super::{
-    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
-    exited_row, process_label, small_header, small_row, AppIdentity, ApplicationsView, Column,
-    ColumnSpec, Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
+    app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, exited_row,
+    process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
+    Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
     components::widgets::{heading, kv, muted},
@@ -338,7 +338,7 @@ fn cells(
             })
             .child(cell(format_bytes(u.shared))),
     };
-    row.child(bar_cell(composition_bar(&parts(view, u), px(height))))
+    row.child(bar_cell(parts(view, u), px(height)))
 }
 
 pub(super) fn row(
