@@ -1,6 +1,7 @@
 //! CPU view: utilization and speed over time, each logical processor (grouped by
 //! socket), and each processor's layout and caches.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,7 +25,6 @@ use crate::{
             Reference, StackedPoint, GRID_DIVISIONS,
         },
         grow_only::{grow_only, Align},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -37,8 +37,6 @@ use crate::{
 /// same whatever speed is set.
 pub(super) const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
 pub(super) const CHART_HEIGHT: f32 = 140.;
-/// Height of a chart's header line: title, and the legend if it fits beside it.
-pub(super) const HEADER_HEIGHT: f32 = 20.;
 /// Width of the y-axis labels ("100%").
 const Y_LABEL_WIDTH: f32 = 36.;
 /// A logical processor's tile, and the height of its chart.
@@ -62,7 +60,7 @@ pub struct CpuView {
     data: Entity<CpuData>,
     /// Full samples, while the view is shown; the charts' loads are sampled anyway.
     samples: Option<Demand>,
-    scroll: ScrollState,
+    page: Page,
     /// Where the utilization chart was painted, to map the mouse to a sample.
     chart_bounds: ChartBounds,
     /// Where each logical processor's chart was painted.
@@ -156,7 +154,7 @@ impl CpuView {
             info,
             data,
             samples: None,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             chart_bounds: ChartBounds::default(),
             tile_bounds: Vec::new(),
             hover: None,
@@ -243,7 +241,11 @@ fn from_right(p: &CpuUsePoint, latest: Instant) -> f32 {
 }
 
 /// The frame of a hover tooltip: the time of the sample taken `at` over `entries`.
-pub(super) fn tooltip_box(at: Instant, title: Option<String>, entries: Vec<Div>) -> Div {
+pub(super) fn tooltip_box(
+    at: Instant,
+    title: Option<String>,
+    entries: impl IntoIterator<Item = Div>,
+) -> Div {
     let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(at));
     let heading = match title {
         Some(title) => format!("{title} · {}", time.with_millis()),
@@ -262,7 +264,6 @@ pub(super) fn tooltip_box(at: Instant, title: Option<String>, entries: Vec<Div>)
         .child(
             div()
                 .text_xs()
-                .whitespace_nowrap()
                 .text_color(rgb(theme::text_muted()))
                 .child(heading),
         )
@@ -270,9 +271,8 @@ pub(super) fn tooltip_box(at: Instant, title: Option<String>, entries: Vec<Div>)
 }
 
 impl crate::views::MinSize for CpuView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -303,12 +303,7 @@ impl Render for CpuView {
                 .child(tr::collecting_processor_data())
                 .into_any_element(),
         };
-        scroll_y(
-            "cpu-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("cpu-view", content)
     }
 }
 
@@ -335,18 +330,13 @@ pub(super) fn stat(label: &'static str, value: String) -> Div {
             div()
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
-                .whitespace_nowrap()
                 .child(value),
         ))
 }
 
 /// The current key figures.
 fn stats(s: &CpuSample) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    stat_row()
         .child(stat(tr::utilization(), percent(s.total.usage)))
         .children(s.mhz.map(|mhz| stat(tr::speed(), format_mhz(mhz))))
         .child(stat(tr::processes(), format_count(s.processes.into())))
@@ -376,7 +366,6 @@ pub(super) fn legend_entry(label: &'static str, key: Option<Div>, value: String)
         .flex()
         .items_baseline()
         .gap_2()
-        .whitespace_nowrap()
         .text_xs()
         .children(key.map(|key| key.self_center()))
         .child(div().text_color(rgb(theme::text_muted())).child(label))
@@ -545,35 +534,19 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
         )
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, latest.at);
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
+                point_entries(p.total, p.mhz, true),
                 from_right,
-                view.chart_bounds.width(),
+                &view.chart_bounds,
             ))
         });
 
     panel()
-        // The legend repeats figures shown elsewhere, so in a narrow window it is
-        // dropped rather than wrapped: it wraps to a second line, which is clipped.
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_baseline()
-                .gap_x_6()
-                .h(px(HEADER_HEIGHT))
-                .line_height(px(HEADER_HEIGHT))
-                .overflow_hidden()
-                .child(div().flex_1().child(heading(tr::utilization())))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_baseline()
-                        .gap_x_6()
-                        .children(point_entries(latest.total, latest.mhz, false)),
-                ),
-        )
+        .child(header(
+            tr::utilization(),
+            point_entries(latest.total, latest.mhz, false),
+        ))
         .child(stats(&frame.sample))
         .child(
             div().flex().gap_2().child(y_labels).child(
@@ -589,17 +562,31 @@ fn utilization_panel(view: &CpuView, frame: &Frame, cx: &mut Context<CpuView>) -
         )
 }
 
-/// Values of the hovered sample, beside its marker `from_right` pixels from the
-/// chart's right edge: on the left, unless the chart is known to have more room on
-/// the right.
-fn chart_tooltip(p: &CpuUsePoint, from_right: f32, chart_width: Option<Pixels>) -> Div {
-    let tooltip = tooltip_box(p.at, None, point_entries(p.total, p.mhz, true))
-        .absolute()
-        .top_1();
-    match chart_width.map(f32::from) {
-        Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
-        _ => tooltip.right(px(from_right)).mr_2(),
-    }
+/// Keep the sample visible even when only part of the chart is in the viewport.
+pub(super) fn chart_tooltip(
+    at: Instant,
+    entries: impl IntoIterator<Item = Div>,
+    from_right: f32,
+    bounds: &ChartBounds,
+) -> Option<AnyElement> {
+    let chart = bounds.bounds()?;
+    let (anchor, gap) = if px(from_right) > chart.size.width / 2. {
+        (Anchor::TopLeft, px(8.))
+    } else {
+        (Anchor::TopRight, px(-8.))
+    };
+    let position = point(chart.right() - px(from_right) + gap, chart.top() + px(4.));
+    Some(
+        deferred(
+            anchored()
+                .position(position)
+                .anchor(anchor)
+                .snap_to_window_with_margin(px(8.))
+                .child(tooltip_box(at, None, entries)),
+        )
+        .with_priority(1)
+        .into_any_element(),
+    )
 }
 
 /// One small chart per logical processor, in Task Manager's order, grouped by
@@ -832,7 +819,8 @@ pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedStri
     div()
         .w(px(DETAIL_WIDTH))
         .flex()
-        .gap_4()
+        .flex_wrap()
+        .gap_x_4()
         .text_sm()
         .child(
             div()
@@ -841,7 +829,7 @@ pub(super) fn detail(label: impl Into<SharedString>, value: impl Into<SharedStri
         )
         .child(
             div()
-                .flex_1()
+                .flex_grow(1.)
                 .min_w(px(0.))
                 .text_right()
                 .child(value.into()),

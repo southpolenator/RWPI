@@ -1,6 +1,7 @@
 //! Bluetooth view: traffic over time, each connected device's, each device's
 //! links, and the radio.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,13 +20,12 @@ use rwpi_data::model::bluetooth::{
 use rwpi_data::model::network::{chart_scale, format_bits, format_throughput, Throughput};
 
 use super::cpu::{
-    detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
-    CHART_PER_PX, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
+    chart_tooltip, detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box,
+    CHART_HEIGHT, CHART_PER_PX, TILE_CHART_HEIGHT, TILE_WIDTH,
 };
 use crate::{
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -44,7 +44,7 @@ const COLORS: [Option<u32>; 2] = [Some(RECEIVED_COLOR), Some(SENT_COLOR)];
 /// as the app runs, so the view holds no demand of its own.
 pub struct BluetoothView {
     data: Entity<BluetoothData>,
-    scroll: ScrollState,
+    page: Page,
     /// Where the traffic chart was painted, to map the mouse to a sample.
     chart_bounds: ChartBounds,
     /// Where each device's chart was painted, by device.
@@ -68,7 +68,7 @@ impl BluetoothView {
         cx.observe(&data, |_, _, cx| cx.notify()).detach();
         Self {
             data,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             chart_bounds: ChartBounds::default(),
             tile_bounds: HashMap::new(),
             hover: None,
@@ -151,9 +151,8 @@ impl Frame {
 }
 
 impl crate::views::MinSize for BluetoothView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -181,12 +180,7 @@ impl Render for BluetoothView {
                 .child(tr::collecting_bluetooth_data())
                 .into_any_element(),
         };
-        scroll_y(
-            "bluetooth-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("bluetooth-view", content)
     }
 }
 
@@ -283,11 +277,7 @@ fn traffic_panel(
     cx: &mut Context<BluetoothView>,
 ) -> Div {
     let total = usage.total();
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .child(stat(tr::received(), format_throughput(total.received)))
         .child(stat(tr::sent(), format_throughput(total.sent)))
         .child(stat(
@@ -330,41 +320,19 @@ fn traffic_panel(
         .child(stacked_area(runs, COLORS, max, CHART_PER_PX, view.chart_bounds.clone()).size_full())
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, latest.at);
-            let tooltip = tooltip_box(p.at, None, point_entries(p.usage.total(), true))
-                .absolute()
-                .top_1();
-            // On the left, unless the chart is known to have more room on the right.
-            let tooltip = match view.chart_bounds.width().map(f32::from) {
-                Some(width) if from_right > width / 2. => {
-                    tooltip.left(px(width - from_right)).ml_2()
-                }
-                _ => tooltip.right(px(from_right)).mr_2(),
-            };
-            chart.child(marker(from_right)).child(tooltip)
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
+                point_entries(p.usage.total(), true),
+                from_right,
+                &view.chart_bounds,
+            ))
         });
 
     panel()
-        // The legend repeats figures shown below, so in a narrow window it is
-        // dropped rather than wrapped (see the CPU view).
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_baseline()
-                .gap_x_6()
-                .h(px(HEADER_HEIGHT))
-                .line_height(px(HEADER_HEIGHT))
-                .overflow_hidden()
-                .child(div().flex_1().child(heading(tr::traffic())))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_baseline()
-                        .gap_x_6()
-                        .children(point_entries(latest.usage.total(), false)),
-                ),
-        )
+        .child(header(
+            tr::traffic(),
+            point_entries(latest.usage.total(), false),
+        ))
         .child(stats)
         .child(
             div().flex().gap_2().child(y_labels).child(

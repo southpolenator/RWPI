@@ -1,5 +1,6 @@
 //! System memory view: where physical RAM goes, grouped into in use, cache and free.
 
+use super::resource::{header, Page};
 use crate::i18n as tr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use gpui::{
     Div, Entity, EventEmitter, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful,
     TextAlign, TextRun, WeakEntity, Window,
 };
-use rwpi_data::collectors::power::{self, ClockTime};
+use rwpi_data::collectors::power::ClockTime;
 use rwpi_data::model::kernel::{USE_DRIVER_LOCKED, USE_KERNEL_STACK, USE_PAGE_TABLE};
 use rwpi_data::model::memory::{
     format_bytes, KernelExtras, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot,
@@ -21,7 +22,6 @@ use crate::{
     assets::{CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON},
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, kv, muted, panel, swatch},
     },
@@ -38,8 +38,6 @@ const DETAIL_ITEM_WIDTH: f32 = 300.;
 /// the same whatever speed is set.
 const CHART_PER_PX: Duration = UpdateSpeed::FASTEST;
 const HISTORY_HEIGHT: f32 = 120.;
-/// Height of the chart's header line: title, and the legend if it fits beside it.
-const HEADER_HEIGHT: f32 = 20.;
 /// Width of the chart's y-axis labels ("32.0 GB").
 const Y_LABEL_WIDTH: f32 = 56.;
 /// Padding either side of a label inside a bar segment.
@@ -65,7 +63,7 @@ pub struct MemoryView {
     /// Full snapshots, while the view is shown; the chart's counters are sampled
     /// anyway.
     snapshots: Option<Demand>,
-    scroll: ScrollState,
+    page: Page,
     /// Whether the physical memory panel shows its legend.
     legend_expanded: bool,
     /// The category picked in the bar or legend, whose box is shown.
@@ -96,7 +94,7 @@ impl MemoryView {
             data,
             kernel,
             snapshots: None,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             legend_expanded: false,
             selected: None,
             chart_bounds: ChartBounds::default(),
@@ -264,9 +262,8 @@ fn all_groups(b: &MemoryBreakdown, c: &MemoryCounters) -> [Group; 3] {
 }
 
 impl crate::views::MinSize for MemoryView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -296,12 +293,7 @@ impl Render for MemoryView {
                 .child(tr::collecting_memory_data())
                 .into_any_element(),
         };
-        scroll_y(
-            "memory-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("memory-view", content)
     }
 }
 
@@ -464,7 +456,6 @@ fn band_entry((label, color, bytes): (&'static str, Option<u32>, u64)) -> Div {
         .flex()
         .items_baseline()
         .gap_2()
-        .whitespace_nowrap()
         .text_xs()
         .child(band_swatch(color).self_center())
         .child(div().text_color(rgb(theme::text_muted())).child(label))
@@ -554,40 +545,20 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
             let age = latest.at.saturating_duration_since(p.at);
             let from_right = age.as_secs_f32() / CHART_PER_PX.as_secs_f32();
             chart
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(from_right))
-                        .w(px(1.))
-                        .bg(rgb(theme::text())),
-                )
-                .child(chart_tooltip(p, from_right, view.chart_bounds.width()))
+                .child(super::cpu::marker(from_right))
+                .children(super::cpu::chart_tooltip(
+                    p.at,
+                    BAND_ORDER.map(|i| band_entry(chart_bands(p)[i])),
+                    from_right,
+                    &view.chart_bounds,
+                ))
         });
 
     panel()
-        // The legend repeats figures shown elsewhere, so in a narrow window it is
-        // dropped rather than wrapped: it wraps to a second line, which is clipped.
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_baseline()
-                .gap_x_6()
-                .h(px(HEADER_HEIGHT))
-                .line_height(px(HEADER_HEIGHT))
-                .overflow_hidden()
-                .child(div().flex_1().child(heading(tr::ram_usage())))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_baseline()
-                        .gap_x_6()
-                        .children(BAND_ORDER.map(|i| band_entry(chart_bands(latest)[i]))),
-                ),
-        )
+        .child(header(
+            tr::ram_usage(),
+            BAND_ORDER.map(|i| band_entry(chart_bands(latest)[i])),
+        ))
         .child(
             div().flex().gap_2().child(y_labels).child(
                 div()
@@ -600,36 +571,6 @@ fn history_panel(view: &MemoryView, cx: &mut Context<MemoryView>) -> Div {
                     .child(time_axis(CHART_PER_PX).w_full().h(px(16.))),
             ),
         )
-}
-
-/// Values of the hovered sample, beside its marker `from_right` pixels from the
-/// chart's right edge: on the left, unless the chart is known to have more room on
-/// the right.
-fn chart_tooltip(p: &MemoryUsePoint, from_right: f32, chart_width: Option<Pixels>) -> Div {
-    let time = power::local_time().earlier_by(Instant::now().saturating_duration_since(p.at));
-    let tooltip = div()
-        .absolute()
-        .top_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .bg(rgb(theme::panel()))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::text_muted()))
-                .child(time.with_millis()),
-        )
-        .children(BAND_ORDER.map(|i| band_entry(chart_bands(p)[i])));
-    match chart_width.map(f32::from) {
-        Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
-        _ => tooltip.right(px(from_right)).mr_2(),
-    }
 }
 
 fn physical_panel(
@@ -736,8 +677,10 @@ fn physical_panel(
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
-                        .gap_3()
+                        .flex_wrap()
+                        .gap_x_3()
                         .items_baseline()
                         // Installed RAM; usable when firmware does not report it.
                         .child(heading(format!(
@@ -964,8 +907,10 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_3()
+                .gap_x_3()
+                .gap_y_1()
                 .child(swatch(cat.color))
                 .child(heading(cat.label))
                 .child(
@@ -995,7 +940,9 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
             d.child(
                 div()
                     .flex()
-                    .gap_4()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1()
                     .child(picker.open_pools())
                     .child(picker.open_drivers()),
             )
@@ -1019,9 +966,6 @@ fn detail_list(items: impl IntoIterator<Item = (String, String)>) -> Div {
                 .child(
                     div()
                         .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
                         .text_color(rgb(theme::text_muted()))
                         .child(label),
                 )
@@ -1224,6 +1168,8 @@ fn compression_details(c: &MemoryCounters) -> Div {
     let bar_label = |left: String, right: String| {
         div()
             .flex()
+            .flex_wrap()
+            .gap_x_2()
             .justify_between()
             .text_xs()
             .text_color(rgb(theme::text_muted()))
@@ -1235,7 +1181,9 @@ fn compression_details(c: &MemoryCounters) -> Div {
         .child(
             div()
                 .flex()
-                .gap_6()
+                .flex_wrap()
+                .gap_x_6()
+                .gap_y_2()
                 .child(figure(
                     tr::data_held_in_ram(),
                     format!("≈{}", format_bytes(in_ram.data)),

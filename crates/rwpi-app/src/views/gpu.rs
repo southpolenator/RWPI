@@ -2,6 +2,7 @@
 //! own chart (as the CPU view shows logical processors), the memory it holds,
 //! sensors where the driver reports them, and its description.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -20,8 +21,8 @@ use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::npu::{format_frequency, memory_scale};
 
 use super::cpu::{
-    detail, legend_entry, line_swatch, marker, separated, stat, tile_tooltip, tooltip_box,
-    CHART_HEIGHT, CHART_PER_PX, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
+    chart_tooltip, detail, legend_entry, line_swatch, marker, separated, stat, tile_tooltip,
+    tooltip_box, CHART_HEIGHT, CHART_PER_PX, TILE_CHART_HEIGHT, TILE_WIDTH,
 };
 use crate::{
     components::{
@@ -29,7 +30,6 @@ use crate::{
             line_overlay, stacked_area, time_axis, ChartBounds, LinePoint, StackedPoint,
             GRID_DIVISIONS,
         },
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -103,7 +103,7 @@ pub struct GpuView {
     active: bool,
     trace: Option<(Schedule, Demand)>,
     vram: VramHistory,
-    scroll: ScrollState,
+    page: Page,
     /// Where each chart was painted.
     bounds: HashMap<Chart, ChartBounds>,
     /// The chart under the mouse, and the mouse.
@@ -147,7 +147,7 @@ impl GpuView {
             active: false,
             trace: None,
             vram: VramHistory::default(),
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             bounds: HashMap::new(),
             hover: None,
         }
@@ -245,9 +245,8 @@ impl Frame {
 }
 
 impl crate::views::MinSize for GpuView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -280,12 +279,7 @@ impl Render for GpuView {
                 .children(panels)
                 .into_any_element()
         };
-        scroll_y(
-            "gpu-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("gpu-view", content)
     }
 }
 
@@ -341,44 +335,6 @@ fn y_labels(top: impl Fn(f64) -> String) -> Div {
                 .whitespace_nowrap()
                 .child(top(fraction))
         }))
-}
-
-/// A chart's hover tooltip with `entries`, beside the marker `from_right` pixels
-/// from the right edge of a chart `width` wide.
-fn chart_tooltip(
-    p: &GpuUsePoint,
-    entries: Vec<Div>,
-    from_right: f32,
-    width: Option<Pixels>,
-) -> Div {
-    let tooltip = tooltip_box(p.at, None, entries).absolute().top_1();
-    match width.map(f32::from) {
-        Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
-        _ => tooltip.right(px(from_right)).mr_2(),
-    }
-}
-
-/// A panel's header line: its title, and the legend if it fits beside it (it
-/// repeats figures shown below, so in a narrow window it is dropped, not
-/// wrapped).
-fn header(title: String, legend: Vec<Div>) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x_6()
-        .h(px(HEADER_HEIGHT))
-        .line_height(px(HEADER_HEIGHT))
-        .overflow_hidden()
-        .child(div().flex_1().child(heading(title)))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_baseline()
-                .gap_x_6()
-                .children(legend),
-        )
 }
 
 /// A chart with its y labels and time axis.
@@ -450,11 +406,7 @@ fn utilization_panel(
 ) -> Div {
     let latest = frame.latest(gpu).unwrap_or_default();
     let busiest = latest.busiest_engine();
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .child(stat(tr::utilization(), percent(latest.busiest())))
         .children(busiest.filter(|(_, load)| *load > 0.).map(|(i, _)| {
             stat(
@@ -499,11 +451,11 @@ fn utilization_panel(
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, newest.at);
             let u = p.usage.gpu(id).cloned().unwrap_or_default();
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
                 vec![busiest_entry(&u, names)],
                 from_right,
-                bounds.width(),
+                &bounds,
             ))
         });
     panel()
@@ -686,11 +638,7 @@ fn memory_panel(
             format_bytes(used)
         }
     };
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .when(has_dedicated, |d| {
             d.child(stat(
                 tr::dedicated_memory(),
@@ -785,11 +733,11 @@ fn memory_panel(
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, newest.at);
             let u = p.usage.gpu(id).cloned().unwrap_or_default();
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
                 memory_entries(&u, has_dedicated, view.vram.at(id, p.at)),
                 from_right,
-                bounds.width(),
+                &bounds,
             ))
         });
     panel()

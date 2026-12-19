@@ -57,6 +57,18 @@ compiler after the update, check `rustup show` for an override. You can select
 the updated toolchain for just this command with
 `cargo +stable run --release --locked -p rwpi-app`.
 
+### Use a small window
+
+RWPI sets one minimum window size for all available views, so switching tabs
+keeps the window the same size. To save space, choose icons only and turn off
+live usage under **Settings › Appearance**.
+
+In the resource views, chart legends and figures wrap onto extra lines.
+Scroll down to reach the remaining charts, controls and details. If the
+display is too narrow for the chart, drag the bottom scrollbar to see both
+edges. On **RAM › System**, use the chevron beside the memory total to
+show the full list of categories and select one for details.
+
 ### Read GPU sensors
 
 Open **GPU** to see the temperature, power as a percentage of the card's

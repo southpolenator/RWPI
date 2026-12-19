@@ -1,6 +1,7 @@
 //! Power view: the processor's power by part over time (energy meters), each
 //! battery's charge and rate, and the thermal zones.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -17,13 +18,10 @@ use rwpi_data::model::power::{
     BatteryUse, PowerHistory, PowerUsage, PowerUsePoint, RailKind,
 };
 
-use super::cpu::{
-    detail, legend_entry, marker, stat, tooltip_box, CHART_HEIGHT, CHART_PER_PX, HEADER_HEIGHT,
-};
+use super::cpu::{chart_tooltip, detail, legend_entry, marker, stat, CHART_HEIGHT, CHART_PER_PX};
 use crate::{
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -63,7 +61,7 @@ pub struct PowerView {
     /// Windows' energy estimates, while shown (and the privileged calls run
     /// elevated: in this process or the RWPI service).
     energy: Option<Demand>,
-    scroll: ScrollState,
+    page: Page,
     /// Where each chart was painted.
     bounds: HashMap<Chart, ChartBounds>,
     /// The chart under the mouse, and the mouse.
@@ -100,7 +98,7 @@ impl PowerView {
             apps,
             active: false,
             energy: None,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             bounds: HashMap::new(),
             hover: None,
         }
@@ -186,9 +184,8 @@ impl Frame {
 }
 
 impl crate::views::MinSize for PowerView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -223,12 +220,7 @@ impl Render for PowerView {
                     .into_any_element()
             }
         };
-        scroll_y(
-            "power-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("power-view", content)
     }
 }
 
@@ -301,44 +293,6 @@ fn y_labels(top: f64) -> Div {
         }))
 }
 
-/// A chart's hover tooltip with `entries`, beside the marker `from_right` pixels
-/// from the right edge of a chart `width` wide.
-fn chart_tooltip(
-    p: &PowerUsePoint,
-    entries: Vec<Div>,
-    from_right: f32,
-    width: Option<Pixels>,
-) -> Div {
-    let tooltip = tooltip_box(p.at, None, entries).absolute().top_1();
-    match width.map(f32::from) {
-        Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
-        _ => tooltip.right(px(from_right)).mr_2(),
-    }
-}
-
-/// A panel's header line: its title, and the legend if it fits beside it (it
-/// repeats figures shown below, so in a narrow window it is dropped, not
-/// wrapped).
-fn header(title: String, legend: Vec<Div>) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x_6()
-        .h(px(HEADER_HEIGHT))
-        .line_height(px(HEADER_HEIGHT))
-        .overflow_hidden()
-        .child(div().flex_1().child(heading(title)))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_baseline()
-                .gap_x_6()
-                .children(legend),
-        )
-}
-
 /// A chart with its y labels and time axis.
 fn chart_with_axes(labels: Div, chart: Stateful<Div>) -> Div {
     div().flex().gap_2().child(labels).child(
@@ -394,11 +348,7 @@ fn processor_panel(
     cx: &mut Context<PowerView>,
 ) -> Div {
     let b = latest.breakdown().unwrap_or_default();
-    let mut stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let mut stats = stat_row()
         .child(stat(tr::total(), format_watts(b.total())))
         .child(stat(
             tr::package(),
@@ -451,15 +401,12 @@ fn processor_panel(
                 format_watts(p.usage.total().unwrap_or(0.)),
             )];
             entries.extend(processor_entries(&p.usage));
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
-                entries,
-                from_right,
-                bounds.width(),
-            ))
+            chart
+                .child(marker(from_right))
+                .children(chart_tooltip(p.at, entries, from_right, &bounds))
         });
     panel()
-        .child(header(tr::processor().into(), processor_entries(latest)))
+        .child(header(tr::processor(), processor_entries(latest)))
         .child(stats)
         .child(chart_with_axes(y_labels(max as f64 / MILLI), chart))
         .child(muted(tr::rapl_note()))
@@ -522,7 +469,7 @@ fn battery_panel(
         .and_then(|u| u.batteries.get(index))
         .copied()
         .unwrap_or_default();
-    let mut stats = div().flex().flex_wrap().gap_x_10().gap_y_3();
+    let mut stats = stat_row();
     if let Some(level) = latest.level() {
         stats = stats.child(stat(tr::charge(), format!("{:.0}%", level * 100.)));
     }
@@ -546,11 +493,7 @@ fn battery_panel(
             .gap_2()
             .child(muted(tr::battery_interval_note()))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_10()
-                    .gap_y_3()
+                stat_row()
                     .child(stat(tr::battery_delivered(), format_watts(split.battery)))
                     .child(stat(tr::processor_memory(), format_watts(split.processor)))
                     .child(stat(tr::rest_of_machine(), format_watts(split.rest()))),
@@ -609,12 +552,9 @@ fn battery_panel(
             if split_of(p).is_some() {
                 entries.push(legend_entry(tr::rate(), None, format_watts(u.discharge())));
             }
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
-                entries,
-                from_right,
-                bounds.width(),
-            ))
+            chart
+                .child(marker(from_right))
+                .children(chart_tooltip(p.at, entries, from_right, &bounds))
         });
 
     let mut details = Vec::new();
@@ -697,11 +637,7 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
     let c = cycle.components();
     let arrived =
         power::local_time().earlier_by(Instant::now().saturating_duration_since(part.taken));
-    let mut stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let mut stats = stat_row()
         .child(stat(tr::cores(), format_watts(c.cpu)))
         .child(stat(tr::graphics(), format_watts(c.gpu)))
         .child(stat(tr::display(), format_watts(c.display)))
@@ -754,7 +690,7 @@ fn energy_panel(view: &PowerView, cx: &Context<PowerView>) -> Div {
         ));
     }
     panel()
-        .child(header(tr::windows_energy_estimate().into(), Vec::new()))
+        .child(heading(tr::windows_energy_estimate()))
         .child(muted(tr::estimate_interval(
             arrived,
             cycle.duration_ms as f64 / 1000.,

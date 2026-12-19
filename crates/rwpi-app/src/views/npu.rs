@@ -1,6 +1,7 @@
 //! NPU view: each NPU's utilization over time with its clock speed, the memory
 //! its work holds, and its description.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -16,8 +17,8 @@ use rwpi_data::model::npu::{
 };
 
 use super::cpu::{
-    detail, legend_entry, line_swatch, marker, separated, stat, tooltip_box, CHART_HEIGHT,
-    CHART_PER_PX, HEADER_HEIGHT,
+    chart_tooltip, detail, legend_entry, line_swatch, marker, separated, stat, CHART_HEIGHT,
+    CHART_PER_PX,
 };
 use crate::{
     components::{
@@ -25,7 +26,6 @@ use crate::{
             line_overlay, stacked_area, time_axis, ChartBounds, LinePoint, StackedPoint,
             GRID_DIVISIONS,
         },
-        scrollbar::{scroll_y, ScrollState},
         widgets::{heading, muted, panel, swatch},
     },
     provider::{DataProvider, NpuData},
@@ -53,7 +53,7 @@ enum Chart {
 
 pub struct NpuView {
     data: Entity<NpuData>,
-    scroll: ScrollState,
+    page: Page,
     /// Where each chart was painted.
     bounds: HashMap<Chart, ChartBounds>,
     /// The chart under the mouse, and the mouse.
@@ -68,7 +68,7 @@ impl NpuView {
         cx.observe(&data, |_, _, cx| cx.notify()).detach();
         Self {
             data,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             bounds: HashMap::new(),
             hover: None,
         }
@@ -131,9 +131,8 @@ impl Frame {
 }
 
 impl crate::views::MinSize for NpuView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -163,12 +162,7 @@ impl Render for NpuView {
                 .children(panels)
                 .into_any_element()
         };
-        scroll_y(
-            "npu-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("npu-view", content)
     }
 }
 
@@ -247,44 +241,6 @@ fn y_labels(top: impl Fn(f64) -> String) -> Div {
         }))
 }
 
-/// A chart's hover tooltip with `entries`, beside the marker `from_right` pixels
-/// from the right edge of a chart `width` wide.
-fn chart_tooltip(
-    p: &NpuUsePoint,
-    entries: Vec<Div>,
-    from_right: f32,
-    width: Option<Pixels>,
-) -> Div {
-    let tooltip = tooltip_box(p.at, None, entries).absolute().top_1();
-    match width.map(f32::from) {
-        Some(width) if from_right > width / 2. => tooltip.left(px(width - from_right)).ml_2(),
-        _ => tooltip.right(px(from_right)).mr_2(),
-    }
-}
-
-/// A panel's header line: its title, and the legend if it fits beside it (it
-/// repeats figures shown below, so in a narrow window it is dropped, not
-/// wrapped).
-fn header(title: String, legend: Vec<Div>) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x_6()
-        .h(px(HEADER_HEIGHT))
-        .line_height(px(HEADER_HEIGHT))
-        .overflow_hidden()
-        .child(div().flex_1().child(heading(title)))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_baseline()
-                .gap_x_6()
-                .children(legend),
-        )
-}
-
 /// A chart with its y labels and time axis.
 fn chart_with_axes(labels: Div, chart: Stateful<Div>) -> Div {
     div().flex().gap_2().child(labels).child(
@@ -339,11 +295,7 @@ fn utilization_panel(
     cx: &mut Context<NpuView>,
 ) -> Div {
     let latest = frame.latest(npu).unwrap_or_default();
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .child(stat(tr::utilization(), percent(latest.utilization)))
         .children(
             latest
@@ -397,11 +349,11 @@ fn utilization_panel(
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, newest.at);
             let u = p.usage.npu(id).copied().unwrap_or_default();
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
                 utilization_entries(&u),
                 from_right,
-                bounds.width(),
+                &bounds,
             ))
         });
     panel()
@@ -447,7 +399,7 @@ fn memory_panel(
 ) -> Div {
     let latest = frame.latest(npu).unwrap_or_default();
     let has_dedicated = npu.dedicated_memory > 0;
-    let mut stats = div().flex().flex_wrap().gap_x_10().gap_y_3();
+    let mut stats = stat_row();
     stats = stats.child(stat(
         tr::shared_memory(),
         if npu.shared_memory > 0 {
@@ -506,11 +458,11 @@ fn memory_panel(
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, newest.at);
             let u = p.usage.npu(id).copied().unwrap_or_default();
-            chart.child(marker(from_right)).child(chart_tooltip(
-                p,
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
                 memory_entries(&u, has_dedicated),
                 from_right,
-                bounds.width(),
+                &bounds,
             ))
         });
     panel()

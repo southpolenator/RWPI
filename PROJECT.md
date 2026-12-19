@@ -317,9 +317,16 @@ catalog. Check long headings, tooltips and controls in the app too.
   root: the toolbar's length less what its tab list and spacer got, plus the
   tabs' full length), so every toolbar look has its own without its sizes
   repeated. Across it, the toolbar adds its thickness. Each view implements
-  `views::MinSize`. Applications and Processes use 520 × 320 px. CPU, RAM,
-  Network, Disk, GPU, NPU, Bluetooth and Power use 100 × 100 px. The minimum
-  window size accommodates the toolbar
+  `views::MinSize`. Overview needs 652 × 320 logical px. Applications,
+  Processes, Pools and Drivers use 520 × 320. The resource views share
+  `views::resource::Page`. Each leaves 320 px for the plot, plus its y-axis
+  labels, an 8 px gap, the panel edges and 12 px page insets. That gives
+  CPU 422 px, Power 430, RAM System, GPU and NPU 442, and Network, Disk
+  and Bluetooth 450. The 320 px height fits a chart with its axes, a
+  heading and one row of figures. Legends, figures and details wrap,
+  and the page scrolls vertically. If the display cap leaves less than
+  the minimum width, `scroll_both` also offers a horizontal scrollbar.
+  The minimum window size accommodates the toolbar
   and every view shown on the machine, not only the current one, so switching
   views does not resize the window. It is recomputed on every frame and set
   only when it changes (a toolbar setting, the indicator's label, the display's
@@ -328,9 +335,11 @@ catalog. Check long headings, tooltips and controls in the app too.
   only when it creates the window, so `collectors::window::set_min_client_size`
   subclasses it and raises `WM_GETMINMAXINFO`'s minimum tracking size; it is
   called from a spawned task, since enlarging the window re-enters GPUI's window
-  procedure. Measured (release, 175 % scale, top toolbar): icon + short text,
-  usage on its own line 877 × 188 px; icon + text, usage on the same line
-  1398 × 172; icon + text below 662 × 198; icon only, usage off 447 × 172.
+  procedure. With icons only, usage off and all resource tabs except NPU,
+  switching resource views kept the release build's minimum client size at
+  652 × 359 px with a top toolbar and 686 × 438 with a left toolbar at
+  100 % (Windows DPI compatibility mode). At native 175 % the corresponding
+  physical sizes were 1141 × 628 and 1200 × 756 px.
 - **Window placement** (`saved_window.rs`): closing the window saves its
   display (GPUI's display UUID), whether it is maximized, its top-left corner
   as a percentage of the display's work area and its size in logical pixels
@@ -390,6 +399,13 @@ catalog. Check long headings, tooltips and controls in the app too.
   `AssetSource`). Tooltips use `components::tooltip::text`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
+- **New views must work in small windows.** Implement `views::MinSize` using
+  the compact layout's actual minimum in logical pixels. Include the view in
+  `RootView::view_needs` so switching views keeps the window size stable.
+  Reuse `views::resource::Page` for resource charts. Let content wrap and
+  scroll so every chart, label and control stays reachable, even when the
+  display limits the window to less than its minimum. Check the smallest
+  window at multiple display scales with the toolbar on top and on the side.
 - Reusable, stateless-ish widgets go in `components/`.
 - Live figures keep their place: the values of chart legends (`cpu::legend_entry`,
   the RAM Usage chart's) and key figures (`cpu::stat`) sit in a
@@ -815,8 +831,9 @@ busy, or suspended) is a gap. The history is
 kept in memory, not saved. Samples are timed on the worker thread. Hovering the
 chart marks the nearest sample and shows its time (to the millisecond) and values
 (the chart records where it was painted, `ChartBounds`; the view re-renders only
-when the hovered sample changes). The chart's legend repeats the
-latest values, so in a narrow window it is dropped instead of wrapped.
+when the hovered sample changes). The legend wraps the latest values onto
+as many lines as needed. Hover tooltips stay inside the window even when
+only part of the chart is visible.
 
 The kernel's own memory (pools, drivers, file cache) is in no process's working
 set, so the Applications view's Kernel filter, which lists kernel processes, shows

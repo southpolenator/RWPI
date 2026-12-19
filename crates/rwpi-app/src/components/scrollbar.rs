@@ -24,7 +24,7 @@ const MIN_THUMB: Pixels = px(24.);
 pub struct ScrollState {
     handle: ScrollHandle,
     /// While dragging: where in the thumb it was grabbed (distance from its start).
-    grab: Rc<Cell<Option<Pixels>>>,
+    grab: Rc<Cell<Option<(Axis, Pixels)>>>,
 }
 
 impl Default for ScrollState {
@@ -39,6 +39,20 @@ impl Default for ScrollState {
 /// `content` scrolled vertically, with a scrollbar. Size the returned element
 /// (e.g. `flex_1()`); the scroll area fills it.
 pub fn scroll_y(id: impl Into<ElementId>, state: &ScrollState, content: impl IntoElement) -> Div {
+    scroll(id.into(), state, content, false)
+}
+
+/// As `scroll_y`, with horizontal scrolling when the viewport is narrower
+/// than the content's minimum width.
+pub fn scroll_both(
+    id: impl Into<ElementId>,
+    state: &ScrollState,
+    content: impl IntoElement,
+) -> Div {
+    scroll(id.into(), state, content, true)
+}
+
+fn scroll(id: ElementId, state: &ScrollState, content: impl IntoElement, both: bool) -> Div {
     div()
         .relative()
         .min_h(px(0.))
@@ -46,11 +60,18 @@ pub fn scroll_y(id: impl Into<ElementId>, state: &ScrollState, content: impl Int
             div()
                 .id(id)
                 .size_full()
-                .overflow_y_scroll()
+                .map(|d| {
+                    if both {
+                        d.overflow_scroll()
+                    } else {
+                        d.overflow_y_scroll()
+                    }
+                })
                 .track_scroll(&state.handle)
                 .child(content),
         )
         .child(scrollbar(state, Axis::Vertical))
+        .when(both, |d| d.child(scrollbar(state, Axis::Horizontal)))
 }
 
 /// Thumb geometry within a track, from the current scroll state; along the
@@ -114,6 +135,9 @@ fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
     let viewport = state.handle.clone();
     let bar = canvas(
         move |bounds, window, _| {
+            if viewport.max_offset().along(axis) <= px(0.) {
+                return None;
+            }
             track_bounds(bounds, viewport.bounds(), axis)
                 .map(|track| (track, window.insert_hitbox(track, HitboxBehavior::Normal)))
         },
@@ -144,7 +168,7 @@ fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
                 f32::from(position.along(axis) - track.origin.along(axis))
             };
 
-            let dragging = grab.get().is_some();
+            let dragging = grab.get().is_some_and(|(a, _)| a == axis);
             // Inset across the axis only.
             let inset = point(px(2.), px(2.)).apply_along(axis, |_| px(0.));
             let thumb_bounds = Bounds::new(
@@ -179,7 +203,7 @@ fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
                         scroll_to(at - geom.height / 2.);
                         geom.height / 2.
                     };
-                    grab.set(Some(px(grabbed_at)));
+                    grab.set(Some((axis, px(grabbed_at))));
                     cx.stop_propagation();
                     window.refresh();
                 }
@@ -187,7 +211,7 @@ fn scrollbar(state: &ScrollState, axis: Axis) -> impl IntoElement {
             window.on_mouse_event({
                 let grab = grab.clone();
                 move |ev: &MouseMoveEvent, _, window, _| {
-                    let Some(grabbed_at) = grab.get() else {
+                    let Some((_, grabbed_at)) = grab.get().filter(|(a, _)| *a == axis) else {
                         return;
                     };
                     if !ev.dragging() {

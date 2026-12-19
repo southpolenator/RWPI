@@ -1,6 +1,7 @@
 //! Disk view: read and write throughput over time, each physical disk's active
 //! time, and each disk's model, type and volumes.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,13 +20,12 @@ use rwpi_data::model::disk::{
 use rwpi_data::model::memory::format_bytes;
 
 use super::cpu::{
-    detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
-    CHART_PER_PX, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
+    chart_tooltip, detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box,
+    CHART_HEIGHT, CHART_PER_PX, TILE_CHART_HEIGHT, TILE_WIDTH,
 };
 use crate::{
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -50,7 +50,7 @@ pub struct DiskView {
     /// Full samples, while the view is shown; the charts' activity is sampled
     /// anyway.
     samples: Option<Demand>,
-    scroll: ScrollState,
+    page: Page,
     chart_bounds: ChartBounds,
     /// Where each disk's chart was painted, by disk number.
     tile_bounds: HashMap<u32, ChartBounds>,
@@ -80,7 +80,7 @@ impl DiskView {
         Self {
             data,
             samples: None,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             chart_bounds: ChartBounds::default(),
             tile_bounds: HashMap::new(),
             hover: None,
@@ -156,9 +156,8 @@ struct Frame {
 }
 
 impl crate::views::MinSize for DiskView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -188,12 +187,7 @@ impl Render for DiskView {
                 .child(tr::collecting_disk_data())
                 .into_any_element(),
         };
-        scroll_y(
-            "disk-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("disk-view", content)
     }
 }
 
@@ -278,11 +272,7 @@ fn throughput_panel(view: &DiskView, frame: &Frame, cx: &mut Context<DiskView>) 
         .disks
         .iter()
         .max_by(|a, b| a.1.active.total_cmp(&b.1.active));
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .children(busiest.map(|(info, d)| {
             let name = info
                 .as_ref()
@@ -339,38 +329,16 @@ fn throughput_panel(view: &DiskView, frame: &Frame, cx: &mut Context<DiskView>) 
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, latest.at);
             let (r, w) = total(p);
-            let tooltip = tooltip_box(p.at, None, throughput_entries(r, w, true))
-                .absolute()
-                .top_1();
-            let tooltip = match view.chart_bounds.width().map(f32::from) {
-                Some(width) if from_right > width / 2. => {
-                    tooltip.left(px(width - from_right)).ml_2()
-                }
-                _ => tooltip.right(px(from_right)).mr_2(),
-            };
-            chart.child(marker(from_right)).child(tooltip)
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
+                throughput_entries(r, w, true),
+                from_right,
+                &view.chart_bounds,
+            ))
         });
     let (r, w) = total(latest);
     panel()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_baseline()
-                .gap_x_6()
-                .h(px(HEADER_HEIGHT))
-                .line_height(px(HEADER_HEIGHT))
-                .overflow_hidden()
-                .child(div().flex_1().child(heading(tr::throughput())))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_baseline()
-                        .gap_x_6()
-                        .children(throughput_entries(r, w, false)),
-                ),
-        )
+        .child(header(tr::throughput(), throughput_entries(r, w, false)))
         .child(stats)
         .child(
             div().flex().gap_2().child(y_labels).child(
@@ -543,8 +511,9 @@ fn volume_row(v: &rwpi_data::model::disk::Volume) -> Div {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
-                .gap_4()
+                .gap_x_4()
                 .child(label)
                 .child(muted(tr::volume_space(
                     format_bytes(v.free),

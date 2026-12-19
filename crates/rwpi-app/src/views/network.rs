@@ -1,6 +1,7 @@
 //! Network view: throughput over time, each connected adapter's, and each
 //! adapter's link and IP configuration.
 
+use super::resource::{header, stat_row, Page};
 use crate::i18n as tr;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -21,13 +22,12 @@ use rwpi_data::model::network::{
 };
 
 use super::cpu::{
-    detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box, CHART_HEIGHT,
-    CHART_PER_PX, DETAIL_WIDTH, HEADER_HEIGHT, TILE_CHART_HEIGHT, TILE_WIDTH,
+    chart_tooltip, detail, legend_entry, marker, separated, stat, tile_tooltip, tooltip_box,
+    CHART_HEIGHT, CHART_PER_PX, DETAIL_WIDTH, TILE_CHART_HEIGHT, TILE_WIDTH,
 };
 use crate::{
     components::{
         chart::{stacked_area, time_axis, ChartBounds, StackedPoint, GRID_DIVISIONS},
-        scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{heading, muted, panel, swatch},
     },
@@ -48,7 +48,7 @@ pub struct NetworkView {
     /// Full samples, while the view is shown; the charts' throughput is sampled
     /// anyway.
     samples: Option<Demand>,
-    scroll: ScrollState,
+    page: Page,
     /// Where the throughput chart was painted, to map the mouse to a sample.
     chart_bounds: ChartBounds,
     /// Where each adapter's chart was painted, by LUID.
@@ -81,7 +81,7 @@ impl NetworkView {
         Self {
             data,
             samples: None,
-            scroll: ScrollState::default(),
+            page: Page::new(Y_LABEL_WIDTH),
             chart_bounds: ChartBounds::default(),
             tile_bounds: HashMap::new(),
             hover: None,
@@ -160,9 +160,8 @@ fn from_right(p: &NetworkUsePoint, latest: Instant) -> f32 {
 }
 
 impl crate::views::MinSize for NetworkView {
-    // Placeholder until the view gets a layout for small windows.
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(gpui::px(100.), gpui::px(100.))
+        self.page.min_size()
     }
 }
 
@@ -192,12 +191,7 @@ impl Render for NetworkView {
                 .child(tr::collecting_network_data())
                 .into_any_element(),
         };
-        scroll_y(
-            "network-view",
-            &self.scroll,
-            div().p_5().flex().flex_col().gap_4().child(content),
-        )
-        .size_full()
+        self.page.render("network-view", content)
     }
 }
 
@@ -297,11 +291,7 @@ fn scale(runs: &[Vec<StackedPoint<2>>], width: Option<Pixels>) -> u64 {
 /// the current figures. Hovering shows the values of the nearest sample.
 fn throughput_panel(view: &NetworkView, frame: &Frame, cx: &mut Context<NetworkView>) -> Div {
     let usage = &frame.sample.usage;
-    let stats = div()
-        .flex()
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_3()
+    let stats = stat_row()
         .child(stat(
             tr::received(),
             format_throughput(usage.total.received),
@@ -353,41 +343,19 @@ fn throughput_panel(view: &NetworkView, frame: &Frame, cx: &mut Context<NetworkV
         .child(stacked_area(runs, COLORS, max, CHART_PER_PX, view.chart_bounds.clone()).size_full())
         .when_some(hovered, |chart, p| {
             let from_right = from_right(p, latest.at);
-            let tooltip = tooltip_box(p.at, None, point_entries(p.usage.total, true))
-                .absolute()
-                .top_1();
-            // On the left, unless the chart is known to have more room on the right.
-            let tooltip = match view.chart_bounds.width().map(f32::from) {
-                Some(width) if from_right > width / 2. => {
-                    tooltip.left(px(width - from_right)).ml_2()
-                }
-                _ => tooltip.right(px(from_right)).mr_2(),
-            };
-            chart.child(marker(from_right)).child(tooltip)
+            chart.child(marker(from_right)).children(chart_tooltip(
+                p.at,
+                point_entries(p.usage.total, true),
+                from_right,
+                &view.chart_bounds,
+            ))
         });
 
     panel()
-        // The legend repeats figures shown below, so in a narrow window it is
-        // dropped rather than wrapped (see the CPU view).
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_baseline()
-                .gap_x_6()
-                .h(px(HEADER_HEIGHT))
-                .line_height(px(HEADER_HEIGHT))
-                .overflow_hidden()
-                .child(div().flex_1().child(heading(tr::throughput())))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_baseline()
-                        .gap_x_6()
-                        .children(point_entries(latest.usage.total, false)),
-                ),
-        )
+        .child(header(
+            tr::throughput(),
+            point_entries(latest.usage.total, false),
+        ))
         .child(stats)
         .child(
             div().flex().gap_2().child(y_labels).child(
@@ -575,8 +543,9 @@ fn addresses_detail(label: &'static str, addresses: &[IpAddr]) -> Option<Div> {
         div()
             .w(px(DETAIL_WIDTH))
             .flex()
+            .flex_wrap()
             .justify_between()
-            .gap_4()
+            .gap_x_4()
             .text_sm()
             .child(div().text_color(rgb(theme::text_muted())).child(label))
             .child(

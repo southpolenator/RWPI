@@ -71,6 +71,13 @@ fn across(vertical: bool, s: Size<Pixels>) -> Pixels {
     }
 }
 
+/// Round outwards so the client never loses a fraction of a logical pixel
+/// needed by the toolbar or the page.
+fn physical_minimum(min: Size<Pixels>, scale: f32) -> (u32, u32) {
+    let physical = |p: Pixels| (f32::from(p) * scale).ceil().max(0.) as u32;
+    (physical(min.width), physical(min.height))
+}
+
 /// Measures the toolbar while it is drawn and keeps the window's minimum size
 /// up to date. One per window, shared by the elements' prepaint listeners.
 #[derive(Default)]
@@ -158,8 +165,7 @@ impl MinWindowSize {
     }
 
     fn apply(&self, min: Size<Pixels>, scale: f32, cx: &mut App) {
-        let physical = |p: Pixels| (f32::from(p) * scale).ceil().max(0.) as u32;
-        let min = (physical(min.width), physical(min.height));
+        let min = physical_minimum(min, scale);
         if self.applied.replace(Some(min)) == Some(min) {
             return;
         }
@@ -221,6 +227,26 @@ mod tests {
             window_min_size(true, toolbar, &views),
             size(px(120. + 150.), px(600.))
         );
+    }
+
+    #[test]
+    fn minimum_keeps_the_full_page_at_fractional_display_scales() {
+        let toolbar = ToolbarNeed {
+            along: px(430.),
+            across: px(39.),
+        };
+        let views = [page(652., 320.), page(450., 320.), page(520., 320.)];
+        let top = window_min_size(false, toolbar, &views);
+        let side = window_min_size(true, toolbar, &views);
+        for (scale, top_px, side_px) in [
+            (1., (652, 359), (691, 430)),
+            (1.25, (815, 449), (864, 538)),
+            (1.75, (1141, 629), (1210, 753)),
+            (2., (1304, 718), (1382, 860)),
+        ] {
+            assert_eq!(physical_minimum(top, scale), top_px);
+            assert_eq!(physical_minimum(side, scale), side_px);
+        }
     }
 
     #[test]
