@@ -46,6 +46,11 @@ The first build takes several minutes to compile GPUI. To launch RWPI again,
 open `target\release\rwpi.exe`. The app runs without administrator rights or
 the optional service. Use the release build for performance measurements.
 
+When you close the window, RWPI remembers the active page, including RAM
+subpages and whether you were viewing Applications or Processes. For example,
+close RWPI on **Processes › CPU** and it reopens there. On first launch or
+if the saved page is unavailable, RWPI opens **Overview**.
+
 To check the version, right-click `rwpi.exe` or `rwpi-service.exe` in File
 Explorer and choose **Properties › Details**. Both **File version** and
 **Product version** come from the workspace version in `Cargo.toml`.

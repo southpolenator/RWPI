@@ -1,8 +1,5 @@
-//! Where the main window was when it was last closed, so the next start opens
-//! it there: the display, maximized or not, the position as a share of the
-//! display's work area and the size in logical pixels. Kept in
-//! `%APPDATA%\RWPI\window.txt`, apart from the settings: it is state, not a
-//! choice, and changes with every close.
+//! The active screen and placement of the main window when last closed.
+//! Each close updates `%APPDATA%\RWPI\window.txt` independently of settings.
 //!
 //! The position is relative so that the window keeps its place when the
 //! display's resolution or scale changed in between; it is then moved and, if
@@ -14,6 +11,7 @@ use gpui::{point, px, size, Bounds, Pixels};
 use crate::settings::app_data_file;
 
 const FILE_NAME: &str = "window.txt";
+const SCREEN_KEY: &str = "screen";
 const DISPLAY_KEY: &str = "display";
 const STATE_KEY: &str = "state";
 const X_KEY: &str = "x_percent";
@@ -26,6 +24,8 @@ const MIN_SIDE: f32 = 100.;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedWindow {
+    /// Same identifier as the elevated restart uses. Older files omit it.
+    pub screen: Option<String>,
     /// The display's identifier (GPUI's display UUID), if known.
     pub display: Option<String>,
     pub maximized: bool,
@@ -45,6 +45,7 @@ impl SavedWindow {
         maximized: bool,
         work: Bounds<Pixels>,
         display: Option<String>,
+        screen: String,
     ) -> Self {
         let share = |offset: Pixels, extent: Pixels| {
             if extent > px(0.) {
@@ -54,6 +55,7 @@ impl SavedWindow {
             }
         };
         Self {
+            screen: Some(screen),
             display,
             maximized,
             x: share(bounds.origin.x - work.origin.x, work.size.width),
@@ -107,6 +109,7 @@ impl SavedWindow {
 
     /// `None` unless the state, position and a usable size are all there.
     fn parse(text: &str) -> Option<Self> {
+        let mut screen = None;
         let (mut display, mut maximized) = (None, None);
         let (mut x, mut y, mut width, mut height) = (None, None, None, None);
         for line in text.lines() {
@@ -116,6 +119,7 @@ impl SavedWindow {
             let value = value.trim();
             let number = value.parse::<f32>().ok().filter(|n| n.is_finite());
             match key.trim() {
+                SCREEN_KEY if !value.is_empty() => screen = Some(value.to_string()),
                 DISPLAY_KEY if !value.is_empty() => display = Some(value.to_string()),
                 STATE_KEY => {
                     maximized = match value {
@@ -132,6 +136,7 @@ impl SavedWindow {
             }
         }
         Some(Self {
+            screen,
             display,
             maximized: maximized?,
             x: x?,
@@ -144,12 +149,14 @@ impl SavedWindow {
     fn format(&self) -> String {
         format!(
             "# RWPI main window when last closed\n\
+             {SCREEN_KEY} = {}\n\
              {DISPLAY_KEY} = {}\n\
              {STATE_KEY} = {}\n\
              {X_KEY} = {}\n\
              {Y_KEY} = {}\n\
              {WIDTH_KEY} = {}\n\
              {HEIGHT_KEY} = {}\n",
+            self.screen.as_deref().unwrap_or(""),
             self.display.as_deref().unwrap_or(""),
             if self.maximized {
                 "maximized"
@@ -176,7 +183,13 @@ mod tests {
     fn keeps_the_window_at_the_same_share_of_another_work_area() {
         // A secondary display to the left of the primary one.
         let work = bounds(-1920., 0., 1920., 1040.);
-        let saved = SavedWindow::of(bounds(-1440., 260., 800., 600.), false, work, None);
+        let saved = SavedWindow::of(
+            bounds(-1440., 260., 800., 600.),
+            false,
+            work,
+            None,
+            "cpu".into(),
+        );
         assert_eq!((saved.x, saved.y), (0.25, 0.25));
         assert_eq!(saved.bounds_in(work), bounds(-1440., 260., 800., 600.));
         // The same display at a larger resolution: same share, same size.
@@ -189,6 +202,7 @@ mod tests {
     #[test]
     fn fits_the_window_into_a_smaller_work_area() {
         let saved = SavedWindow {
+            screen: None,
             display: None,
             maximized: false,
             x: 0.9,
@@ -210,6 +224,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let saved = SavedWindow {
+            screen: Some("processes-applications-cpu".into()),
             display: Some("a6f0c3e2-0000-5000-8000-1234567890ab".into()),
             maximized: true,
             x: 0.125,
@@ -240,6 +255,12 @@ mod tests {
         ] {
             assert_eq!(SavedWindow::parse(&text), None, "{text}");
         }
-        assert!(SavedWindow::parse(&format!("{complete}width = 800\nheight = 600\n")).is_some());
+        let legacy = format!("{complete}width = 800\nheight = 600\n");
+        let saved = SavedWindow::parse(&legacy).unwrap();
+        assert_eq!(saved.screen, None);
+        assert_eq!(
+            SavedWindow::parse(&format!("{legacy}screen = \n")),
+            Some(saved)
+        );
     }
 }

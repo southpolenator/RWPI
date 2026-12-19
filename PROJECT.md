@@ -108,7 +108,7 @@ crates/
     src/task_manager.rs   elevated Task Manager actions and filtering of redirected launches
     src/terminate.rs      one-shot elevated End task helper
     src/restore.rs        window placement / screen handed to an elevated restart
-    src/saved_window.rs   where the window was last closed (display, share of its work area, size), in %APPDATA%\RWPI\window.txt
+    src/saved_window.rs   active screen and window placement when last closed, in %APPDATA%\RWPI\window.txt
     src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
@@ -244,8 +244,9 @@ catalog. Check long headings, tooltips and controls in the app too.
   executable resources and stays the same in every UI language.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
-  NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers. The app opens on
-  Overview (an elevated restart on the screen it was restarted from). Applications
+  NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers.
+  The app returns to the last active page. It opens Overview if the saved
+  screen ID is missing, unknown or unavailable on this machine. Applications
   has eight views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU, NPU
   and Power (Windows' energy estimate by component, elevated; on every machine: it is software); the other areas
@@ -340,7 +341,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   652 × 359 px with a top toolbar and 686 × 438 with a left toolbar at
   100 % (Windows DPI compatibility mode). At native 175 % the corresponding
   physical sizes were 1141 × 628 and 1200 × 756 px.
-- **Window placement** (`saved_window.rs`): closing the window saves its
+- **Window state** (`saved_window.rs`): closing the window saves the active
+  screen ID (`Screen::restore_id`, with a `processes-` prefix for Processes), the
   display (GPUI's display UUID), whether it is maximized, its top-left corner
   as a percentage of the display's work area and its size in logical pixels
   (the restored bounds when maximized) to `%APPDATA%\RWPI\window.txt`, apart
@@ -348,7 +350,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   re-renders the views). The next start opens it there: on the same display, or
   the primary one if that is gone, at the same share of the work area, shrunk
   and moved to fit inside it if the resolution changed. An elevated restart
-  passes its own placement (`restore.rs`), which wins; it removes the old
+  passes its own screen and placement (`restore.rs`), which take precedence. It removes the old
   window without closing it, so only the copy saves when it is closed.
 - Settings (`settings.rs`) are a GPUI global loaded at startup and saved as
   `key = value` lines in `%APPDATA%\RWPI\settings.txt` on every change; views that

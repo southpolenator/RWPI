@@ -92,6 +92,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
         .run(move |cx: &mut App| {
             // An elevated restart opens where the old window was; otherwise the
             // window opens where it was last closed.
+            let saved = SavedWindow::load();
             let (window_bounds, display_id) = match restore.placement {
                 Some(p) => {
                     let bounds =
@@ -103,7 +104,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                     };
                     (bounds, None)
                 }
-                None => match SavedWindow::load().and_then(|saved| saved_bounds(&saved, cx)) {
+                None => match saved.as_ref().and_then(|saved| saved_bounds(saved, cx)) {
                     Some((bounds, display)) => (bounds, Some(display)),
                     None => (
                         WindowBounds::Windowed(Bounds::centered(
@@ -123,7 +124,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
             // Before the window opens, so its first frame has the right colours.
             apply_theme(cx.window_appearance(), cx);
             DataProvider::init(cx);
-            let (screen, processes) = restored_screen(restore.screen.as_deref());
+            let screen = restore.screen.or_else(|| saved.and_then(|s| s.screen));
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
@@ -135,7 +136,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| RootView::new(screen, processes, slot, window, cx));
+                    let view = cx.new(|cx| RootView::new(screen.as_deref(), slot, window, cx));
                     // gpui-component's root hosts its pop-ups (menus, selects).
                     cx.new(|cx| Root::new(view, window, cx))
                 },
@@ -196,8 +197,8 @@ fn saved_bounds(saved: &SavedWindow, cx: &App) -> Option<(WindowBounds, DisplayI
     Some((bounds, display.id()))
 }
 
-/// Saves where the window is, for the next start to open it there.
-fn save_window(window: &Window, cx: &App) {
+/// Saves the active screen and window placement for the next start.
+fn save_window(window: &Window, screen: String, cx: &App) {
     let Some(display) = window.display(cx) else {
         return;
     };
@@ -210,9 +211,10 @@ fn save_window(window: &Window, cx: &App) {
         maximized,
         display.visible_bounds(),
         display.uuid().ok().map(|u| u.to_string()),
+        screen,
     );
     if let Err(e) = saved.save() {
-        tracing::warn!("cannot save the window's placement: {e:#}");
+        tracing::warn!("cannot save window state: {e:#}");
     }
 }
 
@@ -452,7 +454,7 @@ impl Screen {
         Screen::ApplicationsPower,
     ];
 
-    /// Identifier on the command line of an elevated restart.
+    /// Stable identifier in window.txt and on the command line of an elevated restart.
     fn id(self) -> &'static str {
         match self {
             Screen::Overview => "overview",
@@ -485,6 +487,14 @@ impl Screen {
             Screen::MemoryPools => Some(tr::pools()),
             Screen::MemoryDrivers => Some(tr::drivers()),
             _ => None,
+        }
+    }
+
+    fn restore_id(self, processes: bool) -> String {
+        if processes && self.area() == Area::Applications {
+            format!("processes-{}", self.id())
+        } else {
+            self.id().to_string()
         }
     }
 
@@ -539,20 +549,25 @@ struct RootView {
     min_size: Rc<MinWindowSize>,
 }
 
-fn restored_screen(id: Option<&str>) -> (Option<Screen>, bool) {
-    let Some(id) = id else { return (None, false) };
-    let processes = id.strip_prefix("processes-");
-    let screen = Screen::from_id(processes.unwrap_or(id));
-    (
-        screen,
-        processes.is_some() && screen.and_then(Screen::applications_page).is_some(),
-    )
+fn restored_screen(id: Option<&str>, present: Present) -> (Screen, bool) {
+    let id = id.unwrap_or_default();
+    let (id, processes) = match id.strip_prefix("processes-") {
+        Some(page) => (page, true),
+        None => (id, false),
+    };
+    match Screen::from_id(id) {
+        Some(screen)
+            if screen.shown(present) && (!processes || screen.area() == Area::Applications) =>
+        {
+            (screen, processes)
+        }
+        _ => (Screen::Overview, false),
+    }
 }
 
 impl RootView {
     fn new(
-        screen: Option<Screen>,
-        processes: bool,
+        screen_id: Option<&str>,
         handoff: HandoffSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -608,6 +623,7 @@ impl RootView {
         })
         .detach();
         let present = Present::of(cx);
+        let (screen, processes) = restored_screen(screen_id, present);
         let overview = cx.new(OverviewView::new);
         cx.subscribe(&overview, |this, _, Open(target): &Open, cx| {
             this.open_area(Area::of_target(*target), cx)
@@ -623,12 +639,14 @@ impl RootView {
         })
         .detach();
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
-        let tables = applications.downgrade();
+        let root = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            if let Some(tables) = tables.upgrade() {
-                tables.read(cx).save_table_preferences();
+            if let Some(root) = root.upgrade() {
+                let view = root.read(cx);
+                let applications = view.applications.read(cx);
+                applications.save_table_preferences();
+                save_window(window, view.screen.restore_id(applications.processes()), cx);
             }
-            save_window(window, cx);
             true
         });
         if processes {
@@ -683,9 +701,7 @@ impl RootView {
             handoff,
             min_size: Rc::default(),
         };
-        // Overview first, unless an elevated restart carries on from another screen.
-        let screen = screen.filter(|s| s.shown(present));
-        this.show(screen.unwrap_or(Screen::Overview), cx);
+        this.show(screen, cx);
         this
     }
 
@@ -827,13 +843,8 @@ impl RootView {
                 height: bounds.size.height.into(),
             }),
             screen: Some(
-                if self.screen.area() == Area::Applications
-                    && self.applications.read(cx).processes()
-                {
-                    format!("processes-{}", self.screen.id())
-                } else {
-                    self.screen.id().to_string()
-                },
+                self.screen
+                    .restore_id(self.applications.read(cx).processes()),
             ),
             output_pipe: None,
         };
@@ -1244,10 +1255,24 @@ mod tests {
             (Area::Applications, Some(false)),
             (Area::Applications, Some(true))
         ]));
-        for &screen in Area::Applications.screens() {
-            assert_eq!(restored_screen(Some(screen.id())), (Some(screen), false));
-            let id = format!("processes-{}", screen.id());
-            assert_eq!(restored_screen(Some(&id)), (Some(screen), true));
+    }
+
+    #[test]
+    fn restores_every_page_and_the_applications_or_processes_grouping() {
+        let all = Present {
+            gpu: true,
+            npu: true,
+            bluetooth: true,
+            power: true,
+        };
+        for screen in Screen::ALL {
+            let id = screen.restore_id(false);
+            assert_eq!(restored_screen(Some(&id), all), (screen, false));
+            let id = screen.restore_id(true);
+            assert_eq!(
+                restored_screen(Some(&id), all),
+                (screen, screen.applications_page().is_some())
+            );
         }
     }
 
@@ -1298,9 +1323,17 @@ mod tests {
         assert!(!areas.contains(&Area::Bluetooth));
         assert!(!areas.contains(&Area::Power));
         assert_eq!(areas.len(), Area::ALL.len() - 4);
-        // A restart onto a missing screen opens Overview instead.
-        for id in ["gpu", "npu", "bluetooth", "power"] {
-            assert!(Screen::from_id(id).is_some_and(|s| !s.shown(none)));
+        for id in [
+            None,
+            Some("unknown"),
+            Some("processes-cpu"),
+            Some("gpu"),
+            Some("npu"),
+            Some("bluetooth"),
+            Some("power"),
+            Some("processes-applications-npu"),
+        ] {
+            assert_eq!(restored_screen(id, none), (Screen::Overview, false));
         }
 
         let gpu_only = Present { gpu: true, ..none };
