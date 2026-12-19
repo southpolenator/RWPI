@@ -16,7 +16,7 @@ use rwpi_data::model::gpu::{AppsGpu, GpuAllocation};
 use rwpi_data::model::network::AppsNetwork;
 use rwpi_data::model::npu::AppsNpu;
 use rwpi_data::model::power::EnergyEstimate;
-use rwpi_data::provider::apps::{self, Control, Options, Reading};
+use rwpi_data::provider::apps::{self, Control, MemoryPeriod, Options, PowerPeriod, Reading};
 pub use rwpi_data::provider::apps::{AppPart, PeriodData};
 use rwpi_data::provider::worker::Worker;
 use rwpi_data::service::source::{Origin, Source, SourceHandle};
@@ -71,6 +71,7 @@ pub struct AppsData {
     cpu: Option<Part<AppsCpu>>,
     period: Option<Part<PeriodData>>,
     memory: Option<Part<Attribution>>,
+    pub memory_period: Option<Arc<MemoryPeriod>>,
     network: Option<Part<AppsNetwork>>,
     disk: Option<Part<AppsDisk>>,
     npu: Option<Part<AppsNpu>>,
@@ -78,6 +79,7 @@ pub struct AppsData {
     gpu_memory: Option<Part<Vec<GpuAllocation>>>,
     energy: Option<Part<EnergyEstimate>>,
     apps_energy: Option<Part<AppsEnergy>>,
+    pub power_period: Option<Part<PowerPeriod>>,
     /// Pass of the latest period reset; the period data before it is gone.
     period_reset: u64,
     /// The latest pass.
@@ -128,6 +130,7 @@ impl AppsData {
             cpu: None,
             period: None,
             memory: None,
+            memory_period: None,
             network: None,
             disk: None,
             npu: None,
@@ -135,6 +138,7 @@ impl AppsData {
             gpu_memory: None,
             energy: None,
             apps_energy: None,
+            power_period: None,
             period_reset: 0,
             seq: 0,
             _receive: receive,
@@ -152,6 +156,8 @@ impl AppsData {
         let (seq, taken) = (self.seq, reading.taken);
         if reading.reset {
             self.period = None;
+            self.power_period = None;
+            self.memory_period = None;
             self.period_reset = seq;
         }
         if let Some(cpu) = reading.cpu {
@@ -162,6 +168,7 @@ impl AppsData {
         }
         if let Some(memory) = reading.memory {
             self.memory = Some(Part::new(memory, taken, seq));
+            self.memory_period = reading.memory_period;
         }
         if let Some(network) = reading.network {
             self.network = Some(Part::new(network, taken, seq));
@@ -183,6 +190,9 @@ impl AppsData {
         }
         if let Some(apps_energy) = reading.apps_energy {
             self.apps_energy = Some(Part::new(apps_energy, taken, seq));
+        }
+        if let Some(period) = reading.power_period {
+            self.power_period = Some(Part::new(period, taken, seq));
         }
     }
 
@@ -221,6 +231,8 @@ impl AppsData {
         self.control().reset_period = true;
         self.worker.request(AppPart::Cpu as usize);
         self.period = None;
+        self.power_period = None;
+        self.memory_period = None;
     }
 
     /// Has CPU samples describe the threads of `key`'s application from the next

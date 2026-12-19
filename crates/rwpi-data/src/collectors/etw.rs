@@ -7,6 +7,7 @@
 //!   `Microsoft-Windows-Kernel-Disk` ([`DiskEvents`]);
 //! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
 //!   ([`NetworkEvents`]);
+//! - hardware cache misses at context switches ([`pmc`]);
 //! - Windows' energy estimates per application and component, from
 //!   `Microsoft-Windows-Energy-Estimation-Engine` ([`EnergyEvents`]);
 //! - GPU and NPU allocations, users and segment placements from
@@ -108,10 +109,13 @@ pub(crate) fn unbuffered_write_and_read(bytes: usize) {
 }
 
 #[cfg(windows)]
+pub use imp::pmc;
+#[cfg(windows)]
 pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
 
 #[cfg(windows)]
 mod imp {
+    pub mod pmc;
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::mem::size_of;
     use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -189,9 +193,8 @@ mod imp {
     }
 
     /// Sessions are named `RWPI-<kind>-<PID>-<process creation time>-<n>`: one per
-    /// collector, so instances (and tests) do not share one, and a session whose
-    /// process is gone (crashed, killed: sessions outlive their process) is
-    /// recognised and stopped.
+    /// collector, so instances (and tests) do not share one. Only ordinary
+    /// collectors clean up their orphaned sessions. Profilers are left alone.
     const SESSION_PREFIX: &str = "RWPI-";
     /// Most sessions Windows runs at once.
     const MAX_SESSIONS: usize = 64;
@@ -318,18 +321,32 @@ mod imp {
         Some(ticks(create))
     }
 
-    /// Whether the process that named a session `<pid>-<creation time>-…` still
-    /// runs.
-    fn owner_runs(pid: u32, create_time: u64) -> bool {
+    /// Only a known exit or recycled PID proves a session is orphaned.
+    fn owner_gone(pid: u32, create_time: u64) -> bool {
         // SAFETY: OpenProcess has no memory-safety preconditions.
-        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        else {
-            return false;
+        let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(process) => process,
+            Err(error) => {
+                return error.code()
+                    == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult()
+            }
         };
-        let runs = creation_time(process) == Some(create_time);
+        let gone = creation_time(process).is_some_and(|created| created != create_time);
         // SAFETY: opened above, closed only here.
         let _ = unsafe { CloseHandle(process) };
-        runs
+        gone
+    }
+
+    fn session_owner(name: &str) -> Option<(&str, crate::model::process_map::ProcessId)> {
+        let mut parts = name.strip_prefix(SESSION_PREFIX)?.split('-');
+        let kind = parts.next()?;
+        let pid = parts.next()?.parse().ok()?;
+        let create_time = parts.next()?.parse().ok()?;
+        parts.next()?.parse::<u32>().ok()?;
+        (parts.next().is_none() && pid != 0 && create_time != 0).then_some((
+            kind,
+            crate::model::process_map::ProcessId { pid, create_time },
+        ))
     }
 
     /// A new session name of `kind` for this process.
@@ -344,8 +361,9 @@ mod imp {
         )
     }
 
-    /// Stops sessions of ours whose process is gone.
-    fn stop_leftovers() {
+    /// Enumerate without modifying any sessions. A missing name must not
+    /// prevent reporting a counter session by its logger ID.
+    fn visit_sessions(mut visit: impl FnMut(&Properties)) {
         let mut properties: Vec<Box<Properties>> =
             (0..MAX_SESSIONS).map(|_| Properties::new()).collect();
         let mut pointers: Vec<*mut EVENT_TRACE_PROPERTIES> = properties
@@ -361,20 +379,27 @@ mod imp {
             return;
         }
         for p in properties.iter().take(count as usize) {
+            visit(p);
+        }
+    }
+
+    /// Only ordinary RWPI providers are eligible for orphan cleanup. Never
+    /// stop a system logger or a profiling session discovered by enumeration.
+    fn stop_leftovers() {
+        visit_sessions(|p| {
+            if p.header.LogFileMode
+                & windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_SYSTEM_LOGGER_MODE
+                != 0
+            {
+                return;
+            }
             let name = p.name();
-            // `<kind>-<pid>-<creation time>-<n>`
-            let Some(owner) = name
-                .strip_prefix(SESSION_PREFIX)
-                .and_then(|rest| rest.split_once('-'))
-                .map(|(_, owner)| owner)
+            let Some(("Processes" | "Network" | "Disk" | "Energy" | "Gpu", owner)) =
+                session_owner(&name)
             else {
-                continue;
+                return;
             };
-            let mut parts = owner.split('-').map(str::parse::<u64>);
-            let (Some(Ok(pid)), Some(Ok(created))) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if !owner_runs(pid as u32, created) {
+            if owner_gone(owner.pid, owner.create_time) {
                 tracing::info!("stopping trace session {name}, left behind by an ended process");
                 let _ = control(
                     CONTROLTRACE_HANDLE::default(),
@@ -382,7 +407,7 @@ mod imp {
                     EVENT_TRACE_CONTROL_STOP,
                 );
             }
-        }
+        });
     }
 
     fn check(error: WIN32_ERROR, what: &str) -> anyhow::Result<()> {
@@ -417,9 +442,24 @@ mod imp {
             consumer: C,
         ) -> anyhow::Result<Self> {
             stop_leftovers();
+            Self::start_configured(
+                kind,
+                providers,
+                Properties::for_session(buffer_kb, max_buffers),
+                consumer,
+                |_| Ok(()),
+            )
+        }
+
+        fn start_configured(
+            kind: &str,
+            providers: &[Provider],
+            mut properties: Box<Properties>,
+            consumer: C,
+            configure: impl FnOnce(CONTROLTRACE_HANDLE) -> anyhow::Result<()>,
+        ) -> anyhow::Result<Self> {
             let name = wide(&session_name(kind));
             let mut session = CONTROLTRACE_HANDLE::default();
-            let mut properties = Properties::for_session(buffer_kb, max_buffers);
             // SAFETY: `properties` is valid with room for the name; `name` is
             // NUL-terminated and `session` a valid out-pointer.
             let status =
@@ -428,6 +468,7 @@ mod imp {
 
             // From here on the session exists; stop it if anything else fails.
             let started = (|| {
+                configure(session)?;
                 for provider in providers {
                     // SAFETY: `session` was just started; the GUID outlives the
                     // call.
@@ -887,8 +928,11 @@ mod imp {
                     }
                 }
                 (E3_QUERY_STATS, OPCODE_STOP) => {
-                    if let Some(cycle) = current.take() {
+                    if let Some(mut cycle) = current.take() {
                         if cycle.duration_ms > 0 && !cycle.records.is_empty() {
+                            // ProcessTrace supplies FILETIME. A client can receive
+                            // this same estimate again when rejoining the service.
+                            cycle.ended_at = record.EventHeader.TimeStamp as u64;
                             self.push(EnergyEvent::Cycle(cycle));
                         }
                     }
@@ -1325,6 +1369,21 @@ mod imp {
         use std::time::{Duration, Instant};
 
         #[test]
+        fn session_owner_requires_a_complete_rwpi_name() {
+            let (kind, id) = session_owner("RWPI-Cache-44-9876-0").unwrap();
+            assert_eq!((kind, id.pid, id.create_time), ("Cache", 44, 9876));
+            for name in [
+                "Profiler-Cache-44-9876-0",
+                "RWPI-Cache-44-9876",
+                "RWPI-Cache-44-0-0",
+                "RWPI-Cache-44-9876-0-extra",
+                "RWPI-Cache-44-9876-test",
+            ] {
+                assert!(session_owner(name).is_none());
+            }
+        }
+
+        #[test]
         fn gpu_pinning_and_supported_segments_are_independent() {
             let mut state = GpuState::default();
             for (id, flags) in [(1, 1), (2, 0), (3, 0x40), (32, 0)] {
@@ -1605,6 +1664,7 @@ mod imp {
                 std::thread::sleep(Duration::from_secs(1));
             };
             assert!(cycle.duration_ms > 0);
+            assert!(cycle.ended_at > cycle.duration_ms * 10_000);
             assert!(!cycle.applications().is_empty(), "{cycle:?}");
             // Plausible power for a PC: well under a kilowatt in every part.
             let c = cycle.components();

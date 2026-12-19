@@ -28,7 +28,7 @@ use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 17;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -85,6 +85,7 @@ pub enum Call {
     ProcessEvents,
     NetworkTraffic,
     DiskIo,
+    CacheMisses,
     EnergyEvents,
     GpuAllocations,
     KernelMemory,
@@ -132,10 +133,11 @@ pub enum Answer {
     ProcessAccounts(Vec<ProcessAccount>),
     Ends(Vec<Option<ProcessEnd>>),
     Done,
-    Trace(bool),
+    Trace(crate::collectors::privileged::TraceStatus),
     Events(Vec<ProcessEvent>),
     Traffic(HashMap<u32, Traffic>),
     Disk(HashMap<u32, DiskBytes>),
+    CacheMisses(crate::collectors::privileged::CacheCounts),
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
     KernelMemory(Box<KernelMemory>),
@@ -203,6 +205,34 @@ mod tests {
     }
 
     #[test]
+    fn energy_cycle_times_survive_a_service_round_trip() {
+        use crate::model::power::EnergyCycle;
+        let cycles = [123_456_789, 456_789_012].map(|ended_at| {
+            EnergyEvent::Cycle(EnergyCycle {
+                ended_at,
+                duration_ms: 30_000,
+                ..Default::default()
+            })
+        });
+        let bytes = encode(&Answer::Energy(cycles.to_vec())).unwrap();
+        let Answer::Energy(decoded) = decode::<Answer>(&bytes).unwrap() else {
+            panic!("energy reply");
+        };
+        assert_eq!(decoded, cycles);
+    }
+
+    #[test]
+    fn cache_counts_survive_a_service_round_trip() {
+        let mut counts = crate::collectors::privileged::CacheCounts::default();
+        counts.record(12, 1234, 5678);
+        let bytes = encode(&Answer::CacheMisses(counts)).expect("encode");
+        let Answer::CacheMisses(counts) = decode::<Answer>(&bytes).expect("decode") else {
+            panic!("cache reply")
+        };
+        assert_eq!(counts.0[&12], (1234, 5678));
+    }
+
+    #[test]
     fn the_handshake_reads_back_and_is_not_mistaken() {
         assert_eq!(read_hello(&hello(3)), Some(3));
         assert_eq!(read_other_version(&other_version(1)), Some(1));
@@ -258,6 +288,8 @@ mod tests {
             Call::ProcessEnds(vec![id(5)]),
             Call::CloseProcesses(Vec::new()),
             Call::SetTrace(Trace::Network, true),
+            Call::SetTrace(Trace::Cache, true),
+            Call::CacheMisses,
             Call::NetworkTraffic,
             Call::KernelMemory,
             Call::ThreadDetails(vec![ThreadQuery { pid: 4, tid: 8 }; 5]),

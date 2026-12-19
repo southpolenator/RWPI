@@ -349,7 +349,11 @@ impl Privileged for Source {
         self.call(|p| p.close_processes(processes))
     }
 
-    fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<bool> {
+    fn set_trace(
+        &mut self,
+        trace: Trace,
+        on: bool,
+    ) -> anyhow::Result<crate::collectors::privileged::TraceStatus> {
         self.call(|p| p.set_trace(trace, on))
     }
 
@@ -363,6 +367,10 @@ impl Privileged for Source {
 
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
         self.call(|p| p.disk_io())
+    }
+
+    fn cache_misses(&mut self) -> anyhow::Result<crate::collectors::privileged::CacheCounts> {
+        self.call(|p| p.cache_misses())
     }
 
     fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {

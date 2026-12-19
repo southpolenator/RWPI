@@ -1,22 +1,26 @@
 //! Memory page: private memory plus a share of shared pages, broken down by how
 //! pages are shared or by what they contain.
 
+pub(super) mod period;
+
 use crate::i18n as tr;
 use std::cmp::Ordering;
 
-use gpui::{prelude::*, px, Context, Div, FontWeight};
+use gpui::{div, prelude::*, px, rgb, Context, Div, FontWeight};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::attribution::{
-    AppAttribution, Attribution, MemoryUse, Noticeable, PageKind, ProcessAttribution, SharedMode,
+    AppAttribution, Attribution, CacheIssue, CounterSession, MemoryUse, Noticeable, PageKind,
+    ProcessAttribution, SharedMode,
 };
+use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::memory::format_bytes;
 
-use super::Note;
 use super::{
     app_header, bar_cell, big_number, big_numbers, breakdown_detail, cell, composition_bar,
     process_label, small_header, small_row, AppIdentity, ApplicationsView, Column, ColumnSpec,
     Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
+use super::{MemoryData, Note, Selection};
 use crate::{
     components::widgets::{heading, kv, muted},
     settings::Settings,
@@ -44,6 +48,18 @@ pub(super) struct Source<'a> {
     pub(super) mode: SharedMode,
 }
 
+/// Only include observed slices. A group with no observations has no rate.
+fn misses(a: &Attribution, app: &AppAttribution) -> Option<u64> {
+    app.processes
+        .iter()
+        .filter_map(|&i| a.processes[i].cache_misses_per_sec)
+        .reduce(u64::saturating_add)
+}
+
+fn miss_cell(rate: Option<u64>) -> Div {
+    cell(rate.map(format_count).unwrap_or_else(|| "–".to_string()))
+}
+
 impl TableSource for Source<'_> {
     fn app_count(&self) -> usize {
         self.a.apps.len()
@@ -62,6 +78,7 @@ impl TableSource for Source<'_> {
         let mode = self.mode;
         match column {
             Column::Processes => a.processes.len().cmp(&b.processes.len()),
+            Column::CacheMisses => misses(self.a, a).cmp(&misses(self.a, b)),
             Column::Freed => a.freed_if_closed().cmp(&b.freed_if_closed()),
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
@@ -76,6 +93,7 @@ impl TableSource for Source<'_> {
         let mode = self.mode;
         match column {
             Column::Freed => a.freed_if_ended().cmp(&b.freed_if_ended()),
+            Column::CacheMisses => a.cache_misses_per_sec.cmp(&b.cache_misses_per_sec),
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
             Column::Commit => a.private_commit.cmp(&b.private_commit),
@@ -96,7 +114,12 @@ pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
 
 /// The columns; GPU and NPU memory only where it is counted, labelled `device`
 /// ("GPU & NPU", "NPU").
-pub(super) fn columns(mode: SharedMode, device: Option<&'static str>) -> Vec<ColumnSpec> {
+pub(super) fn columns(
+    mode: SharedMode,
+    device: Option<&'static str>,
+    cache: bool,
+    since_clear: bool,
+) -> Vec<ColumnSpec> {
     let mut columns = vec![
         super::col(Column::Processes, tr::proc(), super::COL_PROCESSES),
         super::col(Column::Freed, tr::freed(), COL_BYTES).tip(tr::freed_tip()),
@@ -116,6 +139,20 @@ pub(super) fn columns(mode: SharedMode, device: Option<&'static str>) -> Vec<Col
             .push(super::col(Column::DeviceMemory, label, COL_BYTES).tip(tr::device_memory_tip()));
     }
     columns.push(super::col(Column::Commit, tr::private_commit(), COL_COMMIT));
+    if since_clear {
+        for spec in &mut columns[1..] {
+            spec.tooltip = Some(tr::memory_peaks());
+        }
+    }
+    if cache && since_clear {
+        columns.push(
+            super::col(Column::CacheMisses, tr::cache_total(), 164.).tip(tr::cache_total_tip()),
+        );
+    } else if cache {
+        columns.push(
+            super::col(Column::CacheMisses, tr::cache_misses(), 144.).tip(tr::cache_misses_tip()),
+        );
+    }
     columns
 }
 
@@ -159,6 +196,74 @@ pub(super) fn controls(
     ]
 }
 
+fn controller<'a>(
+    memory: &'a MemoryData,
+    session: &CounterSession,
+) -> Option<&'a ProcessAttribution> {
+    // A session name is supplied by its creator. Only recognize RWPI's
+    // own controllers, and match both PID and creation time in the live scan.
+    let p = memory.process(session.controller?)?;
+    ["rwpi.exe", "rwpi-service.exe", "pmc_cache_misses.exe"]
+        .iter()
+        .any(|image| p.name.eq_ignore_ascii_case(image))
+        .then_some(p)
+}
+
+fn cache_warning(
+    memory: &MemoryData,
+    issue: &CacheIssue,
+    label: &'static str,
+    cx: &mut Context<ApplicationsView>,
+) -> Note {
+    let mut text = match issue {
+        CacheIssue::Busy(_) => tr::cache_busy().to_string(),
+        CacheIssue::Unsupported => tr::cache_unsupported().to_string(),
+        CacheIssue::Failed(Some(code)) => format!("{} (0x{code:08X})", tr::cache_failed()),
+        CacheIssue::Failed(None) => tr::cache_failed().to_string(),
+    };
+    let mut full = div().flex().flex_col().gap_1().child(text.clone());
+    if let CacheIssue::Busy(sessions) = issue {
+        for session in sessions {
+            let mut label = format!("ETW #{}", session.id);
+            if let Some(name) = &session.name {
+                label.push_str(&format!(" · {name}"));
+            }
+            text.push_str(&format!("\n{label}"));
+            let mut row = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(div().min_w(px(0.)).truncate().child(label));
+            if let Some(p) = controller(memory, session) {
+                let id = super::ProcessIdentity::from(p).id();
+                let link = format!("{} (PID {})", p.name, p.pid);
+                text.push_str(&format!(" · {link}"));
+                row = row.child(
+                    div()
+                        .id(("cache-controller", usize::from(session.id)))
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(rgb(theme::accent()))
+                        .underline()
+                        .child(link)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .memory
+                                .as_ref()
+                                .is_some_and(|m| m.process(id).is_some())
+                            {
+                                this.go_to(Selection::Process(id), cx);
+                            }
+                        })),
+                );
+            }
+            full = full.child(row);
+        }
+    }
+    Note::warning(super::notice(full), text, label)
+}
+
 /// Refresh row, scan summary, access notice and bar legend.
 pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Vec<Note> {
     let Some(memory) = &view.memory else {
@@ -180,7 +285,33 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         )),
         tr::processes_scanned_in_ms(a.processes.len(), a.scan_duration.as_millis()),
     );
-    let mut lines = vec![summary];
+    let mut lines = Vec::new();
+    if view.since_clear() {
+        if let Some(period) = &view.memory_period {
+            lines.push(period::status(period, view.show_cache_misses));
+        }
+    }
+    lines.push(summary);
+    if view.show_cache_misses {
+        let label = if view.since_clear() {
+            tr::cache_total()
+        } else {
+            tr::cache_misses()
+        };
+        if !view.elevated {
+            let tip = tr::cache_misses_tip();
+            lines.push(Note::warning(super::notice(tip), tip, label));
+        } else if let Some(issue) = &a.cache_issue {
+            lines.push(cache_warning(memory, issue, label, cx));
+        } else if !view.since_clear()
+            && a.processes.iter().all(|p| p.cache_misses_per_sec.is_none())
+        {
+            lines.push(Note::info(
+                tr::cache_misses_tip(),
+                format!("{}  –", tr::cache_misses()),
+            ));
+        }
+    }
     if a.inaccessible_processes > 0 {
         lines.push(view.access_notice(a, cx));
     }
@@ -240,6 +371,9 @@ pub(super) fn row(
                 marks,
                 view.device_memory.is_some(),
             )
+            .when(view.show_cache_misses, |row| {
+                row.child(miss_cell(misses(a, &total)))
+            })
             .child(bar_cell(composition_bar(
                 &parts(&total.usage, view.mode, view.breakdown),
                 px(8.),
@@ -255,6 +389,9 @@ pub(super) fn row(
                 marks,
                 view.device_memory.is_some(),
             )
+            .when(view.show_cache_misses, |row| {
+                row.child(miss_cell(misses(a, app)))
+            })
             .child(bar_cell(composition_bar(
                 &parts(&app.usage, view.mode, view.breakdown),
                 px(8.),
@@ -268,6 +405,9 @@ pub(super) fn row(
                 view.mode,
                 view.device_memory.is_some(),
             )
+            .when(view.show_cache_misses, |row| {
+                row.child(miss_cell(p.cache_misses_per_sec))
+            })
             .child(bar_cell(composition_bar(
                 &parts(&p.usage, view.mode, view.breakdown),
                 px(6.),
@@ -646,6 +786,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn controller_link_requires_a_known_image_and_the_same_process_instance() {
+        let id = rwpi_data::model::process_map::ProcessId {
+            pid: 7,
+            create_time: 123,
+        };
+        let session = CounterSession {
+            id: 5,
+            name: Some("RWPI-Cache-7-123-0".into()),
+            controller: Some(id),
+        };
+        let scan = |name: &str, create_time| {
+            MemoryData::new(std::sync::Arc::new(Attribution {
+                processes: vec![ProcessAttribution {
+                    pid: 7,
+                    create_time,
+                    name: name.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+        };
+        let current = scan("rwpi-service.exe", 123);
+        assert!(controller(&current, &session).is_some());
+        assert!(controller(&scan("rwpi.exe", 124), &session).is_none());
+        assert!(controller(&scan("unrelated.exe", 123), &session).is_none());
+        assert!(controller(
+            &current,
+            &CounterSession {
+                controller: None,
+                ..session
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
     fn totals_use_group_full_shares_and_only_listed_processes() {
         let mut a = Attribution::default();
         let mut usage = MemoryUse::default();
@@ -679,6 +855,63 @@ mod tests {
     }
 
     #[test]
+    fn cache_misses_sort_and_total_observed_processes_once() {
+        let process = |rate| ProcessAttribution {
+            cache_misses_per_sec: rate,
+            ..Default::default()
+        };
+        let app = |processes| AppAttribution {
+            processes,
+            ..Default::default()
+        };
+        let a = Attribution {
+            processes: vec![
+                process(Some(6)),
+                process(Some(10)),
+                process(None),
+                process(Some(12)),
+                process(Some(0)),
+            ],
+            apps: vec![app(vec![0, 1, 2]), app(vec![3]), app(vec![4])],
+            ..Default::default()
+        };
+        let source = Source {
+            a: &a,
+            mode: SharedMode::Fair,
+        };
+        assert_eq!(
+            source.compare_apps(0, 1, Column::CacheMisses),
+            Ordering::Greater
+        );
+        assert_eq!(
+            source.compare_processes(0, 1, Column::CacheMisses),
+            Ordering::Less
+        );
+        assert_eq!(misses(&a, &app(vec![2])), None);
+        assert_eq!(misses(&a, &a.apps[2]), Some(0));
+        let rows = [TableRow::App(0), TableRow::Process { app: 0, process: 1 }];
+        assert_eq!(misses(&a, &totals(&a, &rows, false).1), Some(16));
+        assert_eq!(misses(&a, &totals(&a, &rows[1..], true).1), Some(10));
+        for enabled in [false, true] {
+            assert_eq!(
+                columns(SharedMode::Fair, None, enabled, false)
+                    .iter()
+                    .any(|c| c.column == Column::CacheMisses),
+                enabled
+            );
+            let period = columns(SharedMode::Fair, None, enabled, true);
+            assert_eq!(
+                period
+                    .iter()
+                    .find(|c| c.column == Column::CacheMisses)
+                    .map(|c| c.label),
+                enabled.then(tr::cache_total)
+            );
+            assert_eq!(period[1].tooltip, Some(tr::memory_peaks()));
+        }
+    }
+
+    #[test]
     fn device_memory_is_listed_only_where_counted() {
         for breakdown in [Breakdown::Sharing, Breakdown::Content] {
             let labels = |npu| -> Vec<&str> {
@@ -691,7 +924,7 @@ mod tests {
             assert!(labels(true).contains(&tr::device_unmapped()));
         }
         let has = |npu: bool| {
-            columns(SharedMode::Fair, npu.then_some("NPU"))
+            columns(SharedMode::Fair, npu.then_some("NPU"), false, false)
                 .iter()
                 .any(|c| c.column == Column::DeviceMemory)
         };

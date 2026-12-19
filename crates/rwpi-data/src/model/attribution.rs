@@ -22,7 +22,43 @@ use std::time::Duration;
 
 use crate::model::apps::{AppKind, ProcessInfo, Service};
 use crate::model::hash::FastMap;
-use crate::model::process_map::AppMap;
+use crate::model::process_map::{AppMap, ProcessId};
+
+/// A counter recording reported by Windows. Only RWPI's own naming scheme
+/// supplies the process instance. Most sessions have no known controller.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub struct CounterSession {
+    pub id: u16,
+    pub name: Option<String>,
+    pub controller: Option<ProcessId>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum CacheIssue {
+    Busy(Vec<CounterSession>),
+    Unsupported,
+    Failed(Option<u32>),
+}
 
 /// What a resident page holds, derived from its region type and protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -333,6 +369,9 @@ impl Noticeable {
     rkyv::Deserialize,
 )]
 pub struct ProcessAttribution {
+    /// Observed last-level cache misses per second between memory refreshes.
+    /// None without a usable interval for this process instance.
+    pub cache_misses_per_sec: Option<u64>,
     pub pid: u32,
     pub parent_pid: u32,
     /// With `pid`, identifies the process instance (PIDs are reused).
@@ -477,6 +516,7 @@ impl ModuleUsage {
     rkyv::Deserialize,
 )]
 pub struct Attribution {
+    pub cache_issue: Option<CacheIssue>,
     pub processes: Vec<ProcessAttribution>,
     /// Largest fair total first.
     pub apps: Vec<AppAttribution>,
@@ -1055,6 +1095,7 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
         apps[app].usage.add(&usage);
         apps[app].private_commit += p.private_commit;
         processes[i] = ProcessAttribution {
+            cache_misses_per_sec: None,
             pid: p.info.pid,
             parent_pid: p.info.parent_pid,
             create_time: p.info.create_time,
@@ -1092,6 +1133,7 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
     });
 
     Attribution {
+        cache_issue: None,
         processes,
         apps,
         modules,

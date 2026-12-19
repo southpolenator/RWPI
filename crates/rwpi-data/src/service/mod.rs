@@ -58,6 +58,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs administrator rights and idle hardware counters"]
+    fn cache_warning_retries_through_service() {
+        use crate::collectors::etw::pmc::{profile_sources, CacheEvents};
+        use crate::collectors::privileged::{Trace, TraceUse};
+        use crate::model::attribution::CacheIssue;
+
+        let sources = profile_sources().expect("profile sources");
+        let other = CacheEvents::experiment(&[sources["LLCMisses"]]).expect("first recorder");
+        let name = start("cache", Access::User(current_user().expect("user")));
+        let mut client = ServiceClient::connect(&name, Some(std::process::id()))
+            .expect("connect")
+            .expect("the service is listening");
+        let me = this_process();
+        let mut trace = TraceUse::new(Trace::Cache);
+        for _ in 0..2 {
+            trace.start(&mut client);
+            let Some(CacheIssue::Busy(sessions)) = trace.cache_issue() else {
+                panic!("expected a busy warning, got {:?}", trace.cache_issue());
+            };
+            assert!(sessions.iter().any(|s| s.controller == Some(me)
+                && s.name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("RWPI-Cache-"))));
+        }
+        drop(other);
+        trace.start(&mut client);
+        assert!(trace.counting());
+        assert!(trace.cache_issue().is_none());
+        trace.stop(&mut client);
+    }
+
+    #[test]
     fn calls_are_answered_through_the_service() {
         let name = start("calls", Access::User(current_user().expect("user")));
         let mut client = ServiceClient::connect(&name, Some(std::process::id()))

@@ -102,6 +102,48 @@ Expanding an application leaves the totals unchanged.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
 multiple entries because closing them together can free additional pages.
 
+On **Apps › Memory**, **Last refresh** shows the latest scan. Choose
+**Since clear** to see the highest reading for each RAM column. For
+example, Private and Shared can peak at different times. **Total** shows
+the highest total actually observed, and the bars show its breakdown
+at that moment. Switching between **Split fairly** and **Charge fully**
+preserves both sets of peaks.
+
+RWPI tracks the applications and processes in each Memory or Summary
+scan. Spikes between scans can be missed. The unfiltered totals row
+uses the combined peak from a single scan. When a filter matches several
+rows, their combined RAM peak is unknown and shows a dash. **Clear**
+restarts the period across all Apps pages and takes a fresh scan when
+Memory is open, even on manual refresh.
+
+To compare cache activity alongside RAM usage, turn on **Settings ›
+Applications › Table › LLC misses/s**. Open **Apps › Memory** and wait for
+the next refresh, or refresh manually. Click the heading to sort either
+applications or processes by observed last-level cache misses per second.
+An application sums the readings of its processes. A dash means no usable
+sample. Zero means a counter was read and recorded no misses. **Since
+clear** shows the total **LLC misses** recorded while Memory was open.
+Expand the footer to see how long counting was active.
+
+This trace is off by default because it can block another profiler.
+It needs administrator rights or the matching RWPI service and a free
+`LLCMisses` hardware counter. It runs only while this page is visible,
+including between manual refreshes. Leave Memory or switch the column
+off before starting a hardware profiler.
+
+If the counters are busy, open the cache warning below the
+table. It lists the recording sessions Windows reports, with names when
+available. For an RWPI session whose process still matches the recorded
+PID, creation time and expected executable name, click the process link
+to inspect it. Other sessions appear as text. RWPI leaves other recordings
+alone and retries on the next refresh, including a manual refresh.
+Ending a process can leave its recording active.
+
+If RWPI cannot check the counters or start recording, the warning explains
+the problem and the column shows a dash. Core type and access pattern
+affect the counts. See the [experiment](PROJECT.md#cache-miss-experiment)
+for why these counts cannot tell you RAM bandwidth or page faults.
+
 With the RWPI service or administrator rights, **Summary** and **Network**
 show non-loopback traffic for both applications and processes. On **Network**,
 **Total** adds **Received** and **Sent**. The separate **↓ Loopback** and
@@ -109,6 +151,20 @@ show non-loopback traffic for both applications and processes. On **Network**,
 An app whose processes communicate only over loopback shows zero in the
 first three columns. **Last refresh** shows rates and **Since clear** shows
 byte counts and the average non-loopback rate.
+
+On **Apps › Power**, **Last refresh** shows the average power from the
+latest Windows estimate in W or mW. **Since clear** shows estimated
+energy in **Wh** for the total and every component, for applications
+and individual processes. It includes processes that exited during the
+period. Reading these estimates requires the matching RWPI service or
+administrator rights.
+
+Windows reports estimates about once a minute. After **Clear**, the first
+estimate counts only the part of its interval after the reset, assuming
+steady power within that interval. Check the footer for how much time the
+estimates cover. Gaps add no energy, and a dash means no estimate was
+available for that row. With manual refresh, refresh again after Windows
+has had time to report.
 
 On **GPU › Last refresh**, the service or an elevated app can trace GPU
 allocations. **Memory** splits each resident allocation among the processes

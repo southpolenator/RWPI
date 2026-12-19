@@ -224,7 +224,11 @@ impl Privileged for ServiceClient {
         }
     }
 
-    fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<bool> {
+    fn set_trace(
+        &mut self,
+        trace: Trace,
+        on: bool,
+    ) -> anyhow::Result<crate::collectors::privileged::TraceStatus> {
         match self.call(Call::SetTrace(trace, on))? {
             Answer::Trace(counting) => Ok(counting),
             other => Err(mismatch(other)),
@@ -248,6 +252,13 @@ impl Privileged for ServiceClient {
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
         match self.call(Call::DiskIo)? {
             Answer::Disk(bytes) => Ok(bytes),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    fn cache_misses(&mut self) -> anyhow::Result<crate::collectors::privileged::CacheCounts> {
+        match self.call(Call::CacheMisses)? {
+            Answer::CacheMisses(counts) => Ok(counts),
             other => Err(mismatch(other)),
         }
     }

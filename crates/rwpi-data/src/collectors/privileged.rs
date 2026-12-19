@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::model::apps::ProcessInfo;
-use crate::model::attribution::Attribution;
+use crate::model::attribution::{Attribution, CacheIssue};
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
 use crate::model::kernel::KernelMemory;
@@ -74,6 +74,51 @@ pub struct ProcessEnd {
     pub page_faults: Option<u32>,
 }
 
+/// Earliest switch timestamp (FILETIME) and observed LLC misses by PID.
+#[derive(Debug, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CacheCounts(pub(crate) HashMap<u32, (u64, u64)>);
+
+impl CacheCounts {
+    pub(crate) fn record(&mut self, pid: u32, stamp: u64, misses: u64) {
+        let (first, count) = self.0.entry(pid).or_insert((stamp, 0));
+        *first = (*first).min(stamp);
+        *count += misses;
+    }
+
+    pub(crate) fn count(&self, pid: u32, created: u64) -> Option<u64> {
+        let &(first, count) = self.0.get(&pid)?;
+        // Discard a mixed interval if Windows has recycled this PID.
+        (first >= created).then_some(count)
+    }
+
+    pub(crate) fn rate(&self, pid: u32, created: u64, span: Duration) -> Option<u64> {
+        let count = self.count(pid, created)?;
+        (!span.is_zero()).then(|| (count as f64 / span.as_secs_f64()).round() as u64)
+    }
+}
+
+impl Batch for CacheCounts {
+    fn merge(&mut self, other: &Self) {
+        for (&pid, &(stamp, count)) in &other.0 {
+            self.record(pid, stamp, count);
+        }
+    }
+}
+
+/// What a subscription request achieved, including a diagnostic for Memory.
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum TraceStatus {
+    Counting,
+    Inactive,
+    CacheError(CacheIssue),
+}
+
+impl TraceStatus {
+    pub fn counting(&self) -> bool {
+        matches!(self, Self::Counting)
+    }
+}
+
 /// A trace session a client can count with.
 #[derive(
     Debug,
@@ -95,6 +140,8 @@ pub enum Trace {
     Network,
     /// Physical disk bytes read and written per process.
     Disk,
+    /// Last-level cache misses, only while requested on Memory.
+    Cache,
     /// Windows' energy estimates per application and component.
     Energy,
 }
@@ -208,9 +255,9 @@ pub trait Privileged: Send {
     /// Closes handles no longer needed.
     fn close_processes(&mut self, processes: &[ProcessId]) -> anyhow::Result<()>;
 
-    /// Starts or stops counting with `trace` for this client; returns whether it
-    /// counts (needs administrator rights).
-    fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<bool>;
+    /// Starts or stops counting for this client. Starting Cache again resets
+    /// only this client's boundary, including for late events.
+    fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<TraceStatus>;
 
     /// Process starts and exits since the last call.
     fn process_events(&mut self) -> anyhow::Result<Vec<ProcessEvent>>;
@@ -220,6 +267,8 @@ pub trait Privileged: Send {
 
     /// Physical disk bytes each PID read and wrote since the last call.
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>>;
+
+    fn cache_misses(&mut self) -> anyhow::Result<CacheCounts>;
 
     /// Windows' energy estimates (cycles and unknown energy) since the last
     /// call.
@@ -252,9 +301,8 @@ pub(crate) struct TraceUse {
     trace: Trace,
     /// `Privileged::generation` when counting started.
     generation: u64,
-    counting: bool,
-    /// Starting failed; not tried again until stopped.
-    failed: bool,
+    /// None before trying, or after stopping.
+    status: Option<TraceStatus>,
     since: Instant,
 }
 
@@ -263,14 +311,20 @@ impl TraceUse {
         Self {
             trace,
             generation: 0,
-            counting: false,
-            failed: false,
+            status: None,
             since: Instant::now(),
         }
     }
 
     pub(crate) fn counting(&self) -> bool {
-        self.counting
+        self.status.as_ref().is_some_and(TraceStatus::counting)
+    }
+
+    pub(crate) fn cache_issue(&self) -> Option<&CacheIssue> {
+        match &self.status {
+            Some(TraceStatus::CacheError(issue)) => Some(issue),
+            _ => None,
+        }
     }
 
     pub(crate) fn since(&self) -> Instant {
@@ -282,40 +336,43 @@ impl TraceUse {
         let generation = privileged.generation();
         if generation != self.generation {
             self.generation = generation;
-            self.counting = false;
-            self.failed = false;
+            self.status = None;
         }
     }
 
-    /// Starts counting, if it can (needs administrator rights) and did not fail
-    /// before.
+    /// Busy counters may be released between scans. Other failures wait for
+    /// a new subscription.
     pub(crate) fn start(&mut self, privileged: &mut dyn Privileged) {
         self.follow(privileged);
-        if self.counting || self.failed || !privileged.elevated() {
+        if !privileged.elevated()
+            || (self.status.is_some() && !matches!(self.cache_issue(), Some(CacheIssue::Busy(_))))
+        {
             return;
         }
-        match privileged.set_trace(self.trace, true) {
-            Ok(true) => {
-                self.counting = true;
-                self.since = Instant::now();
-            }
-            Ok(false) => self.failed = true,
+        self.status = Some(match privileged.set_trace(self.trace, true) {
+            Ok(status) => status,
             Err(e) => {
                 tracing::debug!("{:?} trace: {e:#}", self.trace);
-                self.failed = true;
+                if self.trace == Trace::Cache {
+                    TraceStatus::CacheError(CacheIssue::Failed(None))
+                } else {
+                    TraceStatus::Inactive
+                }
             }
+        });
+        if self.counting() {
+            self.since = Instant::now();
         }
     }
 
     /// Stops counting; a later start may try again.
     pub(crate) fn stop(&mut self, privileged: &mut dyn Privileged) {
-        if self.counting {
+        if self.counting() {
             if let Err(e) = privileged.set_trace(self.trace, false) {
                 tracing::debug!("{:?} trace: {e:#}", self.trace);
             }
         }
-        self.counting = false;
-        self.failed = false;
+        self.status = None;
     }
 
     /// What was counted since the last take (`take`), and the time it covers;
@@ -326,7 +383,7 @@ impl TraceUse {
         take: impl FnOnce(&mut dyn Privileged) -> anyhow::Result<B>,
     ) -> Option<(B, Duration)> {
         self.follow(privileged);
-        if !self.counting {
+        if !self.counting() {
             return None;
         }
         match take(privileged) {
@@ -459,17 +516,24 @@ impl<S, B: Batch> Fan<S, B> {
         if self.subscribers.contains_key(&client) && self.session.is_some() {
             return true;
         }
+        self.begin(client, start, cut)
+            .inspect_err(|e| tracing::warn!("{name} trace unavailable: {e:#}"))
+            .is_ok()
+    }
+
+    /// Start a new interval even if this client already subscribes. Keep
+    /// the session alive and deliver all previous counts to other clients.
+    fn begin<E>(
+        &mut self,
+        client: u64,
+        start: impl FnOnce() -> Result<S, E>,
+        cut: impl FnOnce(&S) -> Counted<B>,
+    ) -> Result<(), E> {
         let since_cut = match &self.session {
-            None => match start() {
-                Ok(session) => {
-                    self.session = Some(session);
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!("{name} trace unavailable: {e:#}");
-                    return false;
-                }
-            },
+            None => {
+                self.session = Some(start()?);
+                false
+            }
             Some(session) => {
                 let counted = cut(session);
                 self.hand_out(&counted);
@@ -486,7 +550,7 @@ impl<S, B: Batch> Fan<S, B> {
                 since_cut,
             },
         );
-        true
+        Ok(())
     }
 
     /// Adds what `make` gives (from the running session) to `client`'s batch.
@@ -542,12 +606,15 @@ mod imp {
         THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
     };
 
+    use super::{CacheCounts, TraceStatus};
     use super::{
         Counted, Fan, IoTotals, Privileged, ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail,
         ThreadQuery, Trace,
     };
     use crate::collectors::elevation;
-    use crate::collectors::etw::{DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
+    use crate::collectors::etw::{
+        pmc::CacheEvents, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents,
+    };
     use crate::collectors::identity;
     use crate::collectors::kernel::KernelCollector;
     use crate::collectors::process::ProcessLister;
@@ -575,6 +642,7 @@ mod imp {
         processes: Fan<ProcessEvents, Vec<ProcessEvent>>,
         network: Fan<NetworkEvents, HashMap<u32, Traffic>>,
         disk: Fan<DiskEvents, HashMap<u32, DiskBytes>>,
+        cache: Fan<CacheEvents, CacheCounts>,
         energy: Fan<EnergyEvents, Vec<EnergyEvent>>,
     }
 
@@ -665,6 +733,7 @@ mod imp {
             traces.processes.leave(self.id);
             traces.network.leave(self.id);
             traces.disk.leave(self.id);
+            traces.cache.leave(self.id);
             traces.energy.leave(self.id);
             drop(traces);
             if self.scans {
@@ -751,9 +820,9 @@ mod imp {
             Ok(())
         }
 
-        fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<bool> {
+        fn set_trace(&mut self, trace: Trace, on: bool) -> anyhow::Result<TraceStatus> {
             if on && !self.shared.elevated {
-                return Ok(false);
+                return Ok(TraceStatus::Inactive);
             }
             let mut traces = lock(&self.shared.traces);
             let id = self.id;
@@ -762,11 +831,12 @@ mod imp {
                     Trace::Processes => traces.processes.leave(id),
                     Trace::Network => traces.network.leave(id),
                     Trace::Disk => traces.disk.leave(id),
+                    Trace::Cache => traces.cache.leave(id),
                     Trace::Energy => traces.energy.leave(id),
                 }
-                return Ok(false);
+                return Ok(TraceStatus::Inactive);
             }
-            Ok(match trace {
+            let counting = match trace {
                 Trace::Processes => {
                     traces
                         .processes
@@ -778,6 +848,13 @@ mod imp {
                         .join(id, NetworkEvents::start, cut_network_traffic, "network")
                 }
                 Trace::Disk => traces.disk.join(id, DiskEvents::start, cut_disk_io, "disk"),
+                Trace::Cache => match traces
+                    .cache
+                    .begin(id, CacheEvents::start, |e| e.take(true).into())
+                {
+                    Ok(()) => true,
+                    Err(issue) => return Ok(TraceStatus::CacheError(issue)),
+                },
                 Trace::Energy => {
                     let joining = !traces.energy.subscribers.contains_key(&id);
                     let counts =
@@ -791,6 +868,11 @@ mod imp {
                     }
                     counts
                 }
+            };
+            Ok(if counting {
+                TraceStatus::Counting
+            } else {
+                TraceStatus::Inactive
             })
         }
 
@@ -808,6 +890,12 @@ mod imp {
 
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
             Ok(lock(&self.shared.traces).disk.take(self.id, take_disk_io))
+        }
+
+        fn cache_misses(&mut self) -> anyhow::Result<CacheCounts> {
+            Ok(lock(&self.shared.traces)
+                .cache
+                .take(self.id, |e| e.take(false).into()))
         }
 
         fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
@@ -1301,8 +1389,8 @@ mod imp {
         fn close_processes(&mut self, _processes: &[ProcessId]) -> anyhow::Result<()> {
             Ok(())
         }
-        fn set_trace(&mut self, _trace: Trace, _on: bool) -> anyhow::Result<bool> {
-            Ok(false)
+        fn set_trace(&mut self, _trace: Trace, _on: bool) -> anyhow::Result<super::TraceStatus> {
+            Ok(super::TraceStatus::Inactive)
         }
         fn process_events(&mut self) -> anyhow::Result<Vec<ProcessEvent>> {
             Ok(Vec::new())
@@ -1312,6 +1400,9 @@ mod imp {
         }
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
             Ok(HashMap::new())
+        }
+        fn cache_misses(&mut self) -> anyhow::Result<super::CacheCounts> {
+            Ok(Default::default())
         }
         fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
             Ok(Vec::new())
@@ -1338,6 +1429,22 @@ mod imp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cache_counts_follow_elapsed_time_and_pid_lifetime() {
+        let mut a = CacheCounts::default();
+        a.record(7, 11, 4);
+        let mut b = CacheCounts::default();
+        b.record(7, 9, 6);
+        b.record(3, 10, 0);
+        a.merge(&b);
+        let span = Duration::from_millis(500);
+        assert_eq!(a.rate(7, 9, span), Some(20));
+        assert_eq!(a.rate(7, 10, span), None);
+        assert_eq!(a.rate(7, 0, Duration::ZERO), None);
+        assert_eq!(a.rate(3, 9, span), Some(0));
+        assert_eq!(a.rate(5, 9, span), None);
+    }
+
     fn traffic(received: u64) -> HashMap<u32, Traffic> {
         HashMap::from([(
             7,
@@ -1350,6 +1457,26 @@ mod tests {
 
     fn received(batch: &HashMap<u32, Traffic>) -> u64 {
         batch.get(&7).map_or(0, |t| t.received)
+    }
+
+    #[test]
+    fn clearing_one_subscription_preserves_other_clients_and_splits_late_events() {
+        let mut fan: Fan<u32, HashMap<u32, Traffic>> = Fan::default();
+        for id in [1, 2] {
+            assert!(fan.join(id, || Ok(0), |_| Counted::default(), "test"));
+        }
+        fan.begin::<()>(
+            1,
+            || unreachable!("keep the recorder"),
+            |_| Counted::all(traffic(10)),
+        )
+        .unwrap();
+        let split = Counted {
+            before: traffic(3),
+            after: traffic(5),
+        };
+        assert_eq!(fan.take(1, |_| split), traffic(5));
+        assert_eq!(fan.take(2, |_| Counted::default()), traffic(18));
     }
 
     #[test]
@@ -1651,7 +1778,10 @@ mod live {
     #[test]
     fn counts_disk_io_of_this_process() {
         let Some(mut p) = elevated() else { return };
-        assert!(p.set_trace(Trace::Disk, true).expect("start"), "counting");
+        assert!(
+            p.set_trace(Trace::Disk, true).expect("start").counting(),
+            "counting"
+        );
         p.disk_io().expect("disk I/O");
         const BYTES: usize = 4 << 20;
         crate::collectors::etw::unbuffered_write_and_read(BYTES);
@@ -1676,7 +1806,10 @@ mod live {
     fn receives_windows_energy_estimates() {
         let Some(mut p) = elevated() else { return };
         let started = Instant::now();
-        assert!(p.set_trace(Trace::Energy, true).expect("start"), "counting");
+        assert!(
+            p.set_trace(Trace::Energy, true).expect("start").counting(),
+            "counting"
+        );
         let deadline = started + Duration::from_secs(75);
         let cycle = loop {
             let cycle = p

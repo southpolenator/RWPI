@@ -13,7 +13,7 @@
 //! - Thermal zones: PDH `\Thermal Zone Information(*)` (tenths of a kelvin).
 
 use crate::collectors::privileged::{Privileged, Trace, TraceUse};
-use crate::model::power::{EnergyEstimate, EnergyEvent};
+use crate::model::power::{EnergyCycle, EnergyEstimate, EnergyEvent};
 
 /// Windows' energy estimates (the Energy Estimation Engine, E3), through
 /// [`Privileged`]: a trace session (administrator rights: elevated, or the RWPI
@@ -45,6 +45,15 @@ impl EnergyEstimator {
     /// when a new cycle came, else `None` (none yet, not elevated, or nothing
     /// new since the last call).
     pub fn sample(&mut self, privileged: &mut dyn Privileged) -> Option<EnergyEstimate> {
+        self.sample_cycles(privileged, |_| {})
+    }
+
+    /// A manual refresh can deliver several completed cycles together.
+    pub(crate) fn sample_cycles(
+        &mut self,
+        privileged: &mut dyn Privileged,
+        mut observe: impl FnMut(&EnergyCycle),
+    ) -> Option<EnergyEstimate> {
         self.trace.start(privileged);
         if let Some((events, _)) = self
             .trace
@@ -53,6 +62,7 @@ impl EnergyEstimator {
             for event in events {
                 match event {
                     EnergyEvent::Cycle(cycle) => {
+                        observe(&cycle);
                         self.latest.cycle = cycle;
                         self.fresh = true;
                     }

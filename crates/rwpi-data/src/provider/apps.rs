@@ -10,6 +10,9 @@
 //! through its [`Privileged`](crate::collectors::privileged::Privileged), the RWPI
 //! service when it is installed.
 
+mod memory;
+pub use memory::{MemoryPeaks, MemoryPeriod};
+
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,11 +25,11 @@ use crate::collectors::energy::EnergyEstimator;
 use crate::collectors::graphics::DeviceMemory;
 use crate::collectors::icon::{process_icons, ProcessIcons};
 use crate::collectors::npu;
-use crate::collectors::privileged::{Privileged, ScanRequest};
+use crate::collectors::privileged::{Privileged, ScanRequest, Trace, TraceUse};
 use crate::collectors::process_control::{AccountCache, Accounts};
 use crate::collectors::working_set::ScanDetail;
 use crate::model::app_cpu::AppsCpu;
-use crate::model::app_energy::{split_energy, AppsEnergy, EnergyProcess};
+use crate::model::app_energy::{split_energy, AppsEnergy, EnergyPeriod, EnergyProcess};
 use crate::model::attribution::Attribution;
 use crate::model::disk::{AppsDisk, DiskPeriod};
 use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
@@ -68,10 +71,21 @@ pub enum AppPart {
     /// through the service): a trace session that runs while demanded; E3
     /// estimates about once a minute.
     Energy = 8,
+    /// Subscription only. The memory scan takes the counts on its own schedule.
+    Cache = 9,
+    /// Energy and period process list without requesting other I/O traces.
+    PowerPeriod = 10,
 }
 
 /// Number of [`AppPart`]s: the worker's sources.
-pub const PARTS: usize = 9;
+pub const PARTS: usize = 11;
+
+/// The period's process identities (including exits) and observed Wh.
+pub struct PowerPeriod {
+    pub cpu: AppsCpu,
+    pub since: u64,
+    pub wh: Arc<AppsEnergy>,
+}
 
 /// Use over the period, and its start (FILETIME units).
 #[derive(Serialize, Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -142,6 +156,9 @@ pub struct Reading {
     /// `None` when not asked for or the period has a single reading yet.
     pub period: Option<PeriodData>,
     pub memory: Option<Attribution>,
+    /// Accumulated locally from the same scans in either period mode.
+    #[serde(skip)]
+    pub memory_period: Option<Arc<MemoryPeriod>>,
     pub network: Option<AppsNetwork>,
     pub disk: Option<AppsDisk>,
     pub npu: Option<AppsNpu>,
@@ -152,6 +169,8 @@ pub struct Reading {
     /// The latest estimate shared out between processes, when a new estimate
     /// or CPU sample arrived while energy is demanded.
     pub apps_energy: Option<AppsEnergy>,
+    #[serde(skip)]
+    pub power_period: Option<PowerPeriod>,
     /// The period was started afresh.
     pub reset: bool,
 }
@@ -178,6 +197,9 @@ struct Collectors {
     /// count in what the memory scan cannot see.
     ram_adapters: Vec<u64>,
     energy: EnergyEstimator,
+    energy_period: EnergyPeriod,
+    cache: TraceUse,
+    memory_period: Arc<MemoryPeriod>,
     /// Each process's processor time in the latest CPU sample: how a record
     /// naming several processes is shared between them.
     cpu_weights: std::collections::HashMap<ProcessId, f64>,
@@ -223,6 +245,9 @@ pub fn spawn(
                 npu_memory,
                 ram_adapters,
                 energy: EnergyEstimator::new(),
+                energy_period: EnergyPeriod::new(crate::collectors::power::filetime_now()),
+                cache: TraceUse::new(Trace::Cache),
+                memory_period: Arc::new(MemoryPeriod::new()),
                 cpu_weights: Default::default(),
                 privileged: privileged(),
             })
@@ -236,6 +261,7 @@ pub fn spawn(
             collectors.npu.pause();
             collectors.gpu.pause();
             collectors.energy.pause(privileged);
+            collectors.cache.stop(privileged);
         },
         tx,
     )
@@ -254,6 +280,8 @@ fn collect(
     };
     let wants_cpu = pass.due.contains(AppPart::Cpu as usize);
     let wants_period = pass.due.contains(AppPart::Period as usize);
+    let wants_power_period = pass.due.contains(AppPart::PowerPeriod as usize);
+    let power_demanded = pass.demanded.contains(AppPart::PowerPeriod as usize);
     let wants_network = pass.due.contains(AppPart::Network as usize);
     let wants_disk = pass.due.contains(AppPart::Disk as usize);
     let wants_npu = pass.due.contains(AppPart::Npu as usize);
@@ -261,6 +289,15 @@ fn collect(
     let period_demanded = pass.demanded.contains(AppPart::Period as usize);
     let privileged = collectors.privileged.as_mut();
     privileged.settle();
+    let cache = pass.demanded.contains(AppPart::Cache as usize);
+    let wants_scan = pass.due.contains(AppPart::Memory as usize)
+        || (cache && pass.due.contains(AppPart::Cache as usize))
+        || (reset && pass.demanded.contains(AppPart::Memory as usize));
+    if cache && wants_scan && !reset {
+        collectors.cache.start(privileged);
+    } else if !cache {
+        collectors.cache.stop(privileged);
+    }
     collectors
         .network
         .set_always(options.traces_always, privileged);
@@ -293,6 +330,7 @@ fn collect(
     }
     let cpu = if wants_cpu
         || wants_period
+        || wants_power_period
         || wants_network
         || wants_disk
         || wants_gpu
@@ -306,7 +344,8 @@ fn collect(
                 .sample(options.inspect.as_deref(), &mut collectors.map, privileged)?,
         )
     } else {
-        let cpu_demanded = pass.demanded.contains(AppPart::Cpu as usize)
+        let cpu_demanded = power_demanded
+            || pass.demanded.contains(AppPart::Cpu as usize)
             || pass.demanded.contains(AppPart::Period as usize);
         if !cpu_demanded {
             // Not sampled for now: the next sample measures rates afresh.
@@ -316,6 +355,17 @@ fn collect(
     };
     if reset {
         collectors.cpu.reset_period();
+        collectors.energy_period = EnergyPeriod::new(crate::collectors::power::filetime_now());
+        pass.invalidated.insert(AppPart::PowerPeriod as usize);
+        collectors.memory_period = Arc::new(MemoryPeriod::new());
+        if cache {
+            // Rejoin at a timestamp boundary without releasing the recorder.
+            collectors.cache = TraceUse::new(Trace::Cache);
+            collectors.cache.start(privileged);
+        }
+        if !wants_scan {
+            pass.invalidated.insert(AppPart::Memory as usize);
+        }
         collectors.network.reset_period(privileged);
         collectors.disk.reset_period(privileged);
         if let Some(cpu) = &cpu {
@@ -360,7 +410,6 @@ fn collect(
     };
     // One allocation trace serves GPU memory per application and the device
     // memory the memory scan cannot see.
-    let wants_scan = pass.due.contains(AppPart::Memory as usize);
     let gpu_memory = if privileged.elevated()
         && (pass.due.contains(AppPart::GpuMemory as usize)
             || (wants_scan && !collectors.ram_adapters.is_empty()))
@@ -379,6 +428,16 @@ fn collect(
         None
     };
     let memory = if wants_scan {
+        pass.also.insert(AppPart::Memory as usize);
+        // Avoid dividing the first partial buffer by a few microseconds.
+        let misses = if cache
+            && !reset
+            && collectors.cache.since().elapsed() >= Duration::from_millis(200)
+        {
+            collectors.cache.take(privileged, |p| p.cache_misses())
+        } else {
+            None
+        };
         // Grouped as the other parts are: by the map, brought up to date with
         // the process list unless the CPU sample of this pass just did.
         if cpu.is_none() {
@@ -406,17 +465,12 @@ fn collect(
                 Err(e) => tracing::debug!("NPU memory per process: {e:#}"),
             }
         }
+        if cache {
+            attribution.cache_issue = collectors.cache.cache_issue().cloned();
+        }
+        Arc::make_mut(&mut collectors.memory_period).record(&mut attribution, misses);
         Some(attribution)
     } else {
-        None
-    };
-    // Needs no CPU sample: E3 names applications by image, not by process.
-    let energy = if pass.due.contains(AppPart::Energy as usize) {
-        collectors.energy.sample(privileged)
-    } else {
-        if !pass.demanded.contains(AppPart::Energy as usize) {
-            collectors.energy.pause(privileged);
-        }
         None
     };
     if let Some(cpu) = &cpu {
@@ -432,20 +486,42 @@ fn collect(
             })
             .collect();
     }
-    // Shared out again with each new estimate, and with each CPU sample (new
-    // processes, new weights).
-    let apps_energy = match collectors.energy.latest() {
-        Some(latest)
-            if pass.demanded.contains(AppPart::Energy as usize)
-                && (energy.is_some() || cpu.is_some()) =>
-        {
-            Some(apps_energy(
-                &latest.cycle,
-                &collectors.map,
-                &collectors.cpu_weights,
-            ))
+    let energy_demanded = pass.demanded.contains(AppPart::Energy as usize) || power_demanded;
+    let mut apps_energy = None;
+    let energy = if pass.due.contains(AppPart::Energy as usize) || wants_power_period {
+        pass.also.insert(AppPart::Energy as usize);
+        collectors.energy.sample_cycles(privileged, |cycle| {
+            let watts = apps_energy_for(cycle, &collectors.map, &collectors.cpu_weights);
+            collectors.energy_period.record(cycle.ended_at, &watts);
+            apps_energy = Some(watts);
+        })
+    } else {
+        if !energy_demanded {
+            collectors.energy.pause(privileged);
         }
-        _ => None,
+        None
+    };
+    // New CPU weights can change the latest split, never an earlier cycle's Wh.
+    if apps_energy.is_none() && energy_demanded && cpu.is_some() {
+        apps_energy = collectors
+            .energy
+            .latest()
+            .map(|latest| apps_energy_for(&latest.cycle, &collectors.map, &collectors.cpu_weights));
+    }
+    let power_period = if wants_power_period && !reset {
+        collectors
+            .cpu
+            .period(&mut collectors.map)
+            .map(|(cpu, since)| PowerPeriod {
+                cpu,
+                since,
+                wh: collectors.energy_period.wh.clone(),
+            })
+    } else {
+        if energy.is_some() && !power_demanded {
+            pass.invalidated.insert(AppPart::PowerPeriod as usize);
+        }
+        None
     };
     Ok(Reading {
         process_icons: Arc::new(process_icons(&collectors.map)),
@@ -453,6 +529,7 @@ fn collect(
         taken: Instant::now(),
         cpu,
         period,
+        memory_period: memory.as_ref().map(|_| collectors.memory_period.clone()),
         memory,
         network,
         disk,
@@ -461,12 +538,13 @@ fn collect(
         gpu_memory,
         energy,
         apps_energy,
+        power_period,
         reset,
     })
 }
 
 /// `cycle` shared out between the processes `map` knows, by `weights`.
-fn apps_energy(
+fn apps_energy_for(
     cycle: &crate::model::power::EnergyCycle,
     map: &ProcessMap,
     weights: &std::collections::HashMap<ProcessId, f64>,
@@ -484,4 +562,147 @@ fn apps_energy(
     #[cfg(not(windows))]
     let to_dos = |_: &str| None;
     split_energy(cycle, &processes, to_dos)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::provider::{channel, worker::Schedule};
+    use crate::service::source::privileged_for_tests;
+
+    #[test]
+    #[ignore = "requires administrator rights and a Windows energy estimate"]
+    fn power_period_counts_windows_energy_and_clears() {
+        let client = privileged_for_tests().expect("privileged client");
+        assert!(client.elevated());
+        let (tx, rx) = channel::channel();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let worker = spawn(control.clone(), tx, move || client);
+        let demand = worker.demand(
+            AppPart::PowerPeriod as usize,
+            Schedule::Every(Duration::from_secs(2)),
+        );
+        let wait = |matches: fn(&Reading) -> bool, seconds| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < deadline {
+                if let Some(reading) = rx.try_recv_all().into_iter().find(matches) {
+                    return Some(reading);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        let measured = wait(
+            |r| {
+                r.power_period
+                    .as_ref()
+                    .is_some_and(|p| p.wh.duration_ms > 0)
+            },
+            120,
+        );
+        control.lock().unwrap().reset_period = true;
+        worker.request(AppPart::Cpu as usize);
+        let cleared = wait(
+            |r| {
+                r.power_period
+                    .as_ref()
+                    .is_some_and(|p| p.wh.duration_ms == 0)
+            },
+            15,
+        );
+        drop(demand);
+        worker.request(AppPart::Cpu as usize);
+        wait(|r| r.cpu.is_some() && r.power_period.is_none(), 15).expect("energy released");
+        let period = measured.expect("Windows estimate").power_period.unwrap();
+        println!(
+            "{} Wh over {} ms, {} processes",
+            period.wh.total,
+            period.wh.duration_ms,
+            period.wh.processes.len()
+        );
+        assert!(period.wh.total > 0.);
+        assert!(!period.wh.processes.is_empty());
+        let sum = period.wh.of(period.wh.processes.keys().copied()).unwrap();
+        assert!((sum + period.wh.unmatched - period.wh.total).abs() < 1e-9);
+        let fresh = cleared.expect("new baseline").power_period.unwrap();
+        assert!(fresh.since > period.since);
+        assert_eq!(fresh.wh.total, 0.);
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights and a free LLCMisses counter"]
+    fn memory_records_cache_misses_only_while_requested() {
+        let client = privileged_for_tests().expect("privileged client");
+        assert!(client.elevated());
+        let (tx, rx) = channel::channel();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let worker = spawn(control.clone(), tx, move || client);
+        let cache = worker.demand(AppPart::Cache as usize, Schedule::Manual);
+        let _memory = worker.demand(AppPart::Memory as usize, Schedule::Manual);
+        let scan = || {
+            let start = Instant::now();
+            loop {
+                if let Some(r) = rx.try_recv_all().into_iter().find(|r| r.memory.is_some()) {
+                    return (r.memory.unwrap(), r.memory_period.unwrap());
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "memory scan timed out"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        scan();
+        let data = vec![1u64; 8 * 1024 * 1024];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            std::hint::black_box(std::hint::black_box(&data).iter().sum::<u64>());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.request(AppPart::Memory as usize);
+        let (measured, period) = scan();
+        control.lock().unwrap().reset_period = true;
+        worker.request(AppPart::Cpu as usize);
+        let (baseline, cleared) = scan();
+        std::thread::sleep(Duration::from_millis(1500));
+        worker.request(AppPart::Memory as usize);
+        let (_, resumed) = scan();
+        // Wait for the worker to release its session before any assertion
+        // can unwind the test and exit the process.
+        drop(cache);
+        worker.request(AppPart::Memory as usize);
+        let (off, _) = scan();
+        let own = measured
+            .processes
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("own process");
+        let id = ProcessId {
+            pid: own.pid,
+            create_time: own.create_time,
+        };
+        println!(
+            "own LLC misses/s: {:?}, total: {:?}",
+            own.cache_misses_per_sec, period.processes[&id].misses
+        );
+        assert!(own.cache_misses_per_sec.is_some_and(|n| n > 0));
+        assert!(period.processes[&id].misses.is_some_and(|n| n > 0));
+        assert!(cleared.since > period.since);
+        assert_eq!(cleared.covered, Duration::ZERO);
+        assert!(cleared.processes.values().all(|p| p.misses.is_none()));
+        assert_eq!(
+            cleared.flat.private,
+            baseline
+                .processes
+                .iter()
+                .map(|p| p.usage.private_total())
+                .sum::<u64>()
+        );
+        assert!(resumed.covered > Duration::ZERO);
+        assert!(resumed.processes.values().any(|p| p.misses.is_some()));
+        assert!(off
+            .processes
+            .iter()
+            .all(|p| p.cache_misses_per_sec.is_none()));
+    }
 }

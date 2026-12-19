@@ -108,6 +108,8 @@ impl ApplicationsView {
         let (app, child) = self.identities(*self.rows.get(index)?)?;
         let parent = if self.page == Page::Memory {
             parent_id(&child, &self.memory.as_ref()?.attribution.processes)
+        } else if self.page == Page::Power && self.since_clear() {
+            parent_id(&child, &self.power_period.as_ref()?.cpu.processes)
         } else if self.since_clear() {
             parent_id(&child, &self.period_data.as_ref()?.cpu.processes)
         } else {
@@ -222,14 +224,18 @@ impl ApplicationsView {
                 data.apps.get(app)?.into(),
                 data.processes.get(process)?.into(),
             ))
-        } else if self.since_clear() {
+        } else if self.since_clear() && self.page != Page::Power {
             let data = &self.period_data.as_ref()?.cpu;
             Some((
                 data.apps.get(app)?.into(),
                 data.processes.get(process)?.into(),
             ))
         } else {
-            let data = self.cpu.as_ref()?;
+            let data = if self.page == Page::Power && self.since_clear() {
+                &self.power_period.as_ref()?.cpu
+            } else {
+                self.cpu.as_deref()?
+            };
             Some((
                 data.apps.get(app)?.into(),
                 data.processes.get(process)?.into(),

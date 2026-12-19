@@ -166,13 +166,6 @@ impl Page {
         }
     }
 
-    /// Shows use over time, so follows the Period choice: Memory shows a
-    /// state (the latest scan), Power Windows' latest estimate, which covers
-    /// the minute before it.
-    fn has_period(self) -> bool {
-        !matches!(self, Page::Memory | Page::Power)
-    }
-
     /// The pages this machine has: GPU and NPU only with the hardware.
     fn shown(present: Present) -> Vec<Page> {
         Page::ALL
@@ -303,13 +296,14 @@ sortable_columns! {
     GpuPinned,
     GpuVramOnly,
     Npu,
-    /// Power from Windows' energy estimate (W).
+    /// Windows' estimated power (W) or energy over the period (Wh).
     Power,
     /// GPU and NPU memory held in RAM (the Memory and NPU pages).
     DeviceMemory,
+    CacheMisses,
     /// NPU running time over a period.
     NpuTime,
-    /// Components of Windows' energy estimate (W).
+    /// Components of Windows' energy estimate (W or Wh).
     PowerCpu,
     PowerGpu,
     PowerDisplay,
@@ -693,11 +687,12 @@ struct Parts {
     npu: bool,
     /// Windows' energy estimate, shared out between processes (elevated).
     energy: bool,
+    power_period: bool,
 }
 
 impl Parts {
     /// Each part of the provider's data and whether it is among these.
-    fn each(self) -> [(AppPart, bool); 9] {
+    fn each(self) -> [(AppPart, bool); 10] {
         [
             (AppPart::Cpu, self.cpu),
             (AppPart::Period, self.period),
@@ -708,6 +703,7 @@ impl Parts {
             (AppPart::GpuMemory, self.gpu_memory),
             (AppPart::Npu, self.npu),
             (AppPart::Energy, self.energy),
+            (AppPart::PowerPeriod, self.power_period),
         ]
     }
 }
@@ -813,6 +809,7 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
             npu: present.npu && !since_clear,
             // A use over the last estimate, not over a period.
             energy: elevated && !since_clear,
+            power_period: false,
             period: since_clear,
         },
         Some(Page::Cpu) => Parts {
@@ -858,12 +855,11 @@ fn needs(shown: Option<Page>, period: Period, elevated: bool, present: Present) 
             period: since_clear,
             ..Parts::default()
         },
-        // The latest estimate whatever the period, shared out by the CPU
-        // sample's processes and processor time; unelevated there is nothing
-        // to share out.
+        // The period demand includes its own CPU and E3 readings.
         Some(Page::Power) => Parts {
-            cpu: elevated,
-            energy: elevated,
+            cpu: elevated && !since_clear,
+            energy: elevated && !since_clear,
+            power_period: elevated && since_clear,
             ..Parts::default()
         },
         None => Parts::default(),
@@ -886,9 +882,7 @@ struct PeriodView {
     npu: Option<NpuPeriod>,
 }
 
-/// What the Summary, CPU and Network pages' figures cover; one choice for all
-/// of them (Memory shows the latest scan: RAM in use is a state, not a use over
-/// time).
+/// One choice shared by the Applications pages that show use over time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
     /// Since the refresh before: rates and shares now.
@@ -915,6 +909,7 @@ struct ListState {
 
 pub struct ApplicationsView {
     memory: Option<MemoryData>,
+    memory_period: Option<Arc<rwpi_data::provider::apps::MemoryPeriod>>,
     cpu: Option<Arc<AppsCpu>>,
     /// Sockets and (elevated) traffic per process, grouped by `cpu` of its pass.
     network: Option<Arc<AppsNetwork>>,
@@ -926,6 +921,7 @@ pub struct ApplicationsView {
     npu: Option<Arc<AppsNpu>>,
     /// Windows' latest energy estimate, per process (elevated).
     energy: Option<Arc<AppsEnergy>>,
+    power_period: Option<Arc<rwpi_data::provider::apps::PowerPeriod>>,
     /// Optional hardware: the GPU and NPU pages and columns exist only with it.
     present: Present,
     /// Every GPU engine, in the order per-process GPU figures index them: its
@@ -952,6 +948,8 @@ pub struct ApplicationsView {
     processes: bool,
     show_type: bool,
     show_user: bool,
+    show_cache_misses: bool,
+    cache_demand: Option<Demand>,
     accounts: Arc<Accounts>,
     process_icons: Arc<ProcessIcons>,
     targets: Vec<Option<actions::Target>>,
@@ -974,7 +972,7 @@ pub struct ApplicationsView {
     /// The latest pass of `data` taken in.
     seen: u64,
     /// What the shown page needs, by `AppPart`, on the schedule from the settings.
-    demands: [Option<Demand>; 9],
+    demands: [Option<Demand>; rwpi_data::provider::apps::PARTS],
     schedule: Schedule,
     power: PowerSource,
     /// A refresh was asked for and its result has not arrived yet.
@@ -1093,12 +1091,14 @@ impl ApplicationsView {
         });
         Self {
             memory: None,
+            memory_period: None,
             cpu: None,
             network: None,
             disk: None,
             gpu: None,
             npu: None,
             energy: None,
+            power_period: None,
             present,
             gpu_engines,
             discrete_gpu,
@@ -1112,6 +1112,8 @@ impl ApplicationsView {
             processes: false,
             show_type: cx.global::<Settings>().type_column.is_on(),
             show_user: cx.global::<Settings>().user_column.is_on(),
+            show_cache_misses: cx.global::<Settings>().cache_misses.is_on(),
+            cache_demand: None,
             accounts: Default::default(),
             process_icons: Default::default(),
             targets: Vec::new(),
@@ -1185,6 +1187,8 @@ impl ApplicationsView {
         self.process_icons = data.process_icons.clone();
         if data.period_reset() > seen {
             self.period_data = None;
+            self.power_period = None;
+            self.memory_period = None;
         }
         if let Some(part) = data.cpu().filter(|p| p.seq > seen) {
             self.cpu = Some(part.value.clone());
@@ -1215,6 +1219,9 @@ impl ApplicationsView {
         if let Some(part) = data.apps_energy().filter(|p| p.seq > seen) {
             self.energy = Some(part.value.clone());
         }
+        if let Some(part) = data.power_period.as_ref().filter(|p| p.seq > seen) {
+            self.power_period = Some(part.value.clone());
+        }
         if let Some(part) = data.disk().filter(|p| p.seq > seen) {
             self.disk = Some(part.value.clone());
         }
@@ -1223,6 +1230,7 @@ impl ApplicationsView {
         }
         if let Some(part) = data.memory().filter(|p| p.seq > seen) {
             self.memory = Some(MemoryData::new(part.value.clone()));
+            self.memory_period = data.memory_period.clone();
         }
         self.seen = data.seq();
         self.refreshing = false;
@@ -1233,10 +1241,12 @@ impl ApplicationsView {
         let settings = cx.global::<Settings>();
         self.show_type = settings.type_column.is_on();
         self.show_user = settings.user_column.is_on();
+        self.show_cache_misses = settings.cache_misses.is_on();
         self.schedule = settings.applications_schedule(self.power);
         for demand in self.demands.iter().flatten() {
             demand.set_schedule(self.schedule);
         }
+        self.update_demands(cx);
     }
 
     /// Shows `page`, or with `None` hides the view.
@@ -1259,6 +1269,13 @@ impl ApplicationsView {
     fn update_demands(&mut self, cx: &App) {
         let data = self.data.read(cx);
         let parts = needs(self.shown, self.period, self.elevated, self.present);
+        let cache = self.shown == Some(Page::Memory) && self.show_cache_misses && self.elevated;
+        if cache != self.cache_demand.is_some() {
+            self.cache_demand = cache.then(|| data.demand(AppPart::Cache, Schedule::Manual));
+            // A manual refresh schedule may otherwise leave the profiler running
+            // indefinitely after a switch from Memory to another page.
+            data.request(AppPart::Cache);
+        }
         for (part, needed) in parts.each() {
             let demand = &mut self.demands[part as usize];
             if needed != demand.is_some() {
@@ -1277,8 +1294,7 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// Shows use since the last refresh or since the period started, on every page
-    /// but Memory.
+    /// Share the selection across all pages with a Period control.
     fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
         self.period = period;
         self.update_demands(cx);
@@ -1289,6 +1305,8 @@ impl ApplicationsView {
     /// reading, and the one after it gives the first figures.
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.period_data = None;
+        self.power_period = None;
+        self.memory_period = None;
         self.data.update(cx, |data, _| data.clear_period());
         cx.notify();
     }
@@ -1634,6 +1652,7 @@ impl ApplicationsView {
             ));
         let options = div()
             .flex_none()
+            .max_w_full()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1641,13 +1660,10 @@ impl ApplicationsView {
             .when(self.page == Page::Summary, |d| {
                 d.child(summary::controls(self, compact, cx))
             })
-            // One period for every page showing use over time.
-            .when(self.page.has_period(), |d| {
-                d.child(period::controls(self, cx))
-            })
             .when(self.page == Page::Memory, |d| {
                 d.children(memory::controls(self, compact, cx))
-            });
+            })
+            .child(period::controls(self, cx));
         div()
             .flex()
             .flex_wrap()
@@ -1666,7 +1682,8 @@ impl ApplicationsView {
             (Page::Summary, true) => summary_period::row(self, i, row, cx),
             (Page::Cpu, false) => cpu::row(self, i, row, cx),
             (Page::Cpu, true) => period::row(self, i, row, cx),
-            (Page::Memory, _) => memory::row(self, i, row, cx),
+            (Page::Memory, false) => memory::row(self, i, row, cx),
+            (Page::Memory, true) => memory::period::row(self, i, row, cx),
             (Page::Network, false) => network::row(self, i, row, cx),
             (Page::Network, true) => network_period::row(self, i, row, cx),
             (Page::Disk, false) => disk::row(self, i, row, cx),
@@ -1718,10 +1735,8 @@ impl ApplicationsView {
         cx.notify();
     }
 
-    /// The shown page shows use since the period started (every page with a
-    /// period follows the one Period choice).
     fn since_clear(&self) -> bool {
-        self.period == Period::SinceClear && self.page.has_period()
+        self.period == Period::SinceClear
     }
 
     /// The name and type stay visible as the page's figures and bar scroll.
@@ -2026,7 +2041,12 @@ impl Render for ApplicationsView {
             (Page::Cpu, true) => (period::status(self), period::columns(), true),
             (Page::Memory, _) => (
                 memory::status(self, cx),
-                memory::columns(self.mode, self.device_memory),
+                memory::columns(
+                    self.mode,
+                    self.device_memory,
+                    self.show_cache_misses,
+                    since_clear,
+                ),
                 true,
             ),
             (Page::Network, false) => (
@@ -2055,7 +2075,7 @@ impl Render for ApplicationsView {
             (Page::Npu, true) => (npu_period::status(self), npu_period::columns(), false),
             (Page::Power, _) => (
                 energy::status(self, cx),
-                energy::columns(self.present.npu),
+                energy::columns(self.present.npu, since_clear),
                 true,
             ),
         };
@@ -2072,7 +2092,8 @@ impl Render for ApplicationsView {
             (Page::Summary, true) => summary_period::rows(self),
             (Page::Cpu, false) => cpu::rows(self),
             (Page::Cpu, true) => period::rows(self),
-            (Page::Memory, _) => memory::rows(self),
+            (Page::Memory, false) => memory::rows(self),
+            (Page::Memory, true) => memory::period::rows(self),
             (Page::Network, false) => network::rows(self),
             (Page::Network, true) => network_period::rows(self),
             (Page::Disk, false) => disk::rows(self),
@@ -2094,6 +2115,7 @@ impl Render for ApplicationsView {
                 frame.child(notice_body(
                     muted(match (self.page, since_clear) {
                         (Page::Memory, _) => tr::scanning_working_sets(),
+                        (Page::Power, true) => tr::waiting_for_windows_energy_estimate(),
                         (_, true) => tr::measuring_use_since_the_start(),
                         (Page::Network, false) => tr::listing_connections(),
                         (Page::Summary | Page::Cpu | Page::Disk, false) => {
@@ -2147,7 +2169,8 @@ impl Render for ApplicationsView {
                 (Page::Summary, true) => summary_period::detail(self, &key, cx),
                 (Page::Cpu, false) => cpu::detail(self, &key, cx),
                 (Page::Cpu, true) => period::detail(self, &key, cx),
-                (Page::Memory, _) => memory::detail(self, &key, cx),
+                (Page::Memory, false) => memory::detail(self, &key, cx),
+                (Page::Memory, true) => memory::period::detail(self, &key, cx),
                 (Page::Network, false) => network::detail(self, &key),
                 (Page::Network, true) => network_period::detail(self, &key),
                 (Page::Disk, false) => disk::detail(self, &key),
@@ -3378,7 +3401,7 @@ mod tests {
     }
 
     #[test]
-    fn the_power_page_takes_the_latest_estimate_whatever_the_period() {
+    fn power_requests_only_the_selected_energy_readings() {
         let none = Present {
             gpu: false,
             npu: false,
@@ -3391,14 +3414,20 @@ mod tests {
             ..Parts::default()
         };
         for period in [Period::LastRefresh, Period::SinceClear] {
-            assert_eq!(needs(Some(Page::Power), period, true, none), elevated);
+            let expected = match period {
+                Period::LastRefresh => elevated,
+                Period::SinceClear => Parts {
+                    power_period: true,
+                    ..Parts::default()
+                },
+            };
+            assert_eq!(needs(Some(Page::Power), period, true, none), expected);
             // Unelevated there is no estimate to share out.
             assert_eq!(
                 needs(Some(Page::Power), period, false, none),
                 Parts::default()
             );
         }
-        assert!(!Page::Power.has_period() && !Page::Memory.has_period());
         assert!(Page::shown(none).contains(&Page::Power));
     }
 
@@ -3426,6 +3455,7 @@ mod tests {
             gpu_memory: false,
             npu: false,
             energy: false,
+            power_period: false,
         };
         let last = Period::LastRefresh;
         let since = Period::SinceClear;

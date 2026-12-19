@@ -120,7 +120,9 @@ mod imp {
                 .get_or_insert_with(|| privileged.elevated());
             if !self.events && want {
                 self.events = or_log(
-                    privileged.set_trace(Trace::Processes, true),
+                    privileged
+                        .set_trace(Trace::Processes, true)
+                        .map(|s| s.counting()),
                     "process trace",
                     false,
                 );
@@ -350,7 +352,9 @@ mod imp {
         pub(crate) fn stop_events(&mut self, privileged: &mut dyn Privileged) {
             if self.events {
                 or_log(
-                    privileged.set_trace(Trace::Processes, false),
+                    privileged
+                        .set_trace(Trace::Processes, false)
+                        .map(|s| s.counting()),
                     "process trace",
                     false,
                 );

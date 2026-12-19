@@ -90,7 +90,7 @@ crates/
     examples/remote_cost.rs       measurement: every source read directly against transferred (postcard + pipe, the service's rkyv + shared memory)
     examples/scan_qos.rs          experiment: the memory scan with the process's QoS left to Windows, high or Eco
     examples/scan_warmth.rs       experiment: how much a scan gains from the previous one, by the time since it
-    examples/pmc_cache_misses.rs  experiment (elevated): LLC misses per thread/process from PMCs on context switches
+    examples/pmc_cache_misses.rs  experiment: pin workloads by core type, compare cache counters (elevated) and DRAM power
     examples/gpu_trace_probe.rs   experiment (elevated): what the graphics kernel's event provider reports about GPU memory
     examples/kernel_memory_probe.rs  experiment: pool tags and their owners, big pool, and (elevated) the physical page database
     tests/freed_if_closed.rs      end to end: "freed if closed" of helper process trees with known memory
@@ -254,10 +254,10 @@ catalog. Check long headings, tooltips and controls in the app too.
   pages are the same tabs, drawn by `RootView` above the page
   (`RootView::active_page`, `Screen::page_label`); the System view's Kernel &
   drivers box links to Pools and Drivers (`OpenPools`, `OpenDrivers`). Summary, CPU,
-  Network, Disk, GPU and NPU share one "Period" switch (Last refresh / Since clear, with Clear), in the same
-  place on each; Memory has none (RAM in use is a state, not a use over time, so
-  Summary's RAM column is the latest scan in both), nor has Power (Windows'
-  latest estimate, which covers the minute before it; `Page::has_period`). Summary's "Values" switch
+  Memory, Network, Disk, GPU, NPU and Power share one "Period" switch (Last refresh /
+  Since clear, with Clear). Memory shows observed maxima over the period.
+  Summary's RAM column always uses the latest scan. Power shows estimated
+  energy in Wh over the period. Summary's "Values" switch
   shows amounts exactly (RAM in bytes, CPU in cores: processor time per second,
   the unit in the column header) or as percentages (of the RAM Windows can use,
   `system::usable_memory`, and of all logical processors). No application is
@@ -1121,7 +1121,7 @@ The trace classifies each event before grouping by PID. Either endpoint
 in `127.0.0.0/8` or `::1` counts as loopback, including IPv4-mapped IPv6
 addresses. This works for mixed traffic and sockets closed before refresh.
 The service sends inclusive counters and their loopback subsets (`Traffic`,
-protocol 14). The UI computes external throughput from the difference in
+since protocol 14). The UI computes external throughput from the difference in
 bytes before rounding. Since clear uses the same subtraction on accumulated
 bytes. Both pages count connections to other addresses, including the
 machine's own LAN address, as external traffic. Adapter counters are
@@ -1664,7 +1664,7 @@ programs that had exited (compilers of a build, 2.4 W). Tested:
 `app_energy::tests` (every kind of name, sharing by processor time,
 components kept per process).
 
-**Applications › Power** (`views/applications/energy.rs`) lists the
+**Applications › Power** (`views/applications/energy.rs`) on Last refresh lists the
 applications of the CPU sample with the latest estimate's power by component:
 CPU, GPU, display, disk, network, NPU (only with an NPU) and other (mobile
 broadband, losses, other), a bar of them, and in the detail panel the share
@@ -1672,12 +1672,28 @@ of the whole estimate and the processes. A record shared between processes
 is shared component by component, by processor time as above. It demands the
 CPU sample and `AppPart::Energy` at the Applications refresh, elevated (or
 through the service) only; unelevated the page says what it needs, with the
-restart link. No "Since clear": each estimate covers only the minute before
-it. Seen on the development machine: the editor in front carried the
+restart link. Seen on the development machine: the editor in front carried the
 display (~0.7–0.8 W); right after a build, most of the estimate (6–8 W of
 9–11 W) was `rustc.exe`, which had exited, so it is in the footer's "of no
-running process", not in a row. Tested: `energy::tests` (columns, sorting),
-`applications::tests::the_power_page_takes_the_latest_estimate_whatever_the_period`.
+running process". Tests include `energy::tests` and
+`applications::tests::power_requests_only_the_selected_energy_readings`.
+
+**Power since Clear** uses `AppPart::PowerPeriod` to request E3 and the
+period's CPU process list, including exits, without requesting the other
+pages' disk and network traces. Each UI accumulates every cycle it receives
+from the shared energy collector, including batches on a manual refresh.
+Changing the Period choice keeps these totals. A CPU refresh may change the
+latest estimate's split among processes but cannot redistribute past Wh.
+
+Protocol 17 carries the ETW completion timestamp of each `EnergyCycle` in
+FILETIME units, including the service's most recent cycle on reconnect.
+`EnergyPeriod` clips each interval to the time after Clear or the last
+accepted end, whichever is later. It multiplies each component's watts by
+the covered hours, assuming constant power within a partial cycle. This
+ignores replays, overlap and gaps. A process created after an estimate
+cannot receive a share. The footer shows actual coverage and unmatched
+energy. The elevated `power_period_counts_windows_energy_and_clears`
+test checks the sum against a real Windows estimate and resets the period.
 
 Rates are computed between readings as for the other charts: over a fresh
 200 ms span the first time or after more than 30 s.
@@ -1826,10 +1842,102 @@ mapping it):
   (the view demands `AppPart::Memory` only then), on the schedule from Settings (see "Refresh and
   battery").
 
+#### Memory since Clear
+
+The UI worker updates `provider::apps::MemoryPeriod` from each completed
+Memory or Summary scan after adding device memory. Both period choices use
+the same demand and schedule. Clear starts a new period and immediately
+scans if Memory is demanded, including on manual refresh. Otherwise the
+next demand obtains a fresh baseline. No scans run just to maintain peaks.
+
+The latest scan supplies the rows and process counts. Each application key
+retains its own peaks until Clear, including contributions from helpers
+that have since exited. Process peaks follow PID and creation time and are
+dropped when the process leaves the scan. Freed, Private, Shared, Total,
+device RAM and Private commit each keep their own observed maximum.
+Shared and Total track fair and full charging separately. The composition
+bars and breakdowns use the scan at peak Total for the selected mode.
+
+The grouped and flat totals each track simultaneous sums across a scan.
+Summing separate row maxima could overstate RAM use. A filter selecting
+several entries has no recorded simultaneous peak, so its RAM totals show
+dashes. LLC counts are additive and follow the displayed top-level rows.
+The footer reports the period and actual counter coverage.
+
+#### Cache misses on Applications and Processes
+
+Settings › Applications › Table › LLC misses/s is off by default. While
+Memory is visible, the option holds a separate `AppPart::Cache` demand.
+Changing it wakes the worker even on manual refresh. Leaving Memory, hiding
+the view or disabling the option releases the subscription. Summary and
+the background trace setting never request it.
+
+The UI or service opens one `LLCMisses` counter through `Trace::Cache`.
+Protocol 16 introduced the subscription status and startup diagnostics,
+the `CacheMisses` call and reply, and a process rate field on the memory
+scan. The service shares the trace through
+`Fan` and returns raw counts per client. The worker computes rates over
+the elapsed time between readings, skipping intervals shorter than 200 ms.
+Queued events can arrive after a refresh. If the earliest observed switch
+predates the scanned process, the PID may have been recycled and the rate
+is discarded. Missing observations show a dash. Application and filtered
+totals sum observed rates once per process, including measured zeros.
+
+Since clear accumulates raw counts before rounding rates. Starting the
+cache subscription again on Clear sets a fresh timestamp boundary in
+`Fan::begin`. This excludes pre-clear events delivered late while leaving
+the recorder and other clients' pending counts intact. Neither changing
+Period nor clearing enables a disabled profiler.
+
+Before configuring either the Memory trace or the experiment, RWPI queries
+[`TracePmcSessionInformation`](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class)
+for existing ETW counter sessions. Any result or a failed query (including
+on older Windows builds without this API) stops setup. RWPI releases only
+the session it just started, if any. On a busy result, `TraceUse` retries
+on each Memory refresh, checking availability before opening a logger.
+Other errors wait until Memory is reopened or the option is re-enabled.
+The check cannot reserve priority for a profiler that starts later,
+cover every driver, or prevent simultaneous starts.
+
+The Memory warning matches counter logger IDs to session names with
+[`QueryAllTracesW`](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-queryalltracesw).
+These properties do not identify the process that started an arbitrary
+recording. Only a complete `RWPI-Cache-<pid>-<creation time>-<n>` name
+provides a candidate. The process link requires the same PID and creation
+time in the current scan and a recognized RWPI executable name. It opens
+the process details. A missing name or an exited controller leaves the
+session listed without a link. The elevated `cache_warning_retries_through_service`
+test checks both the warning over the pipe and recovery after release.
+
+The elevated `competing_profilers` test uses two independent ETW system
+loggers. On the i5-13600KF, RWPI deferred to a running recorder of either
+`LLCMisses` or `InstructionRetired`. With RWPI running first, either single
+counter still worked. The same set of six sources (IDs 26, 28, 30, 31, 25,
+27) worked before and after RWPI's recording but failed with
+`ERROR_BUSY` during it. This is why the column remains opt-in. Reproduce
+with no other counter recordings in progress from an administrator shell.
+
+```powershell
+cargo test --release -p rwpi-data --lib competing_profilers -- --ignored --nocapture
+```
+
 #### Cache-miss experiment
 
-The standalone experiment in `crates/rwpi-data/examples/pmc_cache_misses.rs`
-uses an elevated ETW session to count cache misses by thread and process.
+The standalone experiment shares the Memory page's ETW collector
+(`collectors/etw/imp/pmc.rs`). Run the baseline first, then the comparison
+as administrator with the Memory page closed.
+
+```powershell
+cargo run --release -p rwpi-data --example pmc_cache_misses -- --baseline
+cargo run --release -p rwpi-data --example pmc_cache_misses
+```
+
+The comparison records `LLCMisses` and `CacheMisses` together when available.
+Each pinned workload repeats for at least 500 ms to span power meter updates.
+The experiment reports consumer thread CPU time separately from the workloads.
+That excludes the cost of kernel event production. The ratios compare counts
+to lines touched by the program. An independent memory controller reading
+would be needed to validate DRAM traffic.
 The Windows memory counters report page faults and paging. The memory
 controller measures DRAM traffic across the whole system.
 
@@ -1840,7 +1948,36 @@ with `TraceQueryInformation(TraceProfileSourceListInfo)` and configures
 them with `TracePmcCounterListInfo`. Each switch carries the processor's
 counter values in `EVENT_HEADER_EXT_TYPE_PMC_COUNTERS`. The difference
 from the previous switch on that processor belongs to the outgoing
-thread (`OldThreadId`). Thread events map threads to processes.
+thread (`OldThreadId`). A process snapshot seeds the thread map and thread
+events update it. Missing or incomplete counter data breaks the chain on
+that CPU. Counter resets and mismatches between the previous incoming and
+current outgoing thread also discard that interval.
+
+On a Core i5-13600KF (Windows build 26300), a 10.87 s release run recorded
+500,111 usable intervals from 500,516 switches, with no resets or reported
+event or buffer losses. The two-counter consumer used 4.31 ms of CPU time
+per second. The sources gave the same top 15 processes in the same order,
+and agreed to three decimals on these misses per line touched.
+
+| Workload | P-core | E-core |
+|---|---:|---:|
+| Sequential read | 0.959 | 1.015 |
+| Sequential stores | 0.887 | 1.039 |
+| `memset` | 0.939 | 1.020 |
+| Random pointer chase | 1.193 | 1.062 |
+
+Both counters separated the L1 control (under 0.12 million misses/s) from
+random accesses (8–11 million/s) and sequential workloads (124–255 million/s).
+Normalizing to sequential reads on each core class still gave 1.244 and
+1.046 for random accesses. Agreement between counters on one PC does not
+establish a reliable ranking by DRAM bandwidth across machines. The DRAM
+rail read zero throughout both runs. Intel PCM and AMD hardware were
+unavailable. Windows listed neither `MEM_LOAD_RETIRED.L3_MISS` nor
+`OFFCORE_REQUESTS.DEMAND_RFO`. Windows supports
+[custom profile sources](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/recording-pmu-events).
+The experiment's `--custom` option compares these two events if registered.
+It never changes Windows profile source registrations. A request for
+ownership alone cannot establish bytes written to DRAM.
 
 On a Core Ultra 7 268V with virtualization-based security enabled, 94% of
 switches carried counters. No counters went backwards and no events were
@@ -1863,8 +2000,8 @@ traffic for background work that runs mostly on E-cores. `LLCMisses`
 counts a read for ownership on a store miss the same way as a load miss.
 Only the memory controller sees a later write to DRAM on eviction.
 
-The experiment recorded about 18,000 context switches per second with
-four counters per event. Only one configuration can be active system-wide,
+That earlier experiment recorded about 18,000 context switches per second
+with four counters per event. Hardware counters are a shared resource,
 so this can conflict with VTune, WPR and some security software. Interrupts
 and DPCs count towards the thread they interrupt.
 
@@ -2081,12 +2218,12 @@ at once, a 200 ms loop.
 
 #### CPU use over a period
 
-The "Period" switch, one choice shared by Summary, CPU and Network
+The "Period" switch, shared across all Applications pages
 (`views/applications/period.rs`: controls and status lines), shows either the
 last refresh (rates, threads, sockets) or use since the period started ("Since
 clear"; Summary `summary_period.rs`, Network `network_period.rs`, CPU
 `period.rs`): when the app started, or when the user last clicked Clear, which
-restarts CPU and network together. Network traffic over the period is described
+restarts the shared period. Network traffic over the period is described
 under "Network data sources". The process list's
 counters are running totals, so a period is just the difference between its
 first reading and the latest one: no sampling in between. The view takes one CPU
@@ -2140,9 +2277,10 @@ readings would never be seen. Windows does not add a child's time to its parent.
   not split into kernel and user mode (`CpuUse::estimated`, grey in the bars), and
   is charged through the start event's parent to the parent's application.
   Events are decoded with TDH by property name, so every event version reads the
-  same. Sessions are named `RWPI-Processes-<pid>-<creation time>-<n>`; at start,
-  sessions of ours whose process is gone are stopped (sessions outlive a crashed
-  process; Windows allows 64). An exit event may arrive a sample late; such a
+  same. Sessions are named `RWPI-Processes-<pid>-<creation time>-<n>`. At start,
+  ordinary collectors clean up sessions of known RWPI providers whose owner
+  is confirmed gone. This excludes system loggers and cache profiling sessions,
+  even if the controller crashed. An exit event may arrive a sample late. Such a
   process waits up to 3 s for it.
 - **What is left.** `SystemCpu::unattributed` is busy time minus interrupts, DPCs
   and every process's share: unelevated mostly processes that started and exited
@@ -2294,7 +2432,7 @@ transfer always comes on top of the reading, see the measurements below).
 
 - **`Privileged`** (`collectors/privileged.rs`) is the boundary: open process
   handles and read how processes ended through them (`ExitTracker`); start and
-  stop the process, network and disk traces and take what they counted since the
+  stop the process, network, cache and disk traces and take what they counted since the
   last call; take a GPU allocation snapshot; describe threads (names, start
   modules, drivers); read process accounts and command lines; scan every process's memory and
   attribute it. `Host` implements it in a process; each `HostClient` has its own

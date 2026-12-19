@@ -567,13 +567,14 @@ impl EnergyRecord {
     rkyv::Deserialize,
 )]
 pub struct EnergyCycle {
+    /// FILETIME when Windows reported the cycle. Preserved on service replay.
+    pub ended_at: u64,
     /// The interval the records cover (milliseconds).
     pub duration_ms: u64,
     pub records: Vec<EnergyRecord>,
 }
 
-/// E3's energy by component, as average power (W): of every application, or
-/// of one.
+/// E3 components in a common unit, W for a cycle or Wh for a period.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnergyComponents {
     pub cpu: f64,
@@ -927,6 +928,7 @@ mod tests {
         };
         // From a recorded cycle: the package rail, 331,540 mJ over 42,669 ms.
         let cycle = EnergyCycle {
+            ended_at: 0,
             duration_ms: 42_669,
             records: vec![
                 record("EMI_RAPL_Package0_PKG", 0, 0, 331_540),

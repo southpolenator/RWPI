@@ -25,24 +25,24 @@ use crate::model::apps::ProcessInfo;
 use crate::model::power::{EnergyComponents, EnergyCycle};
 use crate::model::process_map::ProcessId;
 
-/// Each process's share of an energy estimate, as average power over the
-/// interval the estimate covers.
+/// Each process's share of the estimate, in W for the latest cycle or Wh
+/// for a period. All amounts in one instance have the same unit.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppsEnergy {
-    /// Power by component per process instance; processes the estimate does
+    /// Amount by component per process instance; processes the estimate does
     /// not name are missing.
     pub processes: HashMap<ProcessId, EnergyComponents>,
-    /// Watts of the applications no process is known for (exited since, or
+    /// Share of the applications no process is known for (exited since, or
     /// interrupts).
     pub unmatched: f64,
-    /// Watts of every application in the estimate.
+    /// Every application in the estimate.
     pub total: f64,
     /// The interval the estimate covers (milliseconds).
     pub duration_ms: u64,
 }
 
 impl AppsEnergy {
-    /// The power of `processes` together by component; `None` when the
+    /// The sum for `processes` by component; `None` when the
     /// estimate names none of them.
     pub fn components_of(
         &self,
@@ -58,10 +58,48 @@ impl AppsEnergy {
             })
     }
 
-    /// The power of `processes` together; `None` when the estimate names none
+    /// The sum for `processes`; `None` when the estimate names none
     /// of them.
     pub fn of(&self, processes: impl IntoIterator<Item = ProcessId>) -> Option<f64> {
         self.components_of(processes).map(|c| c.total())
+    }
+}
+
+/// Integrate each estimate once, even across delayed batches and service
+/// reconnects. Gaps between observed cycles contribute no energy.
+pub(crate) struct EnergyPeriod {
+    through: u64,
+    pub wh: std::sync::Arc<AppsEnergy>,
+}
+
+impl EnergyPeriod {
+    pub(crate) fn new(since: u64) -> Self {
+        Self {
+            through: since,
+            wh: Default::default(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, ended_at: u64, watts: &AppsEnergy) {
+        // Assume constant power within the part of a cycle after Clear.
+        let ms = watts
+            .duration_ms
+            .min(ended_at.saturating_sub(self.through) / 10_000);
+        if ms == 0 {
+            return;
+        }
+        self.through = ended_at;
+        let hours = ms as f64 / 3_600_000.;
+        let wh = std::sync::Arc::make_mut(&mut self.wh);
+        wh.duration_ms += ms;
+        wh.total += watts.total * hours;
+        wh.unmatched += watts.unmatched * hours;
+        for (&id, components) in &watts.processes {
+            wh.processes
+                .entry(id)
+                .or_default()
+                .add_share(components, hours);
+        }
     }
 }
 
@@ -125,6 +163,9 @@ pub fn split_energy(
     let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, p) in processes.iter().enumerate() {
+        if cycle.ended_at != 0 && p.info.create_time > cycle.ended_at {
+            continue;
+        }
         match &p.info.path {
             Some(path) => by_path.entry(lower(path)).or_default().push(i),
             None => by_name.entry(lower(&p.info.name)).or_default().push(i),
@@ -259,6 +300,67 @@ mod tests {
     }
 
     #[test]
+    fn period_counts_only_new_time_and_preserves_each_components_energy() {
+        let id = ProcessId {
+            pid: 4,
+            create_time: 1,
+        };
+        let mut period = EnergyPeriod::new(10_000 * 30_000);
+        let sample = AppsEnergy {
+            duration_ms: 60_000,
+            total: 12.,
+            unmatched: 3.,
+            processes: HashMap::from([(
+                id,
+                EnergyComponents {
+                    cpu: 6.,
+                    display: 2.,
+                    other: 1.,
+                    ..Default::default()
+                },
+            )]),
+        };
+        period.record(10_000 * 15_000, &sample);
+        assert_eq!(period.wh.duration_ms, 0);
+        period.record(10_000 * 60_000, &sample);
+        assert_eq!(period.wh.duration_ms, 30_000);
+        let first = period.wh.clone();
+        period.record(10_000 * 60_000, &sample);
+        period.record(10_000 * 90_000, &sample);
+        period.record(10_000 * 240_000, &sample);
+        assert_eq!(first.duration_ms, 30_000);
+        assert_eq!(period.wh.duration_ms, 120_000);
+        assert!((period.wh.total - 0.4).abs() < 1e-9);
+        assert!((period.wh.unmatched - 0.1).abs() < 1e-9);
+        let c = period.wh.processes[&id];
+        assert!((c.cpu - 0.2).abs() < 1e-9);
+        assert!((c.display - 2. / 30.).abs() < 1e-9);
+        assert!((c.rest() - 1. / 30.).abs() < 1e-9);
+        assert_eq!(
+            period.wh.of([ProcessId {
+                create_time: 2,
+                ..id
+            }]),
+            None
+        );
+    }
+
+    #[test]
+    fn replayed_estimate_cannot_be_charged_to_a_new_process() {
+        let old = info(5, "a.exe", Some(r"C:\a.exe"));
+        let new = info(15, "a.exe", Some(r"C:\a.exe"));
+        let processes = [&old, &new].map(|info| EnergyProcess { info, weight: 1. });
+        let cycle = EnergyCycle {
+            ended_at: 10,
+            duration_ms: 1000,
+            records: vec![record(r"\Device\HarddiskVolume3\a.exe", 1000)],
+        };
+        let split = split_energy(&cycle, &processes, to_dos);
+        assert_eq!(split.of([ProcessId::of(&old)]), Some(1.));
+        assert_eq!(split.of([ProcessId::of(&new)]), None);
+    }
+
+    #[test]
     fn reads_the_kinds_of_names() {
         assert_eq!(
             named(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe [LocalService] [bthserv]"),
@@ -330,6 +432,7 @@ mod tests {
         .map(|(info, weight)| EnergyProcess { info, weight })
         .collect();
         let cycle = EnergyCycle {
+            ended_at: 0,
             duration_ms: 1000,
             records: vec![
                 record(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe [LocalService] [bthserv]", 100),
@@ -397,6 +500,7 @@ mod tests {
             },
         ];
         let cycle = EnergyCycle {
+            ended_at: 0,
             duration_ms: 1000,
             records: vec![record(r"\Device\HarddiskVolume3\a.exe", 1000)],
         };
@@ -420,6 +524,7 @@ mod tests {
             },
         ];
         let cycle = EnergyCycle {
+            ended_at: 0,
             duration_ms: 2000,
             records: vec![EnergyRecord {
                 app: r"\Device\HarddiskVolume3\a.exe".into(),

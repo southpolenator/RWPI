@@ -1,4 +1,4 @@
-//! The period ("since clear") shared by the Summary, CPU and Network pages: its
+//! The period ("since clear") shared by the Applications pages: its
 //! controls and status lines, and the CPU page's table over it, CPU use added up
 //! per application since the user cleared, including processes that started and
 //! exited in between.

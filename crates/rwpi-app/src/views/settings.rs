@@ -148,6 +148,7 @@ impl Group {
             Group::Table => {
                 s.type_column = d.type_column;
                 s.user_column = d.user_column;
+                s.cache_misses = d.cache_misses;
                 s.totals = d.totals;
                 s.shading = d.shading;
                 s.uncertainty_marks = d.uncertainty_marks;
@@ -853,6 +854,18 @@ impl SettingsDialog {
                         cx,
                         move |this: &mut Self, on, cx| {
                             this.update(cx, |s| s.user_column = on_off(on))
+                        },
+                    ),
+                ))
+                .child(row(
+                    tr::cache_misses(),
+                    Some(tr::cache_misses_tip()),
+                    choice::switch(
+                        "applications-cache-misses",
+                        settings.cache_misses.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| {
+                            this.update(cx, |s| s.cache_misses = on_off(on))
                         },
                     ),
                 ))
@@ -1721,6 +1734,7 @@ mod tests {
             processes_tab: Switch::On,
             type_column: Switch::Off,
             user_column: Switch::Off,
+            cache_misses: Switch::On,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: None,

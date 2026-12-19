@@ -45,6 +45,7 @@ const THEME_KEY: &str = "theme";
 const PROCESSES_TAB_KEY: &str = "processes_tab";
 const TYPE_COLUMN_KEY: &str = "applications_type_column";
 const USER_COLUMN_KEY: &str = "applications_user_column";
+const CACHE_MISSES_KEY: &str = "applications_cache_misses";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
 const DETAIL_KEY: &str = "applications_detail_percent";
@@ -554,6 +555,7 @@ pub struct Settings {
     /// Show the Type column in Applications and Processes.
     pub type_column: Switch,
     pub user_column: Switch,
+    pub cache_misses: Switch,
     /// Frozen totals row on every Applications and Processes page.
     pub totals: Switch,
     /// Show Processes on the toolbar instead of inside Applications.
@@ -597,6 +599,7 @@ impl Default for Settings {
             processes_tab: Switch::Off,
             type_column: Switch::On,
             user_column: Switch::On,
+            cache_misses: Switch::Off,
             totals: Switch::Off,
             shading: Switch::On,
             detail_share: None,
@@ -687,6 +690,7 @@ impl Settings {
                 (PROCESSES_TAB_KEY, _) => parse_into(&mut settings.processes_tab, value),
                 (TYPE_COLUMN_KEY, _) => parse_into(&mut settings.type_column, value),
                 (USER_COLUMN_KEY, _) => parse_into(&mut settings.user_column, value),
+                (CACHE_MISSES_KEY, _) => parse_into(&mut settings.cache_misses, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
                 (DETAIL_KEY, Some(percent)) if percent > 0. && percent < 100. => {
@@ -731,6 +735,7 @@ impl Settings {
              {PROCESSES_TAB_KEY} = {}\n\
              {TYPE_COLUMN_KEY} = {}\n\
              {USER_COLUMN_KEY} = {}\n\
+             {CACHE_MISSES_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
              {SHADING_KEY} = {}\n\
              {DETAIL_KEY} = {}\n",
@@ -765,6 +770,7 @@ impl Settings {
             self.processes_tab.key(),
             self.type_column.key(),
             self.user_column.key(),
+            self.cache_misses.key(),
             self.totals.key(),
             self.shading.key(),
             self.detail_share
@@ -825,6 +831,7 @@ mod tests {
             processes_tab: Switch::On,
             type_column: Switch::Off,
             user_column: Switch::Off,
+            cache_misses: Switch::On,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: Some(0.375),

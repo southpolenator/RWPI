@@ -259,6 +259,7 @@ fn answer(
         Call::ProcessEvents => Answer::Events(privileged.process_events()?),
         Call::NetworkTraffic => Answer::Traffic(privileged.network_traffic()?),
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
+        Call::CacheMisses => Answer::CacheMisses(privileged.cache_misses()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
         Call::KernelMemory => {
