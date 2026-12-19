@@ -138,7 +138,7 @@ fn capitalize(s: &str) -> String {
 /// Splits a command line into arguments the way `CommandLineToArgvW` does for the
 /// cases that occur here: whitespace separates, double quotes group (and are
 /// dropped), `\"` is a literal quote.
-fn split_args(command_line: &str) -> Vec<String> {
+pub(crate) fn split_args(command_line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_arg = false;

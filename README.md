@@ -73,9 +73,12 @@ name, or enter a complete PID. Click a column to sort or a process to see its
 details, including the parent PID. On CPU, choose **Last refresh** to inspect
 its busiest threads.
 
-In both **Applications** and **Processes**, the first column shows the name
-with the application's EXE icon. RWPI shows the category icon while the EXE
-icon loads in the background or if it is unavailable. The next column,
+Application rows show the application's EXE icon. Process rows, including
+expanded children, use the process's own icon. RWPI tries the hosted DLL
+when it can identify one, then the process EXE, then the application icon.
+The details panel shows a larger version. RWPI chooses an embedded icon
+size for each location based on the monitor's scaling. The category icon
+appears while icons load or if none is available. The next column,
 **Type**, shows the category icon. Hover over it to see the category or
 click the heading to sort by type. Both columns stay visible as you scroll
 sideways.
@@ -114,11 +117,52 @@ Type column**. The icon beside the name stays visible. If you were sorting by
 type, the list switches to name order until you show the column again or
 choose another sort.
 
+The sortable **User** column shows the Windows account running each process.
+Local usernames appear without the computer name. Domain users keep their
+domain. An application can list several accounts. Hover for the full list,
+or hide the column under **Settings › Applications › Table › User column**.
+
+**Unknown** means RWPI could not read the account. Some processes restrict
+access or exit before RWPI can check them. The optional RWPI service can
+read more accounts, including SYSTEM, LOCAL SERVICE and NETWORK SERVICE.
+If you have an older service, update it under **Settings › Service**.
+
+With the Applications or Processes table focused, use these shortcuts.
+
+| Key | Action |
+| --- | --- |
+| **↑** / **↓** | Move the highlight one row. |
+| **←** / **→** | Collapse or expand the highlighted application. On a child, **←** collapses the group and highlights its application. |
+| **Page Up** / **Page Down** | Move one page. |
+| **Home** / **End** | Jump to the first or last row. |
+| **1**–**9**, **0** | Sort by the first through tenth visible columns. Press again to reverse the order. |
+| **Enter** | Toggle details for the highlighted row in the current table. |
+| **P** | Open the application's main process in Processes. On an expanded child, open that process. |
+| **A** | Open the highlighted process's application in Applications. |
+| **Delete** | Open the End task confirmation for the highlighted row. |
+
+You can also right-click a row and choose **End task**. Check the name and
+PID or process count. **End task** has focus when the dialog opens.
+Press **Enter** to confirm or **Escape** to cancel. Ending an
+application forcibly ends all its running processes from that sample.
+Choosing a single process, including an expanded child, ends only that
+instance. Unsaved work may be lost.
+
+A **shield** beside the name means ending the task requires administrator
+rights. Only your own unelevated processes qualify without elevation.
+Unknown ownership or elevation also requires administrator approval. RWPI
+asks through Windows once for the whole selection, even when the monitoring
+service is installed. Windows may still deny access to protected processes.
+RWPI disables End task for itself, known critical processes and exited rows.
+
 Right-click a process for **Go to Application** and **Go to parent process**.
 The parent action is available when the current sample or period includes the
 parent that started the process.
 
-In **Applications**, expand a group and click a child to open it in **Processes**.
+In **Applications**, click the chevron beside any application to show its
+processes, even if it has only one. Click an indented process to see its
+details on the right. Click its double chevron or press **P** with the process
+highlighted to select it in **Processes**.
 Click the application name in the process details to go back. A direct jump
 clears filters in the destination if they hide the requested row.
 
@@ -126,8 +170,10 @@ To put **Processes** on the main toolbar, open **Settings › Applications › N
 and choose **Separate toolbar tab**. With short labels, the tabs read **Apps**
 and **Procs**. Choose **Inside Applications** to move Processes back.
 The change takes effect immediately. Both layouts share the resource page,
-refresh schedule and period. Each list remembers its own filters, sorting and
-selection while RWPI is open.
+refresh schedule and period. RWPI saves the sort column and direction for each
+resource page separately in **Applications** and **Processes** when you close
+the window. If a column is unavailable, RWPI keeps your choice for when it
+returns. Filters and row selections last only while RWPI is open.
 
 ### Choose a language
 
@@ -245,7 +291,7 @@ Settings › Service › Install installs the RWPI service (one UAC prompt): it 
 `rwpi-service.exe` from next to `rwpi.exe` to `%ProgramFiles%\RWPI` and starts it
 with Windows. From then on the UI finds it at startup, shows "Service" (green)
 instead of "Administrator" in the toolbar, and gets what needs administrator
-rights from it (memory of every process, network and disk use per process,
+rights from it (process accounts, memory of every process, network and disk use per process,
 short-lived processes, GPU memory split). Without the service, or if it stops,
 the UI does that itself, as far as its own rights allow. After rebuilding (build both
 `rwpi-app` and `rwpi-service`), RWPI notices at startup that the installed service

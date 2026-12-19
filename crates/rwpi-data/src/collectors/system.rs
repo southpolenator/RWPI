@@ -103,6 +103,8 @@ pub fn local_date_time(filetime: u64) -> Option<LocalDateTime> {
 }
 
 use crate::model::system::{LocalDateTime, RestartReason, SystemInfo};
+#[cfg(windows)]
+pub(crate) use imp::account_domain;
 
 #[cfg(windows)]
 mod imp {
@@ -113,8 +115,8 @@ mod imp {
         REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ,
     };
     use windows::Win32::System::SystemInformation::{
-        ComputerNamePhysicalDnsHostname, FirmwareTypeBios, FirmwareTypeUefi, GetComputerNameExW,
-        GetFirmwareType, GetTickCount64, FIRMWARE_TYPE,
+        ComputerNameNetBIOS, ComputerNamePhysicalDnsHostname, FirmwareTypeBios, FirmwareTypeUefi,
+        GetComputerNameExW, GetFirmwareType, GetTickCount64, COMPUTER_NAME_FORMAT, FIRMWARE_TYPE,
     };
     use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -218,18 +220,15 @@ mod imp {
         true
     }
 
-    fn computer_name() -> Option<String> {
+    pub(crate) fn account_domain() -> Option<String> {
+        computer_name(ComputerNameNetBIOS)
+    }
+
+    fn computer_name(format: COMPUTER_NAME_FORMAT) -> Option<String> {
         let mut buf = [0u16; 256];
         let mut len = buf.len() as u32;
         // SAFETY: `buf` holds `len` characters.
-        unsafe {
-            GetComputerNameExW(
-                ComputerNamePhysicalDnsHostname,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-            )
-        }
-        .ok()?;
+        unsafe { GetComputerNameExW(format, Some(PWSTR(buf.as_mut_ptr())), &mut len) }.ok()?;
         let name = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
         (!name.is_empty()).then_some(name)
     }
@@ -271,7 +270,7 @@ mod imp {
             build,
             revision: dword(CURRENT_VERSION, w!("UBR")),
             installed,
-            computer_name: computer_name(),
+            computer_name: computer_name(ComputerNamePhysicalDnsHostname),
             manufacturer: string(BIOS, w!("SystemManufacturer")),
             product: string(BIOS, w!("SystemProductName")),
             family: string(BIOS, w!("SystemFamily")),

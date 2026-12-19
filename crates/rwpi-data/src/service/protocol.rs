@@ -18,6 +18,7 @@ use super::history::{Background, ChartHistory};
 use crate::collectors::privileged::{
     ProcessEnd, ProcessEvent, ScanRequest, ThreadDetail, ThreadQuery, Trace,
 };
+use crate::collectors::process_control::ProcessAccount;
 use crate::model::attribution::Attribution;
 use crate::model::disk::DiskBytes;
 use crate::model::gpu::GpuAllocation;
@@ -27,7 +28,7 @@ use crate::model::power::EnergyEvent;
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -77,6 +78,7 @@ pub fn read_other_version(message: &[u8]) -> Option<u32> {
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum Call {
     OpenProcesses(Vec<ProcessId>),
+    ProcessAccounts(Vec<ProcessId>),
     ProcessEnds(Vec<ProcessId>),
     CloseProcesses(Vec<ProcessId>),
     SetTrace(Trace, bool),
@@ -127,6 +129,7 @@ pub enum Reply {
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum Answer {
     Opened(Vec<bool>),
+    ProcessAccounts(Vec<ProcessAccount>),
     Ends(Vec<Option<ProcessEnd>>),
     Done,
     Trace(bool),
@@ -251,6 +254,7 @@ mod tests {
         };
         [
             Call::OpenProcesses((1..40).map(id).collect()),
+            Call::ProcessAccounts(vec![id(7)]),
             Call::ProcessEnds(vec![id(5)]),
             Call::CloseProcesses(Vec::new()),
             Call::SetTrace(Trace::Network, true),

@@ -334,6 +334,13 @@ impl Privileged for Source {
         self.call(|p| p.open_processes(processes))
     }
 
+    fn process_accounts(
+        &mut self,
+        processes: &[ProcessId],
+    ) -> anyhow::Result<Vec<crate::collectors::process_control::ProcessAccount>> {
+        self.call(|p| p.process_accounts(processes))
+    }
+
     fn process_ends(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<Option<ProcessEnd>>> {
         self.call(|p| p.process_ends(processes))
     }

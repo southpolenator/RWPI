@@ -41,6 +41,7 @@ windows = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ioctl",
     "Win32_System_Pipes",
     "Win32_System_Diagnostics_Debug",
@@ -75,13 +76,11 @@ bincode.workspace = true
 rmp-serde.workspace = true
 serde_json.workspace = true
 
-# Direct3D for the GPU test's helper processes, and loading OpenVINO for the
-# NPU test's; not in the app.
+# Direct3D for the GPU test's helper processes.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_System_LibraryLoader",
 ] }

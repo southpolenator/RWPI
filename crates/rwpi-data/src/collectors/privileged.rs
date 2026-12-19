@@ -188,6 +188,19 @@ pub trait Privileged: Send {
     /// (unelevated: only the user's own processes).
     fn open_processes(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<bool>>;
 
+    /// Token information in request order. No impersonation or termination
+    /// rights travel across the service boundary.
+    fn process_accounts(
+        &mut self,
+        processes: &[ProcessId],
+    ) -> anyhow::Result<Vec<crate::collectors::process_control::ProcessAccount>> {
+        Ok(processes
+            .iter()
+            .copied()
+            .map(crate::collectors::process_control::inspect)
+            .collect())
+    }
+
     /// How these processes ended, for those of them that have exited and were
     /// opened; their handles are closed then.
     fn process_ends(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<Option<ProcessEnd>>>;

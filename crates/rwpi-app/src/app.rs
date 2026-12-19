@@ -116,6 +116,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 },
             };
             gpui_component::init(cx);
+            ApplicationsView::bind_keys(cx);
             let settings = Settings::load();
             settings.language.apply();
             cx.set_global(settings);
@@ -576,13 +577,6 @@ impl RootView {
         cx.observe(&power_data, |_, _, cx| cx.notify()).detach();
         let bluetooth_data = DataProvider::global(cx).bluetooth.clone();
         cx.observe(&bluetooth_data, |_, _, cx| cx.notify()).detach();
-        // The next start opens the window where it is closed. An elevated
-        // restart removes the window without closing it: the copy gets its
-        // placement on the command line and saves it when it is closed.
-        window.on_window_should_close(cx, |window, cx| {
-            save_window(window, cx);
-            true
-        });
         let mut language = cx.global::<Settings>().language;
         cx.observe_global_in::<Settings>(window, move |this, window, cx| {
             let selected = cx.global::<Settings>().language;
@@ -629,6 +623,14 @@ impl RootView {
         })
         .detach();
         let applications = cx.new(|cx| ApplicationsView::new(window, cx));
+        let tables = applications.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if let Some(tables) = tables.upgrade() {
+                tables.read(cx).save_sorts();
+            }
+            save_window(window, cx);
+            true
+        });
         if processes {
             applications.update(cx, |view, cx| view.set_processes(true, cx));
         }
@@ -808,6 +810,9 @@ impl RootView {
             return;
         }
         self.relaunching = true;
+        // The elevated copy starts before this window is removed, and
+        // removing it bypasses the normal close callback.
+        self.applications.read(cx).save_sorts();
         cx.notify();
         let (maximized, bounds) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (false, b),

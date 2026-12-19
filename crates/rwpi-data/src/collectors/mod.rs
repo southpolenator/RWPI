@@ -29,10 +29,13 @@ pub mod pipe;
 pub mod power;
 pub mod privileged;
 pub mod process;
+pub mod process_control;
 pub mod service_control;
 pub mod shm;
 pub mod system;
 pub mod task_manager;
+#[cfg(windows)]
+mod token;
 pub mod updates;
 pub mod window;
 pub mod working_set;

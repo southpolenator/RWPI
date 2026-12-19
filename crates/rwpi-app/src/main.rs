@@ -12,6 +12,7 @@ mod restore;
 mod saved_window;
 mod settings;
 mod task_manager;
+mod terminate;
 mod theme;
 mod views;
 mod window_size;
@@ -21,6 +22,7 @@ use rwpi_data::collectors::elevation;
 fn main() {
     let args = task_manager::app_args();
     task_manager::run_helper(&args);
+    terminate::run_helper(&args);
     let restore = restore::Restore::parse(args);
     // A restarted copy must not attach to a console: its parent is the old
     // instance, whose console (e.g. an IDE task's terminal) may close when that

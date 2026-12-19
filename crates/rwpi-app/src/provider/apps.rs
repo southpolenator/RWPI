@@ -62,6 +62,8 @@ fn apply_settings(options: &mut Options, settings: &Settings) {
 }
 
 pub struct AppsData {
+    pub process_icons: Arc<rwpi_data::collectors::icon::ProcessIcons>,
+    pub accounts: Arc<rwpi_data::collectors::process_control::Accounts>,
     worker: Worker,
     control: Arc<Mutex<Control>>,
     /// Where the privileged calls run.
@@ -119,6 +121,8 @@ impl AppsData {
         });
         Self {
             worker,
+            process_icons: Default::default(),
+            accounts: Default::default(),
             control,
             source,
             cpu: None,
@@ -142,6 +146,8 @@ impl AppsData {
     }
 
     fn receive(&mut self, reading: Reading) {
+        self.process_icons = reading.process_icons;
+        self.accounts = reading.accounts;
         self.seq += 1;
         let (seq, taken) = (self.seq, reading.taken);
         if reading.reset {

@@ -25,6 +25,7 @@ pub const KIND_WINDOWS_ICON: &str = "icons/kind-windows.svg";
 pub const KIND_KERNEL_ICON: &str = "icons/kind-kernel.svg";
 /// Expander of a collapsed / expanded table row.
 pub const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+pub const CHEVRONS_RIGHT_ICON: &str = "icons/chevrons-right.svg";
 pub const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 pub const REFRESH_ICON: &str = "icons/refresh.svg";
 pub const CLOSE_ICON: &str = "icons/close.svg";
@@ -43,6 +44,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         CHEVRON_RIGHT_ICON,
         include_bytes!("../assets/icons/chevron-right.svg"),
+    ),
+    (
+        CHEVRONS_RIGHT_ICON,
+        include_bytes!("../assets/icons/chevrons-right.svg"),
     ),
     (
         CHEVRON_DOWN_ICON,

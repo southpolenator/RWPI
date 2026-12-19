@@ -45,6 +45,8 @@ crates/
       elevation.rs        elevation check, elevated restart and elevated runs (UAC)
       memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
       process.rs          system process list (NtQuerySystemInformation)
+      process_control.rs  process account cache and termination by the interactive user
+      token.rs            Windows token queries shared with service client identification
       app_cpu.rs          AppCpuCollector – per-process and per-thread CPU, thread names / start modules
       app_network.rs      AppNetworkCollector – sockets and (elevated) traffic per process
       app_disk.rs         AppDiskCollector – (elevated) physical disk I/O per process
@@ -104,6 +106,7 @@ crates/
     src/provider/         data entities (see "Data provider"): cpu.rs, memory.rs, network.rs, disk.rs, gpu.rs, npu.rs, bluetooth.rs, power.rs, apps.rs, kernel.rs (on `rwpi_data::provider`'s workers)
     src/settings.rs       user settings (GPUI global), saved in %APPDATA%\RWPI\settings.txt
     src/task_manager.rs   elevated Task Manager actions and filtering of redirected launches
+    src/terminate.rs      one-shot elevated End task helper
     src/restore.rs        window placement / screen handed to an elevated restart
     src/saved_window.rs   where the window was last closed (display, share of its work area, size), in %APPDATA%\RWPI\window.txt
     src/window_size.rs    the window's minimum size from the measured toolbar and every view's `MinSize`
@@ -424,10 +427,17 @@ catalog. Check long headings, tooltips and controls in the app too.
   a menu in narrow windows. Settings › Applications › Navigation › Processes can
   move it to two toolbar entries (`processes_tab = on`). Both open the same
   resource page. The grouping also survives an elevated restart.
-  Switching lists swaps their filters, input and per-page sorts. Application
-  keys and process instances (PID plus creation time) keep separate selections.
-  An explicit jump from an expanded child to its process or from a process
-  to its owner reveals that row and clears filters if it was hidden.
+  Switching lists swaps their filters, input, cursor and detail selection.
+  Applications can show details for an application key or an expanded process
+  instance (PID plus creation time). Both lists use the same process panel.
+  `applications/sorting.rs` remembers the chosen column and direction for each
+  of the eight pages in each list. Closing the window or restarting elevated
+  saves changed choices in `%APPDATA%\RWPI\sorts.txt`. The file uses page
+  and column identifiers independent of language and column positions.
+  Both periods share the page's choice. Unavailable metrics temporarily use
+  the page default. Hidden Type and User columns temporarily use name order.
+  A child's double chevron or P jumps to that instance in Processes. A jump to
+  a process or its owner reveals the row and clears filters if it was hidden.
   `applications/processes.rs` sorts the page's processes across groups,
   including singletons and individual exits. Name search matches either the
   application or the executable. A numeric query selects an exact PID.
@@ -437,11 +447,23 @@ catalog. Check long headings, tooltips and controls in the app too.
   Applications › Table › Type column (`applications_type_column = on` by
   default) controls both lists. When hidden, a Type sort displays rows in
   name order while preserving the user's sort choice. Sorting by type
-  keeps children under their application in PID order. Application and
-  process rows share the owning application's executable icon. They request
-  it as they enter view. GPUI runs extraction on its background executor
-  and caches hits and misses by path. The kind tile occupies the same space
-  beside the name while the icon loads or if it is unavailable.
+  keeps children under their application in PID order. Expanded
+  children and grouped exits are indented one icon width in the name column.
+  Rows request a 22 px icon as they enter view. Application and process
+  detail headers request a 48 px icon. Both sizes are logical pixels.
+  The applications worker passes icon sources from its local process map,
+  keyed by PID and creation time. Process rows and details try the hosted
+  DLL, the process executable and the application's executable in order.
+  DLL sources are an explicit absolute DLL path passed to `rundll32.exe`
+  or the registered `ServiceDll` of a single service in `svchost.exe`.
+  GPUI resolves service DLLs and extracts icons in the background. It caches
+  hits and misses by file path or service name and requested physical size
+  at the window's current scale.
+  The first embedded icon group supplies the smallest frame at least as
+  large as the target, up to twice its width. Otherwise RWPI prefers the
+  largest smaller frame, using oversized artwork only as a last resort.
+  Windows' standard extractor handles unreadable icon groups. The kind tile
+  fills the same space while the icon loads or if it is unavailable.
   In five instrumented release launches on Windows (Processes, CPU page, 16 rows,
   fresh GPUI caches, OS caches left intact), 8–11 file lookups per launch
   took 5.4–7.7 ms of summed extraction time. Across 45 calls the median was
@@ -454,6 +476,34 @@ catalog. Check long headings, tooltips and controls in the app too.
   and parent instance against the displayed sample before any refresh can
   reorder rows. A parent's lifetime must include the child's creation time.
   Since service protocol 11, memory scan results include the parent PID.
+- **Table keyboard navigation** in `applications/keyboard.rs` keeps a cursor
+  for each grouping, keyed by application or by PID and creation time.
+  Up/Down, Page Up/Down and Home/End skip totals and grouped exits.
+  Right expands the highlighted application. Left collapses it and moves
+  the cursor to the application if a child was highlighted.
+  Enter uses the row click handler. Digits sort by visible column order,
+  with 0 for the tenth column. P and A use the displayed sample to jump
+  between an application and its processes. P prefers a running main process,
+  then the application executable, with the oldest instance breaking ties.
+- **End task and User** share a snapshot of the displayed process instances.
+  Service protocol 13 adds a read-only `ProcessAccounts` call for a batch of
+  PID and creation time pairs. It returns user SIDs, elevation and critical
+  status. The applications worker caches the results per instance, rechecks
+  running processes when the source changes and resolves each SID in the UI
+  process. The computer prefix is omitted for local users, and the authority
+  for the three built-in service accounts. The sortable User column defaults
+  to visible (`applications_user_column = on`). Its setting leaves the shield
+  and permission checks in place. Application rows list distinct users and
+  require elevation if any live member does. Unknown tokens require elevation.
+  Delete in the table and the context menu open a themed confirmation with
+  the captured name, account and PID or process count. The dialog focuses
+  End task so Enter confirms. Escape cancels.
+  The UI uses its own token or launches a one-shot copy through UAC, independently
+  of the service. Termination is never a service request. Before terminating any
+  member, the collector opens the group, verifies creation times, checks for
+  critical processes and, when unelevated, checks each token's user SID against
+  the caller and requires a known unelevated token. It uses those same handles
+  for termination. Exits and reused PIDs are skipped.
 - **Applications layout**:
   one framed panel. A header with the page tabs (a menu for those that do not
   fit, shown only then) and, at their end, a chip with the schedule (and "On
@@ -1643,8 +1693,8 @@ count each page once per app without a map per app, processes are charged app by
 app and the sharer maps note how many views the current app has had
 (`Sharers::charge`); this added ~5–10 ms to `attribute()`. The
 Applications table lists apps by it ("Freed" column) by default; clicking a column
-header sorts by that column (again: reverses the order). An app with several
-processes expands (chevron) into one row per process, sorted by the same column;
+header sorts by that column (again: reverses the order). Every app expands
+with its chevron into one row per process, sorted by the same column;
 a process's "Freed" is what ending only it releases (private + shared pages in no
 other working set, `ProcessAttribution::freed_if_ended`).
 
@@ -2178,8 +2228,9 @@ process, so it would only fit an on-demand per-application view.
 
 What needs administrator rights is a handful of Windows calls the
 per-application data depends on. The RWPI service, a Windows service running as
-LocalSystem, makes them for UIs that run without those rights, so the UI never
-asks for UAC once the service is installed.
+LocalSystem, makes them for UIs that run without those rights. Monitoring
+needs no UAC prompt once the service is installed. End task handles its own
+elevation separately.
 
 **What runs where.** The service only wraps those calls; everything computed
 from them stays in the UI, which reads all other data itself (cheaper: a
@@ -2189,7 +2240,7 @@ transfer always comes on top of the reading, see the measurements below).
   handles and read how processes ended through them (`ExitTracker`); start and
   stop the process, network and disk traces and take what they counted since the
   last call; take a GPU allocation snapshot; describe threads (names, start
-  modules, drivers); read command lines; scan every process's memory and
+  modules, drivers); read process accounts and command lines; scan every process's memory and
   attribute it. `Host` implements it in a process; each `HostClient` has its own
   handles and its own share of each trace (`Fan`: a trace session shared by its
   subscribers, each taking what was counted since its own last call), so several

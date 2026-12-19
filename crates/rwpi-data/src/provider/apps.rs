@@ -20,8 +20,10 @@ use crate::collectors::app_network::AppNetworkCollector;
 use crate::collectors::app_npu::AppNpuCollector;
 use crate::collectors::energy::EnergyEstimator;
 use crate::collectors::graphics::DeviceMemory;
+use crate::collectors::icon::{process_icons, ProcessIcons};
 use crate::collectors::npu;
 use crate::collectors::privileged::{Privileged, ScanRequest};
+use crate::collectors::process_control::{AccountCache, Accounts};
 use crate::collectors::working_set::ScanDetail;
 use crate::model::app_cpu::AppsCpu;
 use crate::model::app_energy::{split_energy, AppsEnergy, EnergyProcess};
@@ -127,6 +129,12 @@ pub struct Control {
 /// One pass: what was asked for at the time.
 #[derive(Serialize, Deserialize)]
 pub struct Reading {
+    /// File identities already known locally, including period exits.
+    #[serde(skip)]
+    pub process_icons: Arc<ProcessIcons>,
+    /// Local to the UI process, relative to the interactive user's token.
+    #[serde(skip)]
+    pub accounts: Arc<Accounts>,
     /// When the pass ended; sent as an age (instants do not cross processes).
     #[serde(skip, default = "Instant::now")]
     pub taken: Instant,
@@ -156,6 +164,7 @@ pub struct Reading {
 /// application a process belongs to. The memory collector is made when first
 /// needed: making it enables a privilege and prepares a scan.
 struct Collectors {
+    accounts: AccountCache,
     map: ProcessMap,
     cpu: AppCpuCollector,
     network: AppNetworkCollector,
@@ -204,6 +213,7 @@ pub fn spawn(
                 .chain(ids.iter().copied())
                 .collect();
             Ok(Collectors {
+                accounts: AccountCache::default(),
                 cpu: AppCpuCollector::new()?,
                 map: ProcessMap::new(),
                 network: AppNetworkCollector::new(),
@@ -438,6 +448,8 @@ fn collect(
         _ => None,
     };
     Ok(Reading {
+        process_icons: Arc::new(process_icons(&collectors.map)),
+        accounts: collectors.accounts.sample(&collectors.map, privileged),
         taken: Instant::now(),
         cpu,
         period,

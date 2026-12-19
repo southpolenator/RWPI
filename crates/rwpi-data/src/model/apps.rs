@@ -34,7 +34,7 @@ pub fn is_kernel_process(pid: u32, parent_pid: u32, name: &str) -> bool {
 }
 
 /// Hosts services from many unrelated DLLs; its children are not part of them.
-const GENERIC_SERVICE_HOST: &str = "svchost.exe";
+pub(crate) const GENERIC_SERVICE_HOST: &str = "svchost.exe";
 
 #[derive(
     Debug,

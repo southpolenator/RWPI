@@ -249,6 +249,7 @@ fn answer(
 ) -> anyhow::Result<Answer> {
     Ok(match call {
         Call::OpenProcesses(ids) => Answer::Opened(privileged.open_processes(&ids)?),
+        Call::ProcessAccounts(ids) => Answer::ProcessAccounts(privileged.process_accounts(&ids)?),
         Call::ProcessEnds(ids) => Answer::Ends(privileged.process_ends(&ids)?),
         Call::CloseProcesses(ids) => {
             privileged.close_processes(&ids)?;

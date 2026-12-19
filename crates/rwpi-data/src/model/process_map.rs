@@ -200,6 +200,20 @@ impl ProcessMap {
         &self.apps
     }
 
+    pub(crate) fn contains(&self, id: ProcessId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub(crate) fn identities(&self) -> impl Iterator<Item = &ProcessInfo> {
+        self.entries.values().map(|entry| &entry.info)
+    }
+
+    pub fn running(&self) -> impl Iterator<Item = ProcessId> + '_ {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| entry.exited.is_none().then_some(id))
+    }
+
     /// Forgets processes that exited more than [`EXITED_RETENTION`] ago, unless a
     /// running process descends from them.
     fn prune(&mut self, now: u64) {

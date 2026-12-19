@@ -147,6 +147,7 @@ impl Group {
             Group::Navigation => s.processes_tab = d.processes_tab,
             Group::Table => {
                 s.type_column = d.type_column;
+                s.user_column = d.user_column;
                 s.totals = d.totals;
                 s.shading = d.shading;
                 s.uncertainty_marks = d.uncertainty_marks;
@@ -840,6 +841,18 @@ impl SettingsDialog {
                         cx,
                         move |this: &mut Self, on, cx| {
                             this.update(cx, |s| s.type_column = on_off(on))
+                        },
+                    ),
+                ))
+                .child(row(
+                    tr::user_column(),
+                    None,
+                    choice::switch(
+                        "applications-user-column",
+                        settings.user_column.is_on(),
+                        cx,
+                        move |this: &mut Self, on, cx| {
+                            this.update(cx, |s| s.user_column = on_off(on))
                         },
                     ),
                 ))
@@ -1707,6 +1720,7 @@ mod tests {
             language: tr::Language::parse("en-US"),
             processes_tab: Switch::On,
             type_column: Switch::Off,
+            user_column: Switch::Off,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: None,

@@ -24,8 +24,6 @@ pub(super) struct RowCells {
     figures: Vec<AnyElement>,
     /// Exited processes are listed a while longer, dimmed.
     dim: bool,
-    select: Option<Selection>,
-    selected: bool,
 }
 
 impl RowCells {
@@ -40,8 +38,6 @@ impl RowCells {
             count_or_pid: count_or_pid.into_any_element(),
             figures: Vec::new(),
             dim: false,
-            select: None,
-            selected: false,
         }
     }
 
@@ -53,12 +49,6 @@ impl RowCells {
     /// The detail panel uses the same figures regardless of which columns are visible.
     pub(super) fn process_figures(self) -> impl Iterator<Item = AnyElement> {
         self.figures.into_iter()
-    }
-
-    pub(super) fn selects(mut self, key: Selection, selected: bool) -> Self {
-        self.select = Some(key);
-        self.selected = selected;
-        self
     }
 }
 
@@ -89,7 +79,7 @@ pub(super) struct AppsTable {
     rows: usize,
     pub(super) menu_focus: Option<FocusHandle>,
     /// A totals row comes first, frozen under the header.
-    totals: bool,
+    pub(super) totals: bool,
     columns: Vec<TableCol>,
     sort: Sort,
     /// Shown when no row is listed.
@@ -133,6 +123,10 @@ impl AppsTable {
         self.columns = columns;
         changed
     }
+
+    pub(super) fn sort_column(&self, index: usize) -> Option<Column> {
+        self.columns.get(index)?.sort
+    }
 }
 
 impl TableDelegate for AppsTable {
@@ -163,8 +157,11 @@ impl TableDelegate for AppsTable {
             .map(|_| self.sort.descending);
         let view = self.view.clone();
         table::header(col_ix, c.label, c.right, sorted, c.tooltip).when_some(c.sort, |d, column| {
-            table::sortable(d).on_click(move |_, _, cx| {
-                let _ = view.update(cx, |view, cx| view.sort_by(column, cx));
+            table::sortable(d).on_click(move |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.table.focus_handle(cx).focus(window, cx);
+                    view.sort_by(column, cx);
+                });
             })
         })
     }
@@ -180,30 +177,43 @@ impl TableDelegate for AppsTable {
             return menu;
         };
         // The table can refresh and reorder while the menu is open.
-        let Some((key, parent)) = self
-            .view
-            .upgrade()
-            .and_then(|v| v.read(cx).process_targets(index))
-        else {
+        let Some(view) = self.view.upgrade() else {
+            return menu;
+        };
+        let view = view.read(cx);
+        let Some(Some(target)) = view.targets.get(index).cloned() else {
             return menu;
         };
         self.menu_focus = Some(menu.focus_handle(cx));
+        let end_view = self.view.clone();
+        let mut end = PopupMenuItem::new(tr::end_task()).disabled(!target.enabled || view.ending);
+        if target.admin {
+            end = end.icon(gpui_component::Icon::empty().path(crate::assets::SHIELD_ICON));
+        }
+        let menu = menu.item(end.on_click(move |_, window, cx| {
+            let _ = end_view.update(cx, |v, cx| v.confirm_end(target.clone(), window, cx));
+        }));
+        let Some((key, parent)) = view.process_targets(index) else {
+            return menu;
+        };
         let owner_view = self.view.clone();
         let parent_view = self.view.clone();
-        menu.item(
-            PopupMenuItem::new(tr::go_to_application()).on_click(move |_, _, cx| {
-                let _ = owner_view.update(cx, |v, cx| v.go_to(Selection::App(key.clone()), cx));
-            }),
-        )
-        .item(
-            PopupMenuItem::new(tr::go_to_parent_process())
-                .disabled(parent.is_none())
-                .on_click(move |_, _, cx| {
-                    if let Some(id) = parent {
-                        let _ = parent_view.update(cx, |v, cx| v.go_to(Selection::Process(id), cx));
-                    }
+        menu.separator()
+            .item(
+                PopupMenuItem::new(tr::go_to_application()).on_click(move |_, _, cx| {
+                    let _ = owner_view.update(cx, |v, cx| v.go_to(Selection::App(key.clone()), cx));
                 }),
-        )
+            )
+            .item(
+                PopupMenuItem::new(tr::go_to_parent_process())
+                    .disabled(parent.is_none())
+                    .on_click(move |_, _, cx| {
+                        if let Some(id) = parent {
+                            let _ =
+                                parent_view.update(cx, |v, cx| v.go_to(Selection::Process(id), cx));
+                        }
+                    }),
+            )
     }
 
     fn render_tr(
@@ -220,7 +230,7 @@ impl TableDelegate for AppsTable {
         let row = self
             .view
             .update(cx, |view, cx| {
-                let row = if totals {
+                let mut row = if totals {
                     view.table_row(row_ix, super::TableRow::Totals, cx)
                 } else {
                     view.row_cells(row_ix - usize::from(self.totals), cx)
@@ -230,17 +240,85 @@ impl TableDelegate for AppsTable {
                     Some(kind) => view.kind_cell(row_ix, kind).into_any_element(),
                     None => div().into_any_element(),
                 });
-                Some((row, kind))
+                let target = row_ix
+                    .checked_sub(usize::from(self.totals))
+                    .and_then(|i| view.targets.get(i))
+                    .and_then(Option::as_ref);
+                let jump = match target.map(|t| &t.selection) {
+                    Some(Selection::Process(id)) if !view.processes => {
+                        let id = *id;
+                        let button = super::row_chevron(
+                            ("jump-process", row_ix),
+                            crate::assets::CHEVRONS_RIGHT_ICON,
+                        )
+                        .tooltip(view.row_tooltip(format!("{} (P)", tr::processes())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.go_to(Selection::Process(id), cx);
+                        }));
+                        Some(
+                            super::child_indent()
+                                .ml_2()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .child(button),
+                        )
+                    }
+                    _ => None,
+                };
+                let admin = target.is_some_and(|t| t.admin);
+                if jump.is_some() || admin {
+                    row.name = div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .children(jump)
+                        .child(div().flex_1().min_w(gpui::px(0.)).h_full().child(row.name))
+                        .when(admin, |d| {
+                            d.child(
+                                div()
+                                    .id(("end-admin", row_ix))
+                                    .flex_none()
+                                    .pr_2()
+                                    .tooltip(view.row_tooltip(tr::end_admin()))
+                                    .child(
+                                        gpui::svg()
+                                            .path(crate::assets::SHIELD_ICON)
+                                            .size(gpui::px(15.))
+                                            .text_color(rgb(theme::warning())),
+                                    ),
+                            )
+                        })
+                        .into_any_element();
+                }
+                let user = view.show_user.then(|| match target {
+                    Some(t) => table::cell(t.user.clone(), false)
+                        .id(("user", row_ix))
+                        .tooltip(view.row_tooltip(t.user.clone()))
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                });
+                let highlighted =
+                    target.is_some_and(|t| view.list.cursor.as_ref() == Some(&t.selection));
+                Some((
+                    row,
+                    kind,
+                    user,
+                    highlighted,
+                    target.map(|t| t.selection.clone()),
+                ))
             })
             .ok()
             .flatten();
-        let Some((row, kind)) = row else {
+        let Some((row, kind, user, highlighted, selection)) = row else {
             self.cells.remove(&row_ix);
             return tr;
         };
         let cells = std::iter::once(row.name)
             .chain(kind)
             .chain([row.count_or_pid])
+            .chain(user)
             .chain(row.figures);
         self.cells.insert(row_ix, cells.map(Some).collect());
         let view = self.view.clone();
@@ -250,10 +328,13 @@ impl TableDelegate for AppsTable {
                 .text_sm()
         })
         .when(row.dim, |d| d.opacity(EXITED_OPACITY))
-        .when(row.selected, |d| d.bg(rgb(theme::selected())))
-        .when_some(row.select, |d, key| {
-            d.cursor_pointer().on_click(move |_, _, cx| {
-                let _ = view.update(cx, |view, cx| view.select(key.clone(), cx));
+        .when(highlighted, |d| d.bg(rgb(theme::selected())))
+        .when_some(selection, |d, key| {
+            d.cursor_pointer().on_click(move |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.table.focus_handle(cx).focus(window, cx);
+                    view.select(key.clone(), cx);
+                });
             })
         })
     }

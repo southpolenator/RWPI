@@ -66,6 +66,17 @@ mod tests {
         assert!(!client.other_build(), "built from the same code");
         let me = this_process();
         assert_eq!(client.open_processes(&[me]).expect("open"), vec![true]);
+        let stale = ProcessId {
+            create_time: me.create_time + 1,
+            ..me
+        };
+        let accounts = client.process_accounts(&[me, stale]).expect("accounts");
+        assert_eq!(accounts[0].sid, Some(current_user().expect("user")));
+        assert_eq!(
+            accounts[0].elevated,
+            Some(crate::collectors::elevation::is_elevated())
+        );
+        assert_eq!(accounts[1].sid, None);
         assert_eq!(
             client.process_ends(&[me]).expect("ends"),
             vec![None],
@@ -301,6 +312,7 @@ mod tests {
         let me = this_process();
         let seeds: Vec<Vec<u8>> = [
             Call::OpenProcesses(vec![me; 3]),
+            Call::ProcessAccounts(vec![me; 2]),
             Call::ProcessEnds(vec![me]),
             Call::CloseProcesses(vec![me]),
             Call::CommandLines(vec![me; 2]),

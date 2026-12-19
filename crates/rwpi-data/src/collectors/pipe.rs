@@ -26,20 +26,17 @@ mod imp {
     use std::sync::Arc;
 
     use anyhow::{bail, Context};
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA,
         ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
         ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, RevertToSelf, TokenElevation, TokenGroups, TokenUser,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -59,6 +56,7 @@ mod imp {
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
     use super::MAX_MESSAGE;
+    use crate::collectors::token::{token_elevated, token_groups, token_user};
 
     /// Kernel buffer per direction; a message larger than this waits for the reader.
     const BUFFER: u32 = 256 * 1024;
@@ -387,83 +385,6 @@ mod imp {
 
     /// Well-known SID of the Administrators group.
     const ADMINISTRATORS: &str = "S-1-5-32-544";
-
-    /// `sid` as a string ("S-1-5-21-…").
-    fn sid_string(sid: PSID) -> anyhow::Result<String> {
-        let mut text = PWSTR::null();
-        // SAFETY: `sid` is a valid SID for the call; `text` receives a
-        // LocalAlloc'ed string, freed below.
-        unsafe { ConvertSidToStringSidW(sid, &mut text) }
-            .context("ConvertSidToStringSidW failed")?;
-        // SAFETY: a NUL-terminated string from the call above.
-        let string = unsafe { text.to_string() };
-        // SAFETY: allocated by ConvertSidToStringSidW, not used after this.
-        unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-        Ok(string?)
-    }
-
-    /// Token information of class `class`, in a buffer aligned for it.
-    fn token_information(
-        token: &OwnedHandle,
-        class: TOKEN_INFORMATION_CLASS,
-    ) -> anyhow::Result<Vec<u64>> {
-        let mut len = 0u32;
-        // SAFETY: asks only for the size; `len` is a valid out-pointer.
-        let _ = unsafe { GetTokenInformation(raw(token), class, None, 0, &mut len) };
-        let mut buffer = vec![0u64; (len as usize).div_ceil(size_of::<u64>()).max(1)];
-        // SAFETY: the buffer is writable for the size passed.
-        unsafe {
-            GetTokenInformation(
-                raw(token),
-                class,
-                Some(buffer.as_mut_ptr().cast()),
-                (buffer.len() * size_of::<u64>()) as u32,
-                &mut len,
-            )
-        }
-        .context("GetTokenInformation failed")?;
-        Ok(buffer)
-    }
-
-    /// The token's user, as a SID string.
-    fn token_user(token: &OwnedHandle) -> anyhow::Result<String> {
-        let buffer = token_information(token, TokenUser)?;
-        // SAFETY: filled by GetTokenInformation with a TOKEN_USER at its start,
-        // aligned for it; its SID points into the buffer, alive for the call.
-        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-        sid_string(user.User.Sid)
-    }
-
-    /// The token's groups, enabled or deny-only, as SID strings.
-    fn token_groups(token: &OwnedHandle) -> anyhow::Result<Vec<String>> {
-        let buffer = token_information(token, TokenGroups)?;
-        // SAFETY: filled by GetTokenInformation with a TOKEN_GROUPS at its start,
-        // aligned for it, followed by its `GroupCount` entries.
-        let groups = unsafe {
-            let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
-            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
-        };
-        groups.iter().map(|group| sid_string(group.Sid)).collect()
-    }
-
-    /// Whether the token is elevated.
-    fn token_elevated(token: &OwnedHandle) -> anyhow::Result<bool> {
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut len = 0u32;
-        // SAFETY: `elevation` is writable for the size passed, which must be
-        // exactly its own (a larger buffer is refused for this class).
-        unsafe {
-            GetTokenInformation(
-                raw(token),
-                TokenElevation,
-                Some((&raw mut elevation).cast()),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut len,
-            )
-        }
-        .context("GetTokenInformation(TokenElevation) failed")?;
-        Ok(elevation.TokenIsElevated != 0)
-    }
 
     /// The current process's user, as a SID string.
     pub fn current_user() -> anyhow::Result<String> {

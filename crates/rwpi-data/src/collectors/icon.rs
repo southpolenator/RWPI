@@ -1,27 +1,298 @@
-//! Small application icons for the UI. Only read icons on demand, off the UI thread.
+//! Application and process icons. Read files on demand, off the UI thread.
 
-#[cfg(not(windows))]
-pub fn application_bmp(_: &str) -> Option<Vec<u8>> {
+use crate::model::{
+    apps::{ProcessInfo, GENERIC_SERVICE_HOST},
+    process_map::{ProcessId, ProcessMap},
+    roles::split_args,
+};
+use std::collections::HashMap;
+
+#[cfg(windows)]
+use windows::{
+    core::{Owned, PCWSTR},
+    Win32::{
+        Foundation::{HMODULE, HRSRC},
+        System::LibraryLoader::{
+            EnumResourceNamesW, FindResourceW, LoadLibraryExW, LoadResource, LockResource,
+            SizeofResource, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        },
+        UI::WindowsAndMessaging::{
+            CreateIconFromResourceEx, PrivateExtractIconsW, HICON, LR_DEFAULTCOLOR, RT_GROUP_ICON,
+            RT_ICON,
+        },
+    },
+};
+
+/// Keep the file identity from the sample. Looking up a live PID when
+/// painting a row could find a newer instance or lose an exited process.
+pub type ProcessIcons = HashMap<ProcessId, ProcessIcon>;
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessIcon {
+    dll: Option<IconSource>,
+    exe: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IconSource {
+    File(String),
+    ServiceDll(String),
+}
+
+pub(crate) fn process_icons(map: &ProcessMap) -> ProcessIcons {
+    map.identities()
+        .map(|p| (ProcessId::of(p), ProcessIcon::from(p)))
+        .collect()
+}
+
+impl From<&ProcessInfo> for ProcessIcon {
+    fn from(p: &ProcessInfo) -> Self {
+        Self {
+            dll: hosted_dll(p),
+            exe: p.path.clone(),
+        }
+    }
+}
+
+impl ProcessIcon {
+    /// Try an identified host DLL before its generic executable. The app
+    /// often uses the same file as the process, so only request it once.
+    pub fn sources(self, app: Option<String>) -> impl Iterator<Item = IconSource> {
+        let fallback = app.filter(|path| {
+            !self
+                .exe
+                .as_ref()
+                .is_some_and(|exe| exe.eq_ignore_ascii_case(path))
+        });
+        self.dll
+            .into_iter()
+            .chain(self.exe.into_iter().chain(fallback).map(IconSource::File))
+    }
+}
+
+fn hosted_dll(process: &ProcessInfo) -> Option<IconSource> {
+    if process.name.eq_ignore_ascii_case(GENERIC_SERVICE_HOST) {
+        // A shared host has no single DLL that represents all its services.
+        if let [service] = process.services.as_slice() {
+            return Some(IconSource::ServiceDll(service.name.clone()));
+        }
+    }
+    if process.name.eq_ignore_ascii_case("rundll32.exe") {
+        let args = split_args(process.command_line.as_deref()?);
+        let (path, _) = args.get(1)?.rsplit_once(',')?;
+        if local_dll(path) {
+            return Some(IconSource::File(path.to_owned()));
+        }
+    }
     None
 }
 
+fn local_dll(path: &str) -> bool {
+    local_path(path)
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dll"))
+}
+
+// Never search for a bare name or follow a UNC path from a command line.
+fn local_path(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    ) && !path.contains('\0')
+}
+
+impl IconSource {
+    /// Resolve services only on a cache miss on the background executor.
+    pub fn bitmap(&self, pixels: u16) -> Option<Vec<u8>> {
+        match self {
+            Self::File(path) => application_bmp(path, pixels),
+            #[cfg(windows)]
+            Self::ServiceDll(name) => application_bmp(&service_dll(name)?, pixels),
+            #[cfg(not(windows))]
+            Self::ServiceDll(_) => None,
+        }
+    }
+}
+
 #[cfg(windows)]
-pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
-    use windows::core::Owned;
+fn service_dll(name: &str) -> Option<String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    if name.is_empty() || name.contains(['\\', '/', '\0']) {
+        return None;
+    }
+    let key = HSTRING::from(format!(
+        r"SYSTEM\CurrentControlSet\Services\{name}\Parameters"
+    ));
+    let mut buffer = [0u16; 260];
+    let mut bytes = size_of_val(&buffer) as u32;
+    // SAFETY: both strings are terminated and bytes is the capacity of buffer
+    // in bytes. RegGetValue expands environment variables in REG_EXPAND_SZ.
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            w!("ServiceDll"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+        .ok()
+        .ok()?;
+    }
+    let end = buffer.iter().position(|&unit| unit == 0)?;
+    let path = String::from_utf16(&buffer[..end]).ok()?;
+    local_dll(&path).then_some(path)
+}
+
+#[cfg(not(windows))]
+pub fn application_bmp(_: &str, _: u16) -> Option<Vec<u8>> {
+    None
+}
+
+/// Read the packed GRPICONDIR header and its 14-byte entries. A zero
+/// dimension represents 256 pixels. Prefer more color depth at equal sizes.
+#[cfg(any(windows, test))]
+fn choose_frame(group: &[u8], target: u16) -> Option<(u16, u16)> {
+    let [0, 0, 1, 0, lo, hi, entries @ ..] = group else {
+        return None;
+    };
+    let count = usize::from(u16::from_le_bytes([*lo, *hi]));
+    let (frames, _) = entries.get(..count * 14)?.as_chunks::<14>();
+    frames
+        .iter()
+        .filter(|frame| frame[0] == frame[1])
+        .map(|frame| {
+            let side = if frame[0] == 0 {
+                256
+            } else {
+                u16::from(frame[0])
+            };
+            let depth = u16::from_le_bytes([frame[6], frame[7]]);
+            let id = u16::from_le_bytes([frame[12], frame[13]]);
+            (side, depth, id)
+        })
+        .filter(|&(_, _, id)| id != 0)
+        .min_by_key(|&(side, depth, _)| {
+            // Prefer the next size up. Beyond 2x, a smaller drawing usually
+            // reads better than shrinking a detailed launcher icon.
+            let rank = if side < target {
+                1
+            } else if side > target.saturating_mul(2) {
+                2
+            } else {
+                0
+            };
+            (rank, side.abs_diff(target), std::cmp::Reverse(depth))
+        })
+        .map(|(side, _, id)| (side, id))
+}
+
+#[cfg(windows)]
+fn resource(module: &Owned<HMODULE>, info: HRSRC) -> Option<&[u8]> {
+    if info.is_invalid() {
+        return None;
+    }
+    // SAFETY: info was found in this module. The resource remains mapped
+    // and read-only for the lifetime of the borrowed module handle.
+    unsafe {
+        let size = SizeofResource(Some(**module), info) as usize;
+        let data = LockResource(LoadResource(Some(**module), info).ok()?).cast::<u8>();
+        if data.is_null() || size == 0 || size > isize::MAX as usize {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(data, size))
+    }
+}
+
+#[cfg(windows)]
+fn embedded_icon(file: &[u16; 260], target: u16) -> Option<(Owned<HICON>, i32)> {
+    // Resources can have string names as well as integer IDs. Resolve the
+    // first name while it is valid, then stop enumeration.
+    unsafe extern "system" fn first(
+        module: HMODULE,
+        kind: PCWSTR,
+        name: PCWSTR,
+        output: isize,
+    ) -> windows::core::BOOL {
+        // SAFETY: Windows supplies the module and resource identifiers.
+        // output points to the caller's HRSRC for this synchronous call.
+        unsafe {
+            *(output as *mut HRSRC) = FindResourceW(Some(module), name, kind);
+        }
+        false.into()
+    }
+
+    let mut group = HRSRC::default();
+    // SAFETY: the path is terminated and the module is mapped only as
+    // resources, without running its code. Owned releases the mapping.
+    let module = unsafe {
+        let module = Owned::new(
+            LoadLibraryExW(
+                PCWSTR(file.as_ptr()),
+                None,
+                LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+            .ok()?,
+        );
+        let _ = EnumResourceNamesW(
+            Some(*module),
+            RT_GROUP_ICON,
+            Some(first),
+            std::ptr::addr_of_mut!(group) as isize,
+        );
+        module
+    };
+    let (side, id) = choose_frame(resource(&module, group)?, target)?;
+    // SAFETY: the 16-bit resource ID is a MAKEINTRESOURCE identifier.
+    let info = unsafe { FindResourceW(Some(*module), PCWSTR(id as usize as _), RT_ICON) };
+    let data = resource(&module, info)?;
+    if !data.as_ptr().cast::<u32>().is_aligned() {
+        return None;
+    }
+    // If only oversized artwork exists, let Windows shrink it before caching.
+    let size = i32::from(if side > target * 2 { target } else { side });
+    // SAFETY: data is a DWORD-aligned RT_ICON resource borrowed from the
+    // live mapping. The returned private icon is independent of the mapping.
+    let icon = unsafe {
+        Owned::new(
+            CreateIconFromResourceEx(data, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR).ok()?,
+        )
+    };
+    Some((icon, size))
+}
+
+#[cfg(windows)]
+fn fallback_icon(file: &[u16; 260], target: u16) -> Option<(Owned<HICON>, i32)> {
+    // Keep Windows' extractor for files without a readable icon directory.
+    let size = i32::from(target);
+    let mut icon = [HICON::default()];
+    // SAFETY: file is terminated and the output holds one private icon.
+    unsafe {
+        if PrivateExtractIconsW(file, 0, size, size, Some(&mut icon), None, 0) != 1
+            || icon[0].is_invalid()
+        {
+            return None;
+        }
+        Some((Owned::new(icon[0]), size))
+    }
+}
+
+/// Extract a bitmap near the requested physical size for the current display.
+#[cfg(windows)]
+pub fn application_bmp(path: &str, target: u16) -> Option<Vec<u8>> {
     use windows::Win32::{
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
             BITMAPINFOHEADER, DIB_RGB_COLORS,
         },
-        UI::WindowsAndMessaging::{DrawIconEx, PrivateExtractIconsW, DI_NORMAL, HICON},
+        UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL},
     };
 
-    // Only absolute drive paths. Don't search for a bare image name or open UNC paths.
-    if !matches!(
-        path.as_bytes(),
-        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
-    ) || path.contains('\0')
-    {
+    if !local_path(path) {
         return None;
     }
     let mut file = [0u16; 260];
@@ -29,13 +300,14 @@ pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
         *file.get_mut(i)? = unit;
     }
 
-    const SIDE: i32 = 32;
-    const LEN: usize = (SIDE * SIDE * 4) as usize;
+    let target = target.clamp(1, 256);
+    let (icon, side) = embedded_icon(&file, target).or_else(|| fallback_icon(&file, target))?;
+    let len = (side * side * 4) as usize;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIDE,
-            biHeight: SIDE,
+            biWidth: side,
+            biHeight: side,
             biPlanes: 1,
             biBitCount: 32,
             ..Default::default()
@@ -43,23 +315,14 @@ pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
         ..Default::default()
     };
     let mut pixels = std::ptr::null_mut();
-    let mut icon = [HICON::default()];
-    // SAFETY: file is terminated and the output has space for one private icon.
-    // We own both handles and drop them after the memory DC is destroyed.
-    let (icon, bitmap) = unsafe {
-        if PrivateExtractIconsW(&file, 0, SIDE, SIDE, Some(&mut icon), None, 0) != 1
-            || icon[0].is_invalid()
-        {
-            return None;
-        }
-        let icon = Owned::new(icon[0]);
-        let bitmap =
-            Owned::new(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0).ok()?);
-        (icon, bitmap)
+    // SAFETY: the bitmap header describes a bounded 32-bit square DIB.
+    // The memory DC is destroyed before this bitmap is dropped.
+    let bitmap = unsafe {
+        Owned::new(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0).ok()?)
     };
-    let mut black = [0u8; LEN];
-    let mut white = [0u8; LEN];
-    // SAFETY: the 32-bit DIB has SIDE rows of SIDE * 4 bytes, without padding.
+    let mut black = vec![0u8; len];
+    let mut white = vec![0u8; len];
+    // SAFETY: the 32-bit DIB has side rows of side * 4 bytes, without padding.
     // Only this thread uses the DC. Flush GDI before reading its pixels and
     // release the DC before the selected bitmap is dropped, even on failure.
     unsafe {
@@ -67,14 +330,14 @@ pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
         if dc.is_invalid() {
             return None;
         }
-        let draw = |background: u8, dest: &mut [u8; LEN]| {
-            pixels.write_bytes(background, LEN);
-            if DrawIconEx(dc, 0, 0, *icon, SIDE, SIDE, 0, None, DI_NORMAL).is_err()
+        let draw = |background: u8, dest: &mut [u8]| {
+            pixels.write_bytes(background, len);
+            if DrawIconEx(dc, 0, 0, *icon, side, side, 0, None, DI_NORMAL).is_err()
                 || !GdiFlush().as_bool()
             {
                 return false;
             }
-            std::ptr::copy_nonoverlapping(pixels.cast::<u8>(), dest.as_mut_ptr(), LEN);
+            std::ptr::copy_nonoverlapping(pixels.cast::<u8>(), dest.as_mut_ptr(), len);
             true
         };
         let ok = !SelectObject(dc, (*bitmap).into()).is_invalid()
@@ -87,18 +350,18 @@ pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
     }
 
     // A BMP V4 header with explicit BGRA masks preserves transparency in GPUI.
-    let mut bmp = Vec::with_capacity(122 + LEN);
+    let mut bmp = Vec::with_capacity(122 + len);
     bmp.extend_from_slice(b"BM");
     for word in [
-        122 + LEN as u32,
+        122 + len as u32,
         0,
         122,
         108,
-        SIDE as u32,
-        SIDE as u32,
+        side as u32,
+        side as u32,
         (32 << 16) | 1,
         3,
-        LEN as u32,
+        len as u32,
         0,
         0,
         0,
@@ -128,19 +391,158 @@ pub fn application_bmp(path: &str) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn process_icons_preserve_distinct_instances_and_fall_back_to_the_app() {
+        let process = |create_time, path: &str| ProcessInfo {
+            pid: 512,
+            create_time,
+            name: "helper.exe".into(),
+            path: Some(path.into()),
+            ..Default::default()
+        };
+        let a = process(1, r"C:\one\helper.exe");
+        let b = process(2, r"C:\two\helper.exe");
+        let mut map = ProcessMap::new();
+        map.update(std::slice::from_ref(&a), 1);
+        map.update(std::slice::from_ref(&b), 2);
+        let icons = process_icons(&map);
+        for instance in [a, b] {
+            let app = r"C:\Main.exe".to_string();
+            let icon = icons[&ProcessId::of(&instance)].clone();
+            assert_eq!(
+                icon.clone().sources(Some(app.clone())).collect::<Vec<_>>(),
+                [
+                    IconSource::File(instance.path.clone().unwrap()),
+                    IconSource::File(app)
+                ]
+            );
+            assert_eq!(
+                icon.sources(instance.path.map(|p| p.to_uppercase()))
+                    .count(),
+                1
+            );
+        }
+        let app = r"C:\App.exe".to_string();
+        assert_eq!(
+            ProcessIcon::default().sources(Some(app.clone())).next(),
+            Some(IconSource::File(app))
+        );
+    }
+
+    #[test]
+    fn dll_hosts_need_an_unambiguous_local_module() {
+        let dll = |line: &str| {
+            hosted_dll(&ProcessInfo {
+                name: "RunDll32.EXE".into(),
+                command_line: Some(line.into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            dll(r#"rundll32.exe "C:\Program Files\Widget.dll",Show"#),
+            Some(IconSource::File(r"C:\Program Files\Widget.dll".into()))
+        );
+        assert_eq!(dll(r"rundll32.exe widget.dll,Show"), None);
+        assert_eq!(dll(r"rundll32.exe \\server\share\widget.dll,Show"), None);
+        assert_eq!(dll(r"rundll32.exe C:\foo.exe,Show C:\unrelated.dll"), None);
+        let mut host = ProcessInfo {
+            name: "svchost.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(hosted_dll(&host), None);
+        host.services.push(crate::model::apps::Service {
+            name: "example".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            hosted_dll(&host),
+            Some(IconSource::ServiceDll("example".into()))
+        );
+        host.services.push(Default::default());
+        assert_eq!(hosted_dll(&host), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dll_icons_load_and_missing_images_use_the_owning_executable() {
+        let root = std::env::var("WINDIR").unwrap();
+        let dll = IconSource::File(format!(r"{root}\System32\shell32.dll"));
+        assert!(dll.bitmap(39).is_some());
+        let app = format!(r"{root}\explorer.exe");
+        let missing = ProcessIcon {
+            dll: None,
+            exe: Some(r"C:\missing\no-such-rwpi-helper.exe".into()),
+        };
+        let fallback = missing
+            .sources(Some(app.clone()))
+            .find_map(|source| source.bitmap(39));
+        assert!(fallback.is_some());
+        assert_eq!(fallback, application_bmp(&app, 39));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_dll_expands_system_paths() {
+        let path = service_dll("RpcSs").expect("RPC service DLL");
+        assert!(local_dll(&path));
+        assert!(std::path::Path::new(&path).is_file());
+        assert!(service_dll(r"foo\bar").is_none());
+    }
+
+    fn directory(sizes: &[(u8, u16)]) -> Vec<u8> {
+        let mut data = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+        for (i, &(side, depth)) in sizes.iter().enumerate() {
+            let mut frame = [0; 14];
+            frame[0] = side;
+            frame[1] = side;
+            frame[6..8].copy_from_slice(&depth.to_le_bytes());
+            frame[12..].copy_from_slice(&(i as u16 + 1).to_le_bytes());
+            data.extend(frame);
+        }
+        data
+    }
+
+    #[test]
+    fn picks_nearby_artwork_for_table_and_detail_at_175_percent() {
+        let group = directory(&[(0, 32), (48, 8), (32, 32), (48, 32), (128, 32)]);
+        assert_eq!(choose_frame(&group, 32), Some((32, 3)));
+        assert_eq!(choose_frame(&group, 39), Some((48, 4)));
+        assert_eq!(choose_frame(&group, 84), Some((128, 5)));
+        let sparse = directory(&[(32, 32), (0, 32), (48, 32)]);
+        assert_eq!(choose_frame(&sparse, 84), Some((48, 3)));
+        assert_eq!(choose_frame(&sparse, 22), Some((32, 1)));
+        assert_eq!(choose_frame(&directory(&[(0, 32)]), 39), Some((256, 1)));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_directories() {
+        let mut group = directory(&[(32, 32)]);
+        assert_eq!(choose_frame(&group[..19], 32), None);
+        group[7] = 16;
+        assert_eq!(choose_frame(&group, 32), None);
+        assert_eq!(choose_frame(&[0, 0, 1, 0, 255, 255], 32), None);
+        assert_eq!(choose_frame(&[], 32), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn extracts_an_icon_and_rejects_missing_or_ambiguous_paths() {
-        assert!(application_bmp("explorer.exe").is_none());
-        assert!(application_bmp(r"\\server\share\test.exe").is_none());
-        assert!(application_bmp(r"C:\missing\no-such-rwpi-file.exe").is_none());
+        assert!(application_bmp("explorer.exe", 39).is_none());
+        assert!(application_bmp(r"\\server\share\test.exe", 39).is_none());
+        assert!(application_bmp(r"C:\missing\no-such-rwpi-file.exe", 39).is_none());
         let path = format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap());
-        let bmp = application_bmp(&path).unwrap();
-        assert_eq!(&bmp[..2], b"BM");
-        assert_eq!(bmp.len(), 122 + 32 * 32 * 4);
-        assert!(bmp[122..].as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        for target in [22, 39, 84] {
+            let bmp = application_bmp(&path, target).unwrap();
+            assert_eq!(&bmp[..2], b"BM");
+            let side = u32::from_le_bytes(bmp[18..22].try_into().unwrap()) as usize;
+            assert_eq!(bmp[18..22], bmp[22..26]);
+            assert!((1..=2 * target as usize).contains(&side));
+            assert_eq!(bmp.len(), 122 + side * side * 4);
+            assert!(bmp[122..].as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
     }
 }

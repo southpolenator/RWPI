@@ -44,6 +44,7 @@ const LANGUAGE_KEY: &str = "language";
 const THEME_KEY: &str = "theme";
 const PROCESSES_TAB_KEY: &str = "processes_tab";
 const TYPE_COLUMN_KEY: &str = "applications_type_column";
+const USER_COLUMN_KEY: &str = "applications_user_column";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
 const DETAIL_KEY: &str = "applications_detail_percent";
@@ -552,6 +553,7 @@ pub struct Settings {
     pub language: tr::Language,
     /// Show the Type column in Applications and Processes.
     pub type_column: Switch,
+    pub user_column: Switch,
     /// Frozen totals row on every Applications and Processes page.
     pub totals: Switch,
     /// Show Processes on the toolbar instead of inside Applications.
@@ -594,6 +596,7 @@ impl Default for Settings {
             language: tr::Language::default(),
             processes_tab: Switch::Off,
             type_column: Switch::On,
+            user_column: Switch::On,
             totals: Switch::Off,
             shading: Switch::On,
             detail_share: None,
@@ -683,6 +686,7 @@ impl Settings {
                 (THEME_KEY, _) => parse_into(&mut settings.theme, value),
                 (PROCESSES_TAB_KEY, _) => parse_into(&mut settings.processes_tab, value),
                 (TYPE_COLUMN_KEY, _) => parse_into(&mut settings.type_column, value),
+                (USER_COLUMN_KEY, _) => parse_into(&mut settings.user_column, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
                 (DETAIL_KEY, Some(percent)) if percent > 0. && percent < 100. => {
@@ -726,6 +730,7 @@ impl Settings {
              {THEME_KEY} = {}\n\
              {PROCESSES_TAB_KEY} = {}\n\
              {TYPE_COLUMN_KEY} = {}\n\
+             {USER_COLUMN_KEY} = {}\n\
              {TOTALS_KEY} = {}\n\
              {SHADING_KEY} = {}\n\
              {DETAIL_KEY} = {}\n",
@@ -759,6 +764,7 @@ impl Settings {
             self.theme.key(),
             self.processes_tab.key(),
             self.type_column.key(),
+            self.user_column.key(),
             self.totals.key(),
             self.shading.key(),
             self.detail_share
@@ -818,6 +824,7 @@ mod tests {
             language: tr::Language::parse("sr-Cyrl-RS"),
             processes_tab: Switch::On,
             type_column: Switch::Off,
+            user_column: Switch::Off,
             totals: Switch::On,
             shading: Switch::Off,
             detail_share: Some(0.375),

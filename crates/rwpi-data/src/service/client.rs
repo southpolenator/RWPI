@@ -200,6 +200,16 @@ impl Privileged for ServiceClient {
         }
     }
 
+    fn process_accounts(
+        &mut self,
+        processes: &[ProcessId],
+    ) -> anyhow::Result<Vec<crate::collectors::process_control::ProcessAccount>> {
+        match self.call(Call::ProcessAccounts(processes.to_vec()))? {
+            Answer::ProcessAccounts(accounts) if accounts.len() == processes.len() => Ok(accounts),
+            other => Err(mismatch(other)),
+        }
+    }
+
     fn process_ends(&mut self, processes: &[ProcessId]) -> anyhow::Result<Vec<Option<ProcessEnd>>> {
         match self.call(Call::ProcessEnds(processes.to_vec()))? {
             Answer::Ends(ends) => Ok(ends),

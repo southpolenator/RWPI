@@ -21,7 +21,7 @@ pub struct GroupingChanged;
 impl EventEmitter<GroupingChanged> for ApplicationsView {}
 
 impl ProcessIdentity<'_> {
-    fn id(&self) -> ProcessId {
+    pub(super) fn id(&self) -> ProcessId {
         ProcessId {
             pid: self.pid,
             create_time: self.create_time,
@@ -31,16 +31,15 @@ impl ProcessIdentity<'_> {
 
 pub(super) fn process_rows(
     source: &impl TableSource,
+    accounts: &super::Accounts,
     filter: Option<AppKind>,
     query: &str,
     sort: Sort,
-    selected: Option<ProcessId>,
+    selected: Option<&Selection>,
 ) -> Rows {
     let query = query.trim().to_lowercase();
     let pid = query.parse::<u32>().ok();
     let mut indices = Vec::new();
-    let mut owner = None;
-    let mut selection = None;
     for app in 0..source.app_count() {
         let group = source.app(app);
         if filter.is_some_and(|kind| kind != group.kind) {
@@ -57,13 +56,6 @@ pub(super) fn process_rows(
             if !matches {
                 continue;
             }
-            if selected == Some(p.id()) {
-                owner = Some(group.key.to_string());
-                selection = Some(TableRow::Process {
-                    app,
-                    process: index,
-                });
-            }
             indices.push((app, index));
         }
     }
@@ -75,18 +67,18 @@ pub(super) fn process_rows(
             Column::Kind => source.app(app_a).kind.cmp(&source.app(app_b).kind),
             Column::Name => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
             Column::Pid => x.pid.cmp(&y.pid),
+            Column::User => {
+                super::actions::user(accounts, x.id()).cmp(super::actions::user(accounts, y.id()))
+            }
             col => source.compare_processes(a, b, col),
         };
         sort.apply(order).then_with(|| x.id().cmp(&y.id()))
     });
-    Rows {
-        rows: indices
-            .into_iter()
-            .map(|(app, process)| TableRow::Process { app, process })
-            .collect(),
-        selected: owner,
-        focus: selection,
-    }
+    let rows: Vec<_> = indices
+        .into_iter()
+        .map(|(app, process)| TableRow::Process { app, process })
+        .collect();
+    Rows::new(source, accounts, rows, selected)
 }
 
 // A PID alone can name a different process by the time a sample is taken.
@@ -126,10 +118,9 @@ impl ApplicationsView {
 
     pub(super) fn go_to(&mut self, target: Selection, cx: &mut Context<Self>) {
         self.set_processes(matches!(target, Selection::Process(_)), cx);
-        match target {
-            Selection::App(key) => self.selected = Some(key),
-            Selection::Process(id) => self.selected_process = Some(id),
-        }
+        self.list.cursor = Some(target.clone());
+        self.focus_table = true;
+        self.list.selected = Some(target);
         self.detail_scroll = Default::default();
         self.reveal = true;
         cx.notify();
@@ -142,6 +133,7 @@ impl ApplicationsView {
     pub fn set_processes(&mut self, processes: bool, cx: &mut Context<Self>) {
         if self.processes != processes {
             self.processes = processes;
+            self.focus_table = true;
             self.detail_scroll = Default::default();
             std::mem::swap(&mut self.list, &mut self.other_list);
             cx.emit(GroupingChanged);
@@ -170,33 +162,42 @@ impl ApplicationsView {
         if self.processes {
             process_rows(
                 source,
+                &self.accounts,
                 list.filter,
                 &list.query,
-                self.sort(),
-                self.selected_process,
+                self.active_sort,
+                list.selected.as_ref(),
             )
         } else {
             table_rows(
                 source,
+                &self.accounts,
                 list.filter,
                 &list.query,
-                self.sort(),
+                self.active_sort,
                 &self.expanded,
-                self.selected.as_deref(),
+                list.selected.as_ref(),
             )
         }
     }
 
+    fn process_icon(&self, app: &AppIdentity, process: &ProcessIdentity) -> super::AppIcon {
+        super::AppIcon {
+            process: self
+                .process_icons
+                .get(&process.id())
+                .cloned()
+                .unwrap_or_default(),
+            ..app.icon()
+        }
+    }
+
     pub(super) fn process_row(&self, row: usize, p: ProcessIdentity, app: AppIdentity) -> RowCells {
-        let id = p.id();
         let name = name_cell()
             .id(("process-name", row))
             .gap_2()
             .tooltip(self.row_tooltip(process_tooltip(&p)))
-            .when(!self.processes, |d| {
-                d.child(div().flex_none().w(px(super::EXPANDER)))
-            })
-            .child(app.icon());
+            .child(self.process_icon(&app, &p));
         let (name, pid) = if self.processes {
             let name = name
                 .child(div().min_w(px(0.)).truncate().child(p.name.to_string()))
@@ -206,12 +207,7 @@ impl ApplicationsView {
         } else {
             (expanded_process_name(name, &p, app.image), div())
         };
-        RowCells::new(name, Some(app.kind), pid)
-            .dim(p.exit.is_some())
-            .selects(
-                Selection::Process(id),
-                self.processes && self.selected_process == Some(id),
-            )
+        RowCells::new(name, Some(app.kind), pid).dim(p.exit.is_some())
     }
 
     // Row indices belong to the displayed sample, which can differ from the
@@ -272,13 +268,15 @@ impl ApplicationsView {
                     )
             });
         let mut detail = panel()
-            .child(heading(process.name.to_string()).pr(px(24.)))
-            .child(
+            .child(super::detail_heading(
+                process.name,
+                self.process_icon(&app, &process),
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .flex_wrap()
+                    .when(tr::rtl(), |d| d.flex_row_reverse())
                     .child(muted(format!("PID {}", process.pid)))
                     .child(muted(format!(
                         "{} {}",
@@ -289,7 +287,7 @@ impl ApplicationsView {
                         }
                     )))
                     .children(process.role.map(role_badge)),
-            )
+            ))
             .child(
                 div()
                     .id("process-owner")
