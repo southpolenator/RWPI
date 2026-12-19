@@ -208,14 +208,6 @@ mod imp {
     const KERNEL_NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
     /// `KERNEL_NETWORK_KEYWORD_IPV4 | KERNEL_NETWORK_KEYWORD_IPV6`.
     const KEYWORD_IP: u64 = 0x10 | 0x20;
-    /// Data sent: TCP over IPv4 and IPv6, UDP over IPv4 and IPv6. Every one of
-    /// these events starts with the owning process's ID and the bytes (`%1`, `%2`
-    /// of their messages), so they are read at fixed offsets: decoding by name
-    /// (TDH) costs ~6 µs per event, and busy links send thousands per second.
-    const NETWORK_SENT: [u16; 4] = [10, 26, 42, 58];
-    /// Data received, likewise. (Event 18, "copied on behalf of user", repeats
-    /// received data and is left out.)
-    const NETWORK_RECEIVED: [u16; 4] = [11, 27, 43, 59];
     /// `Microsoft-Windows-Kernel-Disk`.
     const KERNEL_DISK: GUID = GUID::from_u128(0xc7bde69a_e1e0_4177_b6ef_283ad1525271);
     /// The provider declares no keywords; its events (read, write, flush) carry
@@ -638,31 +630,71 @@ mod imp {
         events: std::sync::atomic::AtomicU64,
     }
 
+    /// TCP and UDP send/receive events start with PID, size, destination and
+    /// source. Both addresses are in network byte order. Reading fixed offsets
+    /// avoids a TDH property lookup per packet on busy links.
+    fn network_event(id: u16, data: &[u8]) -> Option<(u32, u32, bool, bool)> {
+        // Event 18 ("copied on behalf of user") repeats received data.
+        let (sent, ipv6) = match id {
+            10 | 42 => (true, false),
+            11 | 43 => (false, false),
+            26 | 58 => (true, true),
+            27 | 59 => (false, true),
+            _ => return None,
+        };
+        let (pid, data) = data.split_first_chunk::<4>()?;
+        let (size, addresses) = data.split_first_chunk::<4>()?;
+        let loopback = if ipv6 {
+            let (dst, src) = addresses.split_first_chunk::<16>()?;
+            let src = src.first_chunk::<16>()?;
+            // Dual-stack sockets can report IPv4-mapped loopback addresses.
+            [dst, src]
+                .into_iter()
+                .any(|addr| std::net::Ipv6Addr::from(*addr).to_canonical().is_loopback())
+        } else {
+            let pair = addresses.first_chunk::<8>()?;
+            pair[0] == 127 || pair[4] == 127
+        };
+        Some((
+            u32::from_le_bytes(*pid),
+            u32::from_le_bytes(*size),
+            sent,
+            loopback,
+        ))
+    }
+
     impl Consumer for TrafficCounter {
         fn on_event(&self, record: &EVENT_RECORD) {
             if record.EventHeader.ProviderId != KERNEL_NETWORK {
                 return;
             }
             let id = record.EventHeader.EventDescriptor.Id;
-            let sent = NETWORK_SENT.contains(&id);
-            if !sent && !NETWORK_RECEIVED.contains(&id) {
+            if record.UserData.is_null() {
                 return;
             }
-            if record.UserDataLength < 8 || record.UserData.is_null() {
+            // SAFETY: ETW keeps UserDataLength bytes valid during this callback.
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    record.UserData.cast::<u8>(),
+                    usize::from(record.UserDataLength),
+                )
+            };
+            let Some((pid, size, sent, loopback)) = network_event(id, data) else {
                 return;
-            }
-            // SAFETY: the record's user data holds `UserDataLength` (≥ 8) bytes,
-            // valid for this callback; read unaligned, as bytes.
-            let data = unsafe { std::slice::from_raw_parts(record.UserData.cast::<u8>(), 8) };
-            let [pid, size] =
-                [&data[..4], &data[4..]].map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            };
             self.events.fetch_add(1, Ordering::Relaxed);
             self.by_pid.add(record.EventHeader.TimeStamp, |by_pid| {
                 let traffic = by_pid.entry(pid).or_default();
                 if sent {
                     traffic.sent += u64::from(size);
+                    if loopback {
+                        traffic.loopback_sent += u64::from(size);
+                    }
                 } else {
                     traffic.received += u64::from(size);
+                    if loopback {
+                        traffic.loopback_received += u64::from(size);
+                    }
                 }
             });
         }
@@ -1376,6 +1408,39 @@ mod imp {
             assert_eq!(shares[&7].fair, 50 + 20 + 300);
             assert_eq!(shares[&8].fair, 50);
             assert_eq!(allocations.iter().map(|a| a.size).sum::<u64>(), 820);
+        }
+
+        #[test]
+        fn network_events_identify_loopback_in_either_direction() {
+            let mut data = [0u8; 40];
+            data[..4].copy_from_slice(&123u32.to_le_bytes());
+            data[4..8].copy_from_slice(&456u32.to_le_bytes());
+            for id in [10, 11, 42, 43] {
+                let sent = matches!(id, 10 | 42);
+                data[8..16].copy_from_slice(&[192, 0, 2, 127, 10, 0, 0, 1]);
+                assert_eq!(
+                    network_event(id, &data[..16]),
+                    Some((123, 456, sent, false))
+                );
+                data[12] = 127;
+                assert_eq!(network_event(id, &data[..16]), Some((123, 456, sent, true)));
+                data[8..16].copy_from_slice(&[127, 1, 2, 3, 10, 0, 0, 1]);
+                assert_eq!(network_event(id, &data[..16]), Some((123, 456, sent, true)));
+                assert_eq!(network_event(id, &data[..15]), None);
+            }
+            for id in [26, 27, 58, 59] {
+                let sent = matches!(id, 26 | 58);
+                data[8..24].copy_from_slice(&0x20010db8000000000000000000000001u128.to_be_bytes());
+                data[24..].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                assert_eq!(network_event(id, &data), Some((123, 456, sent, true)));
+                data[39] = 2;
+                assert_eq!(network_event(id, &data), Some((123, 456, sent, false)));
+                let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+                data[8..24].copy_from_slice(&mapped.octets());
+                assert_eq!(network_event(id, &data), Some((123, 456, sent, true)));
+                assert_eq!(network_event(id, &data[..39]), None);
+            }
+            assert_eq!(network_event(18, &data), None);
         }
 
         #[test]

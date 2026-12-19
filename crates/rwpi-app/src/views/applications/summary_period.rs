@@ -54,10 +54,6 @@ pub(super) fn traffic_of(
     network.sum(&ids)
 }
 
-fn total(t: Traffic) -> u64 {
-    t.received + t.sent
-}
-
 struct Source<'a> {
     period: &'a CpuPeriod,
     memory: Option<&'a MemoryData>,
@@ -110,8 +106,9 @@ impl Source<'_> {
     }
 
     fn traffic(&self, processes: &[usize]) -> u64 {
-        self.network
-            .map_or(0, |n| total(traffic_of(self.period, n, processes)))
+        self.network.map_or(0, |n| {
+            traffic_of(self.period, n, processes).external_bytes()
+        })
     }
 }
 
@@ -321,7 +318,7 @@ pub(super) fn row(
         })
     };
     let data = |processes: &[usize]| {
-        network(view).map(|n| format_bytes(total(traffic_of(period, n, processes))))
+        network(view).map(|n| format_bytes(traffic_of(period, n, processes).external_bytes()))
     };
     Some(match row {
         TableRow::Totals => {
@@ -423,7 +420,7 @@ pub(super) fn detail(
                     units.cpu(period.share(p.totals.time())),
                     network.map_or_else(
                         || format_share(period.share(p.totals.kernel)),
-                        |n| format_bytes(total(traffic_of(period, n, &[i]))),
+                        |n| format_bytes(traffic_of(period, n, &[i]).external_bytes()),
                     ),
                 ],
             )
@@ -447,7 +444,7 @@ pub(super) fn detail(
             tr::data(),
             network.map_or_else(
                 || UNKNOWN.to_string(),
-                |n| format_bytes(total(traffic_of(period, n, &app.processes))),
+                |n| format_bytes(traffic_of(period, n, &app.processes).external_bytes()),
             ),
             Page::Network,
         ),
@@ -519,6 +516,39 @@ pub(super) fn detail(
 mod tests {
     use super::*;
     use rwpi_data::model::attribution::{Attribution, ProcessAttribution};
+
+    #[test]
+    fn period_summary_excludes_loopback_from_exited_processes() {
+        let process = ProcessTotals {
+            pid: 10,
+            exit: Some(Default::default()),
+            ..Default::default()
+        };
+        let traffic = Traffic {
+            received: 100,
+            sent: 200,
+            loopback_received: 100,
+            loopback_sent: 150,
+        };
+        let network = NetworkPeriod {
+            processes: [(instance(&process), traffic)].into(),
+            ..Default::default()
+        };
+        let period = CpuPeriod {
+            processes: vec![process],
+            ..Default::default()
+        };
+        let source = Source {
+            period: &period,
+            network: Some(&network),
+            memory: None,
+            disk: None,
+            gpu: None,
+            npu: None,
+        };
+        assert_eq!(source.traffic(&[0]), 50);
+        assert_eq!(traffic_of(&period, &network, &[0]), traffic);
+    }
 
     #[test]
     fn period_ram_skips_exits_and_reused_pids() {

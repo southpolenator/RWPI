@@ -152,6 +152,18 @@ pub struct Throughput {
 }
 
 impl Throughput {
+    fn from_bytes(received: u64, sent: u64, interval: Duration) -> Self {
+        let seconds = interval.as_secs_f64();
+        if seconds > 0. {
+            Self {
+                received: received as f64 / seconds,
+                sent: sent as f64 / seconds,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
     pub fn total(self) -> f64 {
         self.received + self.sent
     }
@@ -544,12 +556,37 @@ pub struct OwnedSocket {
 pub struct Traffic {
     pub received: u64,
     pub sent: u64,
+    /// Subsets of the totals above, counted before events are grouped by PID.
+    pub loopback_received: u64,
+    pub loopback_sent: u64,
 }
 
 impl Traffic {
+    pub fn external_received(self) -> u64 {
+        self.received.saturating_sub(self.loopback_received)
+    }
+
+    pub fn external_sent(self) -> u64 {
+        self.sent.saturating_sub(self.loopback_sent)
+    }
+
+    pub fn external_bytes(self) -> u64 {
+        self.external_received() + self.external_sent()
+    }
+
+    pub fn external_rate(self, interval: Duration) -> Throughput {
+        Throughput::from_bytes(self.external_received(), self.external_sent(), interval)
+    }
+
+    pub fn loopback_rate(self, interval: Duration) -> Throughput {
+        Throughput::from_bytes(self.loopback_received, self.loopback_sent, interval)
+    }
+
     pub fn add(&mut self, other: Traffic) {
         self.received += other.received;
         self.sent += other.sent;
+        self.loopback_received += other.loopback_received;
+        self.loopback_sent += other.loopback_sent;
     }
 
     pub fn is_empty(self) -> bool {
@@ -617,9 +654,9 @@ impl SocketCounts {
     rkyv::Deserialize,
 )]
 pub struct ProcessNetwork {
-    /// Bytes per second; `None` when traffic is not measured (not elevated).
+    /// Non-loopback bytes per second, or `None` when traffic is not measured.
     pub throughput: Option<Throughput>,
-    /// Bytes over the interval.
+    /// Raw interval counters, including the loopback subset.
     pub traffic: Traffic,
     pub counts: SocketCounts,
     pub sockets: Vec<Socket>,
@@ -644,8 +681,7 @@ pub struct AppsNetwork {
     pub interval: Duration,
     /// Traffic per process is measured (an event trace, elevated).
     pub traffic: bool,
-    /// Traffic of processes that were not in the process list (they started and
-    /// exited unseen), bytes per second.
+    /// Non-loopback bytes per second of processes that started and exited unseen.
     pub unattributed: Throughput,
     /// TCP connections owned by no process (closed ones waiting out `TIME_WAIT`).
     pub orphaned: u32,
@@ -782,25 +818,14 @@ pub fn apps_network(
         p.counts.count(&owned.socket);
         p.sockets.push(owned.socket);
     }
-    let seconds = interval.as_secs_f64();
-    let rate = |t: Traffic| {
-        if seconds > 0. {
-            Throughput {
-                received: t.received as f64 / seconds,
-                sent: t.sent as f64 / seconds,
-            }
-        } else {
-            Throughput::default()
-        }
-    };
     for (&pid, &t) in traffic.into_iter().flatten() {
         match (pid != 0).then(|| instance(pid)).flatten() {
             Some(id) => {
                 let p = network.processes.entry(id).or_insert_with(|| new(true));
                 p.traffic.add(t);
-                p.throughput = Some(rate(p.traffic));
+                p.throughput = Some(p.traffic.external_rate(interval));
             }
-            None => network.unattributed.add(rate(t)),
+            None => network.unattributed.add(t.external_rate(interval)),
         }
     }
     network
@@ -980,6 +1005,7 @@ mod tests {
                 Traffic {
                     received: 4000,
                     sent: 200,
+                    ..Traffic::default()
                 },
             ),
             (
@@ -987,6 +1013,7 @@ mod tests {
                 Traffic {
                     received: 100,
                     sent: 0,
+                    ..Traffic::default()
                 },
             ),
         ]
@@ -1035,7 +1062,8 @@ mod tests {
             both.traffic,
             Traffic {
                 received: 4000,
-                sent: 200
+                sent: 200,
+                ..Traffic::default()
             }
         );
 
@@ -1051,6 +1079,58 @@ mod tests {
     }
 
     #[test]
+    fn loopback_is_a_subset_across_processes_and_intervals() {
+        let a = id(7, 1);
+        let b = id(8, 2);
+        let processes = [(a, true), (b, true)];
+        let local = Traffic {
+            received: 300,
+            sent: 200,
+            loopback_received: 300,
+            loopback_sent: 200,
+        };
+        let mixed = Traffic {
+            received: 125,
+            sent: 90,
+            loopback_received: 25,
+            loopback_sent: 40,
+        };
+        let batch = HashMap::from([(7, local), (8, mixed), (0, local)]);
+        let span = Duration::from_secs(2);
+        let live = apps_network(instance_of_pid(&processes), &[], Some(&batch), span);
+        let row = live.sum(&[a, b]);
+        assert_eq!(
+            row.throughput,
+            Some(Throughput {
+                received: 50.,
+                sent: 25.
+            })
+        );
+        assert_eq!(live.unattributed, Throughput::default());
+        assert_eq!(live.sum(&[a]).throughput, Some(Throughput::default()));
+        assert_eq!(
+            row.traffic.loopback_rate(span),
+            Throughput {
+                received: 162.5,
+                sent: 120.
+            }
+        );
+        assert_eq!(row.throughput.expect("measured").total(), 75.);
+        assert_eq!(
+            row.traffic.external_rate(Duration::ZERO),
+            Throughput::default()
+        );
+        assert_eq!(live.sum(&[a]).traffic.external_bytes(), 0);
+        let mut period = NetworkPeriod::default();
+        for _ in 0..2 {
+            period.add(instance_of_pid(&processes), &batch, span);
+        }
+        assert_eq!(period.sum(&[a, b]).external_bytes(), 300);
+        assert_eq!(period.sum(&[a, b]).loopback_sent, 480);
+        assert_eq!(period.unattributed.external_bytes(), 0);
+    }
+
+    #[test]
     fn a_period_adds_traffic_up_per_instance() {
         let traffic = |pairs: &[(u32, u64)]| -> HashMap<u32, Traffic> {
             pairs
@@ -1061,6 +1141,7 @@ mod tests {
                         Traffic {
                             received: bytes,
                             sent: bytes / 2,
+                            ..Traffic::default()
                         },
                     )
                 })
@@ -1087,7 +1168,8 @@ mod tests {
             period.processes[&id(8, 1)],
             Traffic {
                 received: 20,
-                sent: 10
+                sent: 10,
+                ..Traffic::default()
             }
         );
         // PID 0 (no owner) and unknown PIDs are counted, not attributed.
@@ -1095,7 +1177,8 @@ mod tests {
             period.unattributed,
             Traffic {
                 received: 8,
-                sent: 3
+                sent: 3,
+                ..Traffic::default()
             }
         );
         assert_eq!(period.sum(&[id(7, 1), id(7, 9)]).received, 140);

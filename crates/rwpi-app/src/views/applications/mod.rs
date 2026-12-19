@@ -266,6 +266,8 @@ sortable_columns! {
     Exited,
     /// Bytes received per second.
     Received,
+    LoopbackReceived,
+    LoopbackSent,
     /// Bytes sent per second.
     Sent,
     /// Bytes received and sent per second.

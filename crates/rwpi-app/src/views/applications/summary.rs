@@ -146,7 +146,7 @@ fn power_of(cpu: &AppsCpu, energy: Option<&AppsEnergy>, processes: &[usize]) -> 
 }
 
 impl Source<'_> {
-    /// Bytes received and sent per second by `processes`; 0 without traffic.
+    /// Non-loopback bytes per second for the processes in this row.
     fn traffic(&self, processes: &[usize]) -> f64 {
         self.network
             .and_then(|n| super::network::use_of(self.cpu, n, processes).throughput)
@@ -292,8 +292,7 @@ pub(super) fn columns(
         }),
     ];
     if traffic {
-        columns
-            .push(col(Column::Network, tr::network(), COL_NETWORK).tip(tr::summary_network_tip()));
+        columns.push(col(Column::Network, tr::network(), COL_NETWORK).tip(tr::network_tip()));
     }
     columns.push(disk_column(disk, COL_DISK));
     if gpu {
@@ -912,6 +911,69 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn summary_ranks_external_traffic_above_busy_loopback() {
+        use rwpi_data::model::network::{apps_network, Traffic};
+        let cpu = AppsCpu {
+            processes: vec![
+                ProcessCpu {
+                    pid: 1,
+                    ..Default::default()
+                },
+                ProcessCpu {
+                    pid: 2,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let traffic = [
+            (
+                1,
+                Traffic {
+                    received: 5000,
+                    loopback_received: 5000,
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                Traffic {
+                    sent: 300,
+                    loopback_sent: 100,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into();
+        let network = apps_network(
+            |pid| {
+                Some(ProcessId {
+                    pid,
+                    create_time: 0,
+                })
+            },
+            &[],
+            Some(&traffic),
+            std::time::Duration::from_secs(2),
+        );
+        let source = Source {
+            cpu: &cpu,
+            network: Some(&network),
+            memory: None,
+            disk: None,
+            gpu: None,
+            npu: None,
+            energy: None,
+        };
+        assert_eq!(source.traffic(&[0]), 0.);
+        assert_eq!(source.traffic(&[0, 1]), 100.);
+        assert_eq!(
+            source.compare_processes(0, 1, Column::Network),
+            Ordering::Less
+        );
+    }
 
     #[test]
     fn summary_counts_each_visible_process_once() {

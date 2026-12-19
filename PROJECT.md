@@ -1056,7 +1056,7 @@ Applications › Network page lists sockets unelevated and traffic only elevated
 | IP configuration: IPv4 / IPv6 addresses, gateways, DNS servers and suffix, DHCP | `GetAdaptersAddresses` (~13–35 ms) |
 | When to list again | `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange` set a flag; an adapter that is gone or disconnected in `GetIfEntry2` does too |
 | Sockets and their owning process: TCP connections and listeners, UDP endpoints, IPv4 and IPv6 | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)`, `GetExtendedUdpTable(UDP_TABLE_OWNER_PID)` (~1 ms for ~150 sockets) |
-| Bytes sent and received per process (elevated) | real-time trace session (`etw.rs`, `NetworkEvents`) with `Microsoft-Windows-Kernel-Network`, keywords IPv4 and IPv6; events 10/26 (TCP sent), 11/27 (TCP received), 42/58 (UDP sent), 43/59 (UDP received). The provider has no manifest templates: every one of these events starts with the owning PID and the byte count (`%1`, `%2` of their messages), read at fixed offsets and added up per PID in the consumer callback, no queue |
+| Bytes sent and received per process (elevated) | real-time trace session (`etw.rs`, `NetworkEvents`) with `Microsoft-Windows-Kernel-Network`, keywords IPv4 and IPv6; events 10/26 (TCP sent), 11/27 (TCP received), 42/58 (UDP sent), 43/59 (UDP received). The callback reads the owning PID, byte count, destination and source at fixed offsets and adds the bytes to per-PID counters |
 
 Throughput is computed between two readings of the counters, like the CPU loads:
 over the time since the previous sample, or over a fresh 200 ms span when that is
@@ -1093,8 +1093,22 @@ page shows sockets only, with the "Restart as administrator" link; Summary shows
 Network column only where traffic is measured (it demands the network part only
 when elevated). Traffic of PIDs not in the CPU sample (processes that started and
 exited between samples) is reported as unattributed; closed connections waiting
-out `TIME_WAIT` (PID 0) as owned by no process. Loopback traffic is in the trace's
-figures but not in the adapters' counters.
+out `TIME_WAIT` (PID 0) as owned by no process. Summary and Network both
+exclude loopback from Total, Received, Sent, average rate, composition bars,
+sorting by these measures and the unattributed traffic note. Network shows
+loopback in two separate sortable columns and in the detail panel (rates
+on Last refresh, bytes on Since clear). Connection counts and the socket
+list include local connections. Applications and Processes use the same rules.
+
+The trace classifies each event before grouping by PID. Either endpoint
+in `127.0.0.0/8` or `::1` counts as loopback, including IPv4-mapped IPv6
+addresses. This works for mixed traffic and sockets closed before refresh.
+The service sends inclusive counters and their loopback subsets (`Traffic`,
+protocol 14). The UI computes external throughput from the difference in
+bytes before rounding. Since clear uses the same subtraction on accumulated
+bytes. Both pages count connections to other addresses, including the
+machine's own LAN address, as external traffic. Adapter counters are
+independent.
 
 **Over a period** ("Since clear", the Period switch shared with Summary and CPU):
 Windows keeps no running total of traffic per process, as it does for processor
@@ -1109,11 +1123,17 @@ with "Only while shown" it stops (`pause`) and the period says for how much of
 it traffic was counted (`NetworkPeriod::covered`). The page then lists the
 period's applications (exited ones included) with data received, sent and in
 total and the average rate over the counted time; Summary's Network column
-becomes the data since the clear and its CPU column the average over the period.
+becomes the non-loopback data since the clear and its CPU column the average over the period.
 Unelevated, there is no traffic over a period: the Network page shows only a
 notice with the "Restart as administrator" link, and Summary says that network
 use per application needs administrator rights. Tested end to end, elevated:
 `app_network::imp::tests::period_counts_traffic_while_paused_only_when_always`.
+To check IPv4 and IPv6 TCP and UDP on loopback, run the following test
+alone, elevated or with `RWPI_TEST_THROUGH_SERVICE=1` and a matching service.
+
+```powershell
+cargo test --release -p rwpi-data --lib -- loopback_is_counted_only_in_loopback_columns --ignored
+```
 
 Cost, release build, unelevated, 2 listed adapters: a throughput reading ~0.6 ms
 (two `GetIfEntry2`), listing again ~13–35 ms on a change notification, a full
@@ -1134,6 +1154,25 @@ holds the session as RWPI does, with traffic from a separate process:
 Starting the session takes ~1 ms; buffers are 64 KB (~1,300 events each), up to
 64 of them; decoding is a fixed-offset read and a hash-map update per event. The
 trace counted the bytes moved exactly (sent and received, loopback included).
+
+**CPU cost of separating loopback** (release build, user + kernel CPU time).
+A local comparison with the previous build alternated the order of the
+two builds in each pair. The refresh benchmark encoded and decoded a
+service answer for 64 active PIDs, updated the period, grouped traffic and
+sockets for 400 processes in 200 apps and formatted 30 visible rows (three
+rates before, five after). It excluded pipe I/O, GPUI layout and painting.
+Medians of ten runs per build:
+
+| Work | Before | With loopback columns |
+|---|---:|---:|
+| Event callback, 20 million synthetic TCP/UDP events per run, both address families | 18.0 ns/event | 20.3 ns/event |
+| Network refresh using an existing socket list, 10,000 per run | 46.9 µs | 53.1 µs |
+| Network refresh including Windows socket enumeration (321–331 sockets), 1,000 per run | 0.938 ms | 0.953 ms |
+
+The last difference is one Windows CPU accounting tick per 1,000 refreshes.
+In a separate 20-pair run with more variation in system load and socket
+count, the median paired difference was zero. Event processing runs
+continuously while counting, separately from the refresh.
 
 ### Disk data sources
 

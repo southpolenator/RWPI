@@ -1339,7 +1339,13 @@ mod tests {
     use super::*;
 
     fn traffic(received: u64) -> HashMap<u32, Traffic> {
-        HashMap::from([(7, Traffic { received, sent: 0 })])
+        HashMap::from([(
+            7,
+            Traffic {
+                received,
+                ..Traffic::default()
+            },
+        )])
     }
 
     fn received(batch: &HashMap<u32, Traffic>) -> u64 {

@@ -11,6 +11,7 @@ use rwpi_data::model::cpu_period::{format_period, CpuPeriod, ProcessTotals};
 use rwpi_data::model::memory::format_bytes;
 use rwpi_data::model::network::{format_throughput, NetworkPeriod, Traffic};
 
+use super::network::COL_LOOPBACK;
 use super::summary_period::traffic_of;
 use super::Note;
 use super::{
@@ -31,16 +32,14 @@ const COL_RATE: f32 = 104.;
 const RECEIVED_COLOR: u32 = theme::SERIES[0];
 const SENT_COLOR: u32 = theme::SERIES[1];
 
-fn total(t: Traffic) -> u64 {
-    t.received + t.sent
-}
-
 /// Compares two amounts by `column`, smallest first.
 fn compare(a: Traffic, b: Traffic, column: Column) -> Ordering {
     match column {
-        Column::Received => a.received.cmp(&b.received),
-        Column::Sent => a.sent.cmp(&b.sent),
-        _ => total(a).cmp(&total(b)),
+        Column::Received => a.external_received().cmp(&b.external_received()),
+        Column::Sent => a.external_sent().cmp(&b.external_sent()),
+        Column::LoopbackReceived => a.loopback_received.cmp(&b.loopback_received),
+        Column::LoopbackSent => a.loopback_sent.cmp(&b.loopback_sent),
+        _ => a.external_bytes().cmp(&b.external_bytes()),
     }
 }
 
@@ -115,6 +114,13 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
         col(Column::Network, tr::total(), COL_BYTES).tip(tr::period_traffic_tip()),
         col(Column::Received, tr::received(), COL_BYTES),
         col(Column::Sent, tr::sent(), COL_BYTES),
+        col(
+            Column::LoopbackReceived,
+            tr::loopback_received(),
+            COL_LOOPBACK,
+        )
+        .tip(tr::loopback_received_tip()),
+        col(Column::LoopbackSent, tr::loopback_sent(), COL_LOOPBACK).tip(tr::loopback_sent_tip()),
         col(Column::Average, tr::avg_rate(), COL_RATE).tip(tr::average_traffic_tip()),
     ]
 }
@@ -134,11 +140,13 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
     lines.extend(super::period::lines(view, true));
     if let Some((_, network)) = data(view) {
         let all = network.total();
-        let (received, sent) = (format_bytes(all.received), format_bytes(all.sent));
-        lines.push(Note::info(
-            tr::traffic_counted(&received, &sent, format_period(network.covered)),
-            tr::in_received_out_sent(&received, &sent),
-        ));
+        let (received, sent) = (
+            format_bytes(all.external_received()),
+            format_bytes(all.external_sent()),
+        );
+        let mut line = tr::traffic_counted(&received, &sent, format_period(network.covered));
+        line.push_str(tr::loopback_note());
+        lines.push(Note::info(line, tr::in_received_out_sent(&received, &sent)));
     }
     lines.push(Note::legend(&[
         (tr::received(), RECEIVED_COLOR),
@@ -151,7 +159,7 @@ pub(super) fn status(view: &ApplicationsView) -> Vec<Note> {
 fn average(t: Traffic, network: &NetworkPeriod) -> String {
     let seconds = network.covered.as_secs_f64();
     if seconds > 0. {
-        format_throughput(total(t) as f64 / seconds)
+        format_throughput(t.external_bytes() as f64 / seconds)
     } else {
         "–".into()
     }
@@ -161,19 +169,21 @@ fn parts(t: Traffic) -> [Part; 2] {
     [
         Part {
             color: RECEIVED_COLOR,
-            amount: t.received as f64,
+            amount: t.external_received() as f64,
         },
         Part {
             color: SENT_COLOR,
-            amount: t.sent as f64,
+            amount: t.external_sent() as f64,
         },
     ]
 }
 
 fn cells(row: RowCells, t: Traffic, network: &NetworkPeriod, height: f32) -> RowCells {
-    row.child(cell(format_bytes(total(t))).font_weight(FontWeight::SEMIBOLD))
-        .child(cell(format_bytes(t.received)))
-        .child(cell(format_bytes(t.sent)))
+    row.child(cell(format_bytes(t.external_bytes())).font_weight(FontWeight::SEMIBOLD))
+        .child(cell(format_bytes(t.external_received())))
+        .child(cell(format_bytes(t.external_sent())))
+        .child(cell(format_bytes(t.loopback_received)))
+        .child(cell(format_bytes(t.loopback_sent)))
         .child(cell(average(t, network)))
         .child(bar_cell(composition_bar(&parts(t), px(height))))
 }
@@ -228,7 +238,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
         .iter()
         .map(|&i| (&period.processes[i], traffic_of(period, network, &[i])))
         .collect();
-    processes.sort_by_key(|p| std::cmp::Reverse(total(p.1)));
+    processes.sort_by_key(|p| std::cmp::Reverse(p.1.external_bytes()));
     let more_processes = processes.len().saturating_sub(DETAIL_PROCESSES);
     let process_rows: Vec<Div> = processes
         .iter()
@@ -237,9 +247,9 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             small_row(
                 process_label(&(*p).into()),
                 [
-                    format_bytes(t.received),
-                    format_bytes(t.sent),
-                    format_bytes(total(*t)),
+                    format_bytes(t.external_received()),
+                    format_bytes(t.external_sent()),
+                    format_bytes(t.external_bytes()),
                 ],
             )
         })
@@ -265,17 +275,25 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(
                 big_numbers()
-                    .child(big_number(tr::received(), format_bytes(t.received)))
-                    .child(big_number(tr::sent(), format_bytes(t.sent))),
+                    .child(big_number(
+                        tr::received(),
+                        format_bytes(t.external_received()),
+                    ))
+                    .child(big_number(tr::sent(), format_bytes(t.external_sent()))),
             )
             .child(heading(tr::received_and_sent()))
             .child(breakdown_detail(
                 &[
-                    bytes(tr::received(), RECEIVED_COLOR, t.received),
-                    bytes(tr::sent(), SENT_COLOR, t.sent),
+                    bytes(tr::received(), RECEIVED_COLOR, t.external_received()),
+                    bytes(tr::sent(), SENT_COLOR, t.external_sent()),
                 ],
-                total(t) as f64,
+                t.external_bytes() as f64,
             ))
+            .child(kv(
+                tr::loopback_received(),
+                format_bytes(t.loopback_received),
+            ))
+            .child(kv(tr::loopback_sent(), format_bytes(t.loopback_sent)))
             .child(kv(tr::average_rate(), average(t, network)))
             .child(kv(
                 tr::processes(),
@@ -295,4 +313,44 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 d.child(muted(tr::smb_note()))
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_transfers_do_not_raise_the_average_or_external_sort_order() {
+        let local = Traffic {
+            received: 475069,
+            sent: 475069,
+            loopback_received: 475069,
+            loopback_sent: 475069,
+        };
+        let mixed = Traffic {
+            received: 150,
+            sent: 125,
+            loopback_received: 50,
+            loopback_sent: 25,
+        };
+        let period = NetworkPeriod {
+            covered: std::time::Duration::from_secs(2),
+            ..Default::default()
+        };
+        assert_eq!(average(local, &period), "0 bps");
+        assert_eq!(average(mixed, &period), "800 bps");
+        assert_eq!(parts(local).map(|part| part.amount), [0., 0.]);
+        assert_eq!(parts(mixed).map(|part| part.amount), [100., 100.]);
+        for column in [
+            Column::Network,
+            Column::Received,
+            Column::Sent,
+            Column::Average,
+        ] {
+            assert_eq!(compare(local, mixed, column), Ordering::Less);
+        }
+        for column in [Column::LoopbackReceived, Column::LoopbackSent] {
+            assert_eq!(compare(local, mixed, column), Ordering::Greater);
+        }
+    }
 }

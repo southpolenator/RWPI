@@ -34,6 +34,7 @@ use crate::{
 };
 
 const COL_RATE: f32 = 96.;
+pub(super) const COL_LOOPBACK: f32 = 108.;
 const COL_COUNT: f32 = 80.;
 /// Sockets listed in the detail panel.
 const DETAIL_SOCKETS: usize = 30;
@@ -65,6 +66,12 @@ fn compare(a: &ProcessNetwork, b: &ProcessNetwork, column: Column) -> Ordering {
     match column {
         Column::Received => rate(a, |t| t.received).total_cmp(&rate(b, |t| t.received)),
         Column::Sent => rate(a, |t| t.sent).total_cmp(&rate(b, |t| t.sent)),
+        // Every process in this sample has the same interval.
+        Column::LoopbackReceived => a
+            .traffic
+            .loopback_received
+            .cmp(&b.traffic.loopback_received),
+        Column::LoopbackSent => a.traffic.loopback_sent.cmp(&b.traffic.loopback_sent),
         Column::Listening => a.counts.listening.cmp(&b.counts.listening),
         Column::Udp => a.counts.udp.cmp(&b.counts.udp),
         Column::Connections => a.counts.connections.cmp(&b.counts.connections),
@@ -143,6 +150,14 @@ pub(super) fn columns(traffic: bool) -> Vec<ColumnSpec> {
             col(Column::Network, tr::total(), COL_RATE).tip(tr::network_tip()),
             col(Column::Received, tr::received(), COL_RATE).tip(tr::received_tip()),
             col(Column::Sent, tr::sent(), COL_RATE).tip(tr::sent_tip()),
+            col(
+                Column::LoopbackReceived,
+                tr::loopback_received(),
+                COL_LOOPBACK,
+            )
+            .tip(tr::loopback_received_tip()),
+            col(Column::LoopbackSent, tr::loopback_sent(), COL_LOOPBACK)
+                .tip(tr::loopback_sent_tip()),
         ]);
     }
     columns.extend([
@@ -230,12 +245,16 @@ fn rate(n: &ProcessNetwork, f: fn(Throughput) -> f64) -> String {
         .map_or_else(|| "–".into(), |t| format_throughput(f(t)))
 }
 
-fn cells(row: RowCells, n: &ProcessNetwork, traffic: bool, height: f32) -> RowCells {
+fn cells(row: RowCells, n: &ProcessNetwork, network: &AppsNetwork, height: f32) -> RowCells {
+    let traffic = network.traffic;
     let c = n.counts;
     row.when(traffic, |row| {
+        let local = n.traffic.loopback_rate(network.interval);
         row.child(cell(rate(n, Throughput::total)).font_weight(FontWeight::SEMIBOLD))
             .child(cell(rate(n, |t| t.received)))
             .child(cell(rate(n, |t| t.sent)))
+            .child(cell(format_throughput(local.received)))
+            .child(cell(format_throughput(local.sent)))
     })
     .child(
         cell(format_count(c.connections.into()))
@@ -255,22 +274,21 @@ pub(super) fn row(
     cx: &mut Context<ApplicationsView>,
 ) -> Option<RowCells> {
     let (cpu, network) = (view.cpu.as_ref()?, view.network.as_ref()?);
-    let traffic = network.traffic;
     Some(match row {
         TableRow::Totals => {
             let (row, ids) = view.totals_row(&cpu.apps);
-            cells(row, &use_of(cpu, network, &ids), traffic, 8.)
+            cells(row, &use_of(cpu, network, &ids), network, 8.)
         }
         TableRow::App(app) => {
             let app = cpu.apps.get(app)?;
             let n = use_of(cpu, network, &app.processes);
-            cells(view.app_row(i, app.into(), cx), &n, traffic, 8.)
+            cells(view.app_row(i, app.into(), cx), &n, network, 8.)
         }
         TableRow::Process { app, process } => {
             let p = cpu.processes.get(process)?;
             let row = view.process_row(i, p.into(), cpu.apps.get(app)?.into());
             let n = network.sum(&[instance(p)]);
-            cells(row, &n, traffic, 6.)
+            cells(row, &n, network, 6.)
         }
         TableRow::Exited { app } => {
             let app = cpu.apps.get(app)?;
@@ -285,7 +303,7 @@ pub(super) fn row(
                 .map(|&i| cpu.processes[i].name.as_str())
                 .collect();
             let n = use_of(cpu, network, &exited);
-            cells(exited_row(i, &images), &n, traffic, 6.)
+            cells(exited_row(i, &images), &n, network, 6.)
         }
     })
 }
@@ -454,6 +472,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             ))
             .child(figures)
             .when_some(n.throughput, |d, t| {
+                let local = n.traffic.loopback_rate(network.interval);
                 d.child(heading(tr::received_and_sent()))
                     .child(breakdown_detail(
                         &[
@@ -462,9 +481,14 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                         ],
                         t.total(),
                     ))
+                    .child(kv(
+                        tr::loopback_received(),
+                        format_throughput(local.received),
+                    ))
+                    .child(kv(tr::loopback_sent(), format_throughput(local.sent)))
                     .child(muted(tr::traffic_interval(
-                        format_bytes(n.traffic.received),
-                        format_bytes(n.traffic.sent),
+                        format_bytes(n.traffic.external_received()),
+                        format_bytes(n.traffic.external_sent()),
                         format_period(network.interval),
                     )))
             })
@@ -511,4 +535,62 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 d.child(muted(tr::smb_note()))
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rwpi_data::model::network::{apps_network, Traffic};
+
+    #[test]
+    fn a_transfer_between_two_processes_in_one_app_only_appears_in_loopback_columns() {
+        let bytes = 158_000;
+        let traffic = [
+            (
+                1,
+                Traffic {
+                    sent: bytes,
+                    loopback_sent: bytes,
+                    ..Traffic::default()
+                },
+            ),
+            (
+                2,
+                Traffic {
+                    received: bytes,
+                    loopback_received: bytes,
+                    ..Traffic::default()
+                },
+            ),
+        ]
+        .into();
+        let id = |pid| ProcessId {
+            pid,
+            create_time: 1,
+        };
+        let sample = apps_network(
+            |pid| Some(id(pid)),
+            &[],
+            Some(&traffic),
+            std::time::Duration::from_secs(5),
+        );
+        let app = sample.sum(&[id(1), id(2)]);
+        assert_eq!(rate(&app, Throughput::total), "0 bps");
+        assert_eq!(rate(&app, |t| t.received), "0 bps");
+        assert_eq!(rate(&app, |t| t.sent), "0 bps");
+        let local = app.traffic.loopback_rate(sample.interval);
+        assert_eq!(format_throughput(local.received), "253 Kbps");
+        assert_eq!(format_throughput(local.sent), "253 Kbps");
+        assert_eq!(parts(&app).map(|part| part.amount), [0., 0.]);
+        let sender = sample.sum(&[id(1)]);
+        let receiver = sample.sum(&[id(2)]);
+        assert_eq!(
+            compare(&sender, &receiver, Column::LoopbackSent),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare(&sender, &receiver, Column::LoopbackReceived),
+            Ordering::Less
+        );
+    }
 }

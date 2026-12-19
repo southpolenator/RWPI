@@ -187,8 +187,8 @@ mod imp {
 
         /// Sends `BYTES` to itself over loopback TCP: this process both sends
         /// and receives them.
-        fn loopback_traffic() {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        fn loopback_traffic(address: &str) {
+            let listener = std::net::TcpListener::bind(address).expect("listen");
             let address = listener.local_addr().expect("address");
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("accept");
@@ -211,6 +211,53 @@ mod imp {
             sum
         }
 
+        /// Run alone so every byte charged to this test process is ours.
+        #[test]
+        #[ignore = "requires an elevated trace or RWPI_TEST_THROUGH_SERVICE=1"]
+        fn loopback_is_counted_only_in_loopback_columns() {
+            let mut p = privileged_for_tests().expect("privileged calls");
+            assert!(p.elevated(), "network tracing needs administrator rights");
+            let mut cpu = AppCpuCollector::new().expect("cpu");
+            let mut map = ProcessMap::new();
+            let mut net = AppNetworkCollector::new();
+            let reading = cpu.sample(None, &mut map, p.as_mut()).expect("sample");
+            let id = instances(&reading)
+                .into_iter()
+                .map(|(id, _)| id)
+                .find(|id| id.pid == std::process::id())
+                .expect("test process");
+            net.sample(&reading, p.as_mut())
+                .expect("start network trace");
+            for address in ["127.0.0.1:0", "[::1]:0"] {
+                net.reset_period(p.as_mut());
+                loopback_traffic(address);
+                {
+                    let udp = std::net::UdpSocket::bind(address).expect("bind");
+                    udp.set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("timeout");
+                    udp.send_to(&[1; 1000], udp.local_addr().expect("local address"))
+                        .expect("send");
+                    udp.recv(&mut [0; 1000]).expect("receive");
+                }
+                // ETW may deliver the final events after the sockets have closed.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut counted = Traffic::default();
+                let wanted = BYTES as u64 + 1000;
+                while counted.sent < wanted || counted.received < wanted {
+                    assert!(Instant::now() < deadline, "{address}: {counted:?}");
+                    std::thread::sleep(Duration::from_millis(100));
+                    let sample = net.sample(&reading, p.as_mut()).expect("network");
+                    let row = sample.sum(&[id]);
+                    assert_eq!(row.throughput.expect("measured").total(), 0., "{row:?}");
+                    counted.add(row.traffic);
+                }
+                assert!(counted.loopback_sent >= wanted && counted.loopback_received >= wanted);
+                let period = net.period(&reading, p.as_mut()).expect("period").sum(&[id]);
+                assert_eq!(period, counted);
+                assert_eq!(period.external_bytes(), 0);
+            }
+        }
+
         /// The period counts traffic while paused only when the trace runs
         /// always, and resets on Clear. Needs administrator rights; without them
         /// it checks only that no period is reported.
@@ -231,7 +278,7 @@ mod imp {
                 net.set_always(always, p.as_mut());
                 net.reset_period(p.as_mut());
                 net.pause(p.as_mut());
-                loopback_traffic();
+                loopback_traffic("127.0.0.1:0");
                 let wanted = if always { BYTES as u64 } else { 0 };
                 let counted = wait_for_counted(&mut cpu, &mut map, &mut net, p.as_mut(), wanted);
                 if always {
@@ -241,7 +288,7 @@ mod imp {
                     assert!(counted.sent < BYTES as u64, "{counted:?}");
                 }
                 // Counted while running again, after the pause.
-                loopback_traffic();
+                loopback_traffic("127.0.0.1:0");
                 let counted =
                     wait_for_counted(&mut cpu, &mut map, &mut net, p.as_mut(), BYTES as u64);
                 assert!(counted.sent >= BYTES as u64, "{counted:?}");

@@ -90,6 +90,14 @@ Expanding an application leaves the totals unchanged.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
 multiple entries because closing them together can free additional pages.
 
+With the RWPI service or administrator rights, **Summary** and **Network**
+show non-loopback traffic for both applications and processes. On **Network**,
+**Total** adds **Received** and **Sent**. The separate **↓ Loopback** and
+**↑ Loopback** columns show data exchanged over loopback on this computer.
+An app whose processes communicate only over loopback shows zero in the
+first three columns. **Last refresh** shows rates and **Since clear** shows
+byte counts and the average non-loopback rate.
+
 On **GPU › Last refresh**, the service or an elevated app can trace GPU
 allocations. **Memory** splits each resident allocation among the processes
 using it. With all processes shown, compare the total with **Dedicated**

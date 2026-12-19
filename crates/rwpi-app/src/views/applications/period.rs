@@ -215,10 +215,10 @@ pub(super) fn lines(view: &ApplicationsView, network: bool) -> Vec<Note> {
             short = Some(tr::traffic_counted_for_covered(&covered));
         }
         let unattributed = traffic.unattributed;
-        if !unattributed.is_empty() {
+        if unattributed.external_bytes() > 0 {
             text.push_str(&tr::unseen_traffic_amount(
-                format_bytes(unattributed.received),
-                format_bytes(unattributed.sent),
+                format_bytes(unattributed.external_received()),
+                format_bytes(unattributed.external_sent()),
             ));
             short.get_or_insert_with(|| tr::some_traffic_in_no_application().to_string());
         }
