@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, Along, Axis, Bounds, DispatchPhase, Div,
     ElementId, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollHandle,
+    Pixels, Point, ScrollAnchor, ScrollHandle,
 };
 
 use crate::theme;
@@ -33,6 +33,12 @@ impl Default for ScrollState {
             handle: ScrollHandle::new(),
             grab: Rc::default(),
         }
+    }
+}
+
+impl ScrollState {
+    pub fn anchor(&self) -> ScrollAnchor {
+        ScrollAnchor::for_handle(self.handle.clone())
     }
 }
 

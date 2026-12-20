@@ -76,9 +76,10 @@ bincode.workspace = true
 rmp-serde.workspace = true
 serde_json.workspace = true
 
-# Direct3D for the GPU test's helper processes.
+# Direct3D for GPU helpers and independent accounting for the build experiment.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
+    "Win32_System_JobObjects",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

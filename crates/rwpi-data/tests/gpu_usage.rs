@@ -41,8 +41,11 @@ mod imp {
     use rwpi_data::collectors::app_cpu::AppCpuCollector;
     use rwpi_data::collectors::app_gpu::AppGpuCollector;
     use rwpi_data::collectors::graphics::DeviceMemory;
+    use rwpi_data::collectors::process_history::ProcessHistoryCollector;
     use rwpi_data::model::gpu::GpuProcess;
+    use rwpi_data::model::process_history::Window;
     use rwpi_data::model::process_map::ProcessMap;
+    use rwpi_data::service::history::ProcessHistory;
     use windows::core::{Interface, HSTRING};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -487,9 +490,18 @@ mod imp {
         let mut privileged = rwpi_data::service::source::privileged_for_tests()?;
         let first = cpu.sample(None, &mut map, privileged.as_mut())?;
         collector.sample(&first).context("initial GPU sample")?;
+        let mut recorder = ProcessHistoryCollector::default();
+        let mut history = ProcessHistory::default();
+        let interval = Duration::from_secs(1);
+        history.push(recorder.sample(interval)?, Window::Five);
         std::thread::sleep(Duration::from_secs(1));
+        history.push(recorder.sample(interval)?, Window::Five);
         let second = cpu.sample(None, &mut map, privileged.as_mut())?;
         let apps = collector.sample(&second).context("GPU use per process")?;
+        let recorded = |h: &Helper| {
+            let id = apps.processes.keys().find(|id| id.pid == h.pid)?;
+            history.points(&[*id], false, None).last()?.usage
+        };
         let usage = |h: &Helper| {
             apps.processes
                 .iter()
@@ -528,6 +540,15 @@ mod imp {
             ("shared texture, opener (counted again)", &opener),
         ] {
             let extra = memory(usage(helper)?).saturating_sub(base);
+            let bytes = recorded(helper)
+                .and_then(|u| u.gpu_memory)
+                .context("GPU memory history")?;
+            let retained = bytes[usize::from(gpu.integrated)].saturating_sub(base);
+            check(
+                retained.abs_diff(SIZE) <= TOLERANCE,
+                format!("history {label}: {} over idle", mib(retained)),
+                &mut failures,
+            );
             check(
                 extra.abs_diff(SIZE) <= TOLERANCE,
                 format!("{label}: {} over idle, expected {}", mib(extra), mib(SIZE)),
@@ -542,6 +563,14 @@ mod imp {
         check(
             busy_share >= BUSY_SHARE,
             format!("busy helper: {:.1}%", busy_share * 100.),
+            &mut failures,
+        );
+        let gpu_percent = recorded(&busy)
+            .and_then(|u| u.rates?.gpu)
+            .context("GPU history")?;
+        check(
+            gpu_percent >= BUSY_SHARE * 100.,
+            format!("history busy helper: {gpu_percent:.1}%"),
             &mut failures,
         );
         check(

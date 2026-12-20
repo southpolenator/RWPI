@@ -195,7 +195,7 @@ pub fn installed_service() -> anyhow::Result<Option<InstalledService>> {
     let Some(mut service) = connect_installed(true)? else {
         return Ok(None);
     };
-    let history = if service.background()? == super::history::Background::OFF {
+    let history = if service.background()?.charts_stopped() {
         None
     } else {
         Some(service.chart_history()?)
@@ -489,6 +489,7 @@ mod tests {
         let high = Background {
             plugged: BackgroundSpeed::High,
             battery: BackgroundSpeed::High,
+            ..Background::OFF
         };
         ServiceClient::connect(&new, None)
             .expect("connect")

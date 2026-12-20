@@ -47,6 +47,7 @@ const TYPE_COLUMN_KEY: &str = "applications_type_column";
 const EXITED_ANCESTORS_KEY: &str = "applications_exited_ancestors";
 const USER_COLUMN_KEY: &str = "applications_user_column";
 const CACHE_MISSES_KEY: &str = "applications_cache_misses";
+const HISTORY_KEY: &str = "applications_history";
 const TOTALS_KEY: &str = "applications_totals";
 const SHADING_KEY: &str = "applications_shading";
 const DETAIL_KEY: &str = "applications_detail_percent";
@@ -59,6 +60,30 @@ pub trait Choice: Copy + PartialEq + 'static {
 
     fn parse(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|c| c.key() == key)
+    }
+}
+
+pub use rwpi_data::model::process_history::Window as HistoryWindow;
+
+impl Choice for HistoryWindow {
+    const ALL: &'static [Self] = &[Self::Five, Self::Fifteen, Self::Thirty, Self::Hour];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Five => "5min",
+            Self::Fifteen => "15min",
+            Self::Thirty => "30min",
+            Self::Hour => "60min",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Five => "5 min",
+            Self::Fifteen => "15 min",
+            Self::Thirty => "30 min",
+            Self::Hour => "60 min",
+        }
     }
 }
 
@@ -533,6 +558,7 @@ pub struct Settings {
     /// When values with inferred sharers are marked "*"; `None` never marks them.
     pub uncertainty_marks: Option<Noticeable>,
     pub refresh: RefreshInterval,
+    pub history_window: HistoryWindow,
     pub on_battery: OnBattery,
     pub recheck: Recheck,
     pub shared_matching: SharedMatching,
@@ -576,6 +602,7 @@ impl Default for Settings {
             // Memory use changes slowly; seconds-old figures are fine and every scan
             // costs CPU time, which matters most on battery.
             refresh: RefreshInterval::Seconds15,
+            history_window: HistoryWindow::Fifteen,
             on_battery: OnBattery::ManualOnly,
             recheck: Recheck::Never,
             shared_matching: SharedMatching::Contents,
@@ -695,6 +722,7 @@ impl Settings {
                 (EXITED_ANCESTORS_KEY, _) => parse_into(&mut settings.exited_ancestors, value),
                 (USER_COLUMN_KEY, _) => parse_into(&mut settings.user_column, value),
                 (CACHE_MISSES_KEY, _) => parse_into(&mut settings.cache_misses, value),
+                (HISTORY_KEY, _) => parse_into(&mut settings.history_window, value),
                 (TOTALS_KEY, _) => parse_into(&mut settings.totals, value),
                 (SHADING_KEY, _) => parse_into(&mut settings.shading, value),
                 (DETAIL_KEY, Some(percent)) if percent > 0. && percent < 100. => {
@@ -716,6 +744,7 @@ impl Settings {
              {PERCENT_KEY} = {}\n\
              {MIB_KEY} = {}\n\
              {REFRESH_KEY} = {}\n\
+             {HISTORY_KEY} = {}\n\
              {ON_BATTERY_KEY} = {}\n\
              {RECHECK_KEY} = {}\n\
              {MATCHING_KEY} = {}\n\
@@ -752,6 +781,7 @@ impl Settings {
             marks.fraction * 100.,
             marks.min_bytes as f64 / MIB,
             self.refresh.key(),
+            self.history_window.key(),
             self.on_battery.key(),
             self.recheck.key(),
             self.shared_matching.key(),
@@ -814,6 +844,7 @@ mod tests {
                 min_bytes: 4 << 20,
             }),
             refresh: RefreshInterval::Manual,
+            history_window: HistoryWindow::Hour,
             on_battery: OnBattery::AsPluggedIn,
             recheck: Recheck::TenMinutes,
             shared_matching: SharedMatching::SizeOnly,
@@ -889,6 +920,7 @@ mod tests {
             }
         }
         check::<RefreshInterval>();
+        check::<HistoryWindow>();
         check::<OnBattery>();
         check::<Recheck>();
         check::<SharedMatching>();

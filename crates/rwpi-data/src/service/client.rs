@@ -84,6 +84,22 @@ pub struct ServiceClient {
 }
 
 impl ServiceClient {
+    pub fn process_history(
+        &mut self,
+        ids: &[ProcessId],
+        application: Option<&str>,
+        window: crate::model::process_history::Window,
+    ) -> anyhow::Result<Vec<super::history::Recorded<crate::model::process_history::Usage>>> {
+        match self.call(Call::ProcessHistory(
+            ids.to_vec(),
+            application.map(str::to_owned),
+            window,
+        ))? {
+            Answer::ProcessHistory(history) => Ok(history),
+            other => Err(mismatch(other)),
+        }
+    }
+
     /// Connects to the service at `pipe_name`; `None` when nothing serves it.
     /// With `expect_pid`, the server must be that process (the service as the
     /// service control manager started it): while the service is stopped, any

@@ -25,10 +25,11 @@ use crate::model::gpu::GpuAllocation;
 use crate::model::kernel::KernelMemory;
 use crate::model::network::Traffic;
 use crate::model::power::EnergyEvent;
+use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 21;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -94,6 +95,7 @@ pub enum Call {
     Scan(ScanRequest),
     /// The charts' history the service keeps (empty while it keeps none).
     ChartHistory,
+    ProcessHistory(Vec<ProcessId>, Option<String>, Window),
     /// Sets how often the service samples the charts in the background, on
     /// mains power and on battery (off at both: it forgets their history).
     SetBackground(Background),
@@ -145,6 +147,7 @@ pub enum Answer {
     CommandLines(Vec<Option<String>>),
     Scan(Box<Attribution>),
     History(Box<ChartHistory>),
+    ProcessHistory(Vec<super::history::Recorded<Usage>>),
     Settings { background: Background },
 }
 

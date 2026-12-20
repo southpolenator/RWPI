@@ -15,6 +15,7 @@ mod disk_period;
 mod energy;
 mod gpu;
 mod gpu_period;
+mod history;
 mod keyboard;
 mod layout;
 mod memory;
@@ -941,6 +942,7 @@ struct ListState {
 }
 
 pub struct ApplicationsView {
+    charts: Option<Entity<history::Charts>>,
     memory: Option<MemoryData>,
     memory_period: Option<Arc<rwpi_data::provider::apps::MemoryPeriod>>,
     cpu: Option<Arc<AppsCpu>>,
@@ -1142,6 +1144,7 @@ impl ApplicationsView {
             }
         });
         Self {
+            charts: None,
             memory: None,
             memory_period: None,
             cpu: None,
@@ -1313,7 +1316,10 @@ impl ApplicationsView {
         match page {
             Some(page) => self.page = page,
             // Its demands go, and with them perhaps the reading that would end it.
-            None => self.refreshing = false,
+            None => {
+                self.refreshing = false;
+                self.charts = None;
+            }
         }
         self.update_demands(cx);
         cx.notify();
@@ -1339,6 +1345,21 @@ impl ApplicationsView {
                 *demand = needed.then(|| data.demand(part, self.schedule));
             }
         }
+        self.update_history_traces(cx);
+    }
+
+    fn update_history_traces(&self, cx: &App) {
+        let visible = |part: AppPart| {
+            self.shown.is_some()
+                && (self.charts.is_some()
+                    || self.demands[part as usize].is_some()
+                    || self.demands[AppPart::Period as usize].is_some())
+        };
+        DataProvider::global(cx).processes.read(cx).show_traces(
+            visible(AppPart::Disk),
+            visible(AppPart::Network),
+            cx,
+        );
     }
 
     /// Refreshes what the page shows now, whatever the schedule.
@@ -2172,6 +2193,8 @@ impl Render for ApplicationsView {
             focus,
         }) = rows
         else {
+            self.charts = None;
+            self.update_history_traces(cx);
             return root.child(
                 frame.child(notice_body(
                     muted(match (self.page, since_clear) {
@@ -2251,6 +2274,12 @@ impl Render for ApplicationsView {
             })
         };
 
+        let target = focus
+            .and_then(|row| self.rows.iter().position(|r| *r == row))
+            .and_then(|i| targets[i].as_ref())
+            .filter(|t| detail.is_some() && !t.ids.is_empty() && self.shown.is_some());
+        history::follow(&mut self.charts, target, cx);
+        self.update_history_traces(cx);
         let table_columns = self.table_columns(&columns, bar);
         let empty = if self.processes
             || (self.list.filter.is_none() && self.list.query.trim().is_empty())
@@ -2314,6 +2343,46 @@ impl Render for ApplicationsView {
             .children(detail.map(|panel| {
                 // Part of the frame: no box of its own.
                 let panel = panel.border_0().rounded_none();
+                let panel = if let Some(charts) = &self.charts {
+                    let anchor = self.detail_scroll.anchor();
+                    let panel = panel.child(
+                        div()
+                            .id("detail-history")
+                            .flex_none()
+                            .anchor_scroll(Some(anchor.clone()))
+                            .child(charts.clone()),
+                    );
+                    div()
+                        .child(
+                            div()
+                                .id("jump-to-history")
+                                .flex()
+                                .when(tr::rtl(), |d| d.flex_row_reverse())
+                                .items_center()
+                                .gap_1()
+                                .ml(px(16.))
+                                .mr(px(36.))
+                                .pt_3()
+                                .text_sm()
+                                .cursor_pointer()
+                                .text_color(rgb(theme::accent()))
+                                .hover(|d| d.underline())
+                                .child(tr::history_title())
+                                .child(
+                                    svg()
+                                        .path(CHEVRON_DOWN_ICON)
+                                        .size(px(14.))
+                                        .text_color(rgb(theme::accent())),
+                                )
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    anchor.scroll_to(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(panel)
+                } else {
+                    panel
+                };
                 let width = detail_width_of(self.detail_share, f32::from(self.width));
                 div()
                     .relative()

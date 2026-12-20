@@ -38,6 +38,7 @@ crates/
       memory.rs           MemorySnapshot, breakdown into categories, app grouping, format_bytes
       network.rs          adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
       process_map.rs      ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
+      process_history.rs  counters per instance, rates and totals for detail charts
     src/collectors/       Windows data sources
       system.rs           static system info: Windows version (RtlGetVersion), edition, build, model, firmware (registry), restart pending, boot time
       updates.rs          Windows Update (COM): last installed update, updates not installed yet
@@ -45,6 +46,7 @@ crates/
       elevation.rs        elevation check, elevated restart and elevated runs (UAC)
       memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
       process.rs          system process list (NtQuerySystemInformation)
+      process_history.rs  application runs and process deltas including exits
       process_control.rs  process account cache and termination by the interactive user
       token.rs            Windows token queries shared with service client identification
       app_cpu.rs          AppCpuCollector – per-process and per-thread CPU, thread names / start modules
@@ -90,6 +92,7 @@ crates/
     examples/remote_cost.rs       measurement: every source read directly against transferred (postcard + pipe, the service's rkyv + shared memory)
     examples/scan_qos.rs          experiment: the memory scan with the process's QoS left to Windows, high or Eco
     examples/scan_warmth.rs       experiment: how much a scan gains from the previous one, by the time since it
+    examples/process_history_cost.rs  release measurement of history CPU, memory and query costs
     examples/pmc_cache_misses.rs  experiment: pin workloads by core type, compare cache counters (elevated) and DRAM power
     examples/gpu_trace_probe.rs   experiment (elevated): what the graphics kernel's event provider reports about GPU memory
     examples/kernel_memory_probe.rs  experiment: pool tags and their owners, big pool, and (elevated) the physical page database
@@ -703,12 +706,11 @@ view and collector follows these rules (the current mechanism is described under
 - **Measure.** A new collector or sample is timed in a release build, first sample
   and steady state, and its cost recorded in this file. Cheap checks that only gate
   a policy (the power source) run at most every 30 s.
-- Deliberate exception: elevated, Applications › Summary and CPU keep a trace
-  session for process start and exit events running while shown (see "Processes
-  that exit between samples"). Event traces are otherwise started only by the
-  user; this one is limited to two events, its thread sleeps until events
-  arrive, it stops when the page is hidden, and it costs under 10 % of the
-  samples it serves (measured 3–9 %, see there).
+- With elevation, process history subscribes to process start and exit
+  events while the UI runs and while optional service recording is active.
+  Applications › Summary and CPU share the host's trace while shown.
+  Each subscriber drains its own events (see "Processes that exit between
+  samples").
 - Deliberate exception: elevated, a trace session counts bytes sent and received
   per process as long as the app runs (see "Network data sources"): Windows has
   no other per-process traffic figure and keeps no running total, so "Since
@@ -2215,6 +2217,117 @@ first scan runs alone after the startup CPU reading and is merged with the CPU
 sample from the next refresh on. CPU use of the app: System ~14 ms/s, CPU ~9 ms/s,
 Overview ~12 ms/s, Applications › CPU ~17 ms/s.
 
+### Process and application history
+
+The foreground recorder in `provider/process_history.rs` samples the full
+process list every second while the UI runs, independent of the table and
+panel. Settings › Applications › History selects the retained and displayed
+window (`applications_history`, default `15min`, also `5min`, `30min` or
+`60min`). Opening a panel queries the local buffer, then asynchronously
+prepends older service readings. An open panel updates only the tail from
+the earliest corrected interval. Gaps break the respective graph. The
+heading tooltip explains estimated CPU and missed memory peaks.
+
+Both recorders use `ProcessHistoryCollector`, `ProcessMap` and `ExitTracker`.
+A process is a PID and creation time. Applications get a new run number
+when no live member of the same group survives. The current key and member
+maps are kept once per recorder. Each 48-byte row carries a run number,
+process identity, interval CPU and physical disk bytes and sampled private
+commit. Queries sum the selected run at each point, including its former
+members. Process queries use only the selected instance. An application
+query to the service requires the desktop key and a surviving instance to
+agree with its current grouping. Session 0 lacks desktop window visibility,
+so these groupings can still differ.
+
+Rates require consecutive readings no more than 1.5 sampling intervals
+apart. New workers contribute from zero. Exits add only the uncounted
+remainder, using handle counters first. ETW stop events can supply cycles
+converted to CPU time using the running processes' ratio. An unavailable
+CPU counter breaks the CPU rate. Late events correct the interval containing the exit without
+changing sampled private bytes. Exit events that Windows never delivers
+and workers missed between polls without a trace can still go uncounted.
+
+Physical disk and network history share the privileged host's traces with
+the Applications pages. Each subscriber drains its own batch and
+divides by its own elapsed time. A new subscription, a source change or an
+unavailable trace leaves a gap. A measured idle interval shows zero. The
+foreground recorder follows the Count setting, including a visible history
+panel as demand. The optional service recorder subscribes while recording.
+Cached file transfers and pipes stay in the File I/O columns of Applications › Disk.
+Both traces identify PIDs, so reuse within a batch can be ambiguous. Live
+instances take precedence. Up to five recent disk batches retain unmatched
+bytes for late exits. The network chart excludes loopback and stores only
+PIDs with external traffic, without enumerating sockets. Resolving these
+PIDs against the corrected rows includes a delayed exit once.
+
+Each recorder reads the Applications GPU and NPU PDH counters on its own
+schedule. It keeps only nonzero engine times and memory values alongside
+the base rows. The retention limit includes these arrays. An available
+counter with no activity gives zero. Unavailable counters give a gap.
+For GPU use, sum running time by engine across a run before choosing its
+busiest engine. For NPU use, divide summed time by the combined engine
+capacity. A process exiting between samples can lose its last device work.
+GPU memory is the sum of the Windows dedicated and shared process counters
+in two separate series. The heading tooltip explains that surfaces shared
+between processes count in each. Neither recorder requests allocation traces.
+
+Service protocol 21 adds network rates, GPU and NPU utilization, and GPU
+memory to history queries. Version 20 introduced physical disk rates.
+Settings › Refresh › While RWPI is
+closed › Process history is off by default. The separate worker records
+at 1 s on AC and 5 s on battery by default. Both allow 1, 5 or 15 s, with
+Off on battery pausing the worker and releasing its handles and trace.
+The registry stores `ProcessHistorySeconds` (0 when off), the remembered
+`ProcessHistoryWindow` (300, 900, 1800 or 3600 seconds), `ProcessIntervalSeconds`
+and `ProcessIntervalSecondsOnBattery`. Disabling recording drops its buffer
+independently of regular charts. Each recorder caps frames at 128 MiB and
+evicts whole old frames first. Data stays in RAM.
+
+**Release measurements** for the original file-counter recorder on Windows x64 with 20 logical processors and
+339 processes initially. Reproduce with
+`cargo run --release -p rwpi-data --example process_history_cost`.
+The benchmark fills one hour's worth of storage back to back, using
+`GetProcessTimes` for kernel plus user CPU time. Private growth includes
+heap overhead after warmup. The last column projects the CPU time per
+pass in that block over the interval as a fraction of machine capacity.
+These local measurements exclude UI rendering, IPC and privileged tracing.
+
+| Interval | Samples | Per steady process | All frames | Private growth | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 15 s | 240 | 11.25 KiB | 3.75 MiB | 5.90 MiB | 0.0017% |
+| 5 s | 720 | 33.75 KiB | 11.26 MiB | 14.31 MiB | 0.0050% |
+| 1 s | 3,600 | 168.75 KiB | 56.24 MiB | 63.95 MiB | 0.0245% |
+
+The first reading took 31.25 ms of CPU and 30.31 ms wall time. Steady
+collection took about 4.9 ms of CPU per pass. At the 15-minute defaults,
+900 samples (AC) grew private usage by 17.57 MiB and 180 samples (battery)
+by 4.71 MiB. A full application query took 3.50 ms wall time at 3,600 samples.
+Append `-- --service` to compare four 30-second blocks with the actual
+`HistoryKeeper` in the benchmark process. The [application history
+experiment](docs/application-history.md) compares storage strategies and
+checks attribution against Windows job counters during real builds.
+
+With a disk trace already running, 1,200 accelerated release samples per
+mode took 4.77 ms combined client and service CPU per sample with disk
+disabled and 4.78 ms enabled. The row stays at 48 bytes. Each frame now
+also holds one disk interval. See [physical disk history](docs/application-history.md#physical-disk-history)
+for the separate cost of starting a trace and the comparison method.
+
+**Protocol 21 measurements.** The same release benchmark with 342 processes
+initially, an RTX 4080 and no NPU retained 14.95 MiB at 900 frames and
+59.80 MiB at 3,600 frames. Private growth after the initial reading was
+19.58 and 78.08 MiB respectively. Of the hour's data, 3.43 MiB was frame
+metadata and sparse activity beyond the 48-byte rows. The last block used
+5.55 ms CPU per sample. Querying one application took 1.31 ms for 900
+points and 5.57 ms for 3,600. These were accelerated local readings without
+privileged disk or network events. The number of active PIDs and engines
+affects storage.
+
+The GPU helper test also reads process history for a private buffer and
+both users of a shared texture. On this machine the same 128 MiB texture
+appeared in full for both processes. The busiest helper showed 74.6% in
+history and 74.1% in Applications over slightly different intervals.
+
 ### Per-application CPU
 
 Applications › CPU and the CPU column of Applications › Summary need no elevation
@@ -2298,7 +2411,7 @@ also while sampling is paused (`pause` stops only the trace session and has the
 next live rates start from a fresh span), so a process that ran at one sample
 and exited later is counted. Unelevated, processes that start and exit between
 two samples are missed; elevated, only those that do so while the page is
-hidden (the trace session runs only while it is shown).
+hidden (the table's subscription pauses independently of history).
 
 #### Processes that exit between samples
 
@@ -2322,8 +2435,9 @@ readings would never be seen. Windows does not add a child's time to its parent.
   within milliseconds instead of with the once-a-second buffer flush. A start event
   for a process not in a reading opens it at once; it has often exited already but
   is still readable while its parent holds its handle (exact figures). One that is
-  gone by then is known from its exit event: cycles, read/write operations, hard
-  faults and exit code, but no times. Its processor time is estimated by
+  gone by then is known from its exit event. Depending on the event version
+  Windows reports cycles, read/write operations and transfers in KiB, hard
+  faults and an exit code. Its processor time is estimated by
   converting cycles with the time-per-cycle of the processes in both readings, is
   not split into kernel and user mode (`CpuUse::estimated`, grey in the bars), and
   is charged through the start event's parent to the parent's application.
@@ -2617,9 +2731,9 @@ collectors for the archived types.
   sends damaged hellos and requests to a running service, which answers
   those that decode, ends the connections of the others and goes on
   serving. At most 4 client processes (`MAX_CLIENT_PROCESSES`), each with
-  at most 2 connections (`MAX_CONNECTIONS_PER_PROCESS`: a UI has one, and
-  a second for the kernel's memory while RAM › Pools or Drivers is
-  shown), counted by the process Windows reports for the pipe; a memory
+  at most 4 connections (`MAX_CONNECTIONS_PER_PROCESS` covers Applications,
+  process history, kernel memory and a temporary query), counted by the
+  process Windows reports for the pipe; a memory
   scan at most once a second per connection.
 - *Impostors*: while the service is stopped any program could create the pipe
   name, so the UI connects only to the process the service control manager

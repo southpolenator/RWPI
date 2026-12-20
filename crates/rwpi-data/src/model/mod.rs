@@ -15,6 +15,7 @@ pub mod memory;
 pub mod network;
 pub mod npu;
 pub mod power;
+pub mod process_history;
 pub mod process_map;
 pub mod roles;
 pub mod system;

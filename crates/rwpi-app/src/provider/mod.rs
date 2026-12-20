@@ -20,6 +20,7 @@ pub mod memory;
 pub mod network;
 pub mod npu;
 pub mod power;
+pub mod process_history;
 
 use rwpi_data::provider::channel;
 pub use rwpi_data::provider::worker;
@@ -52,6 +53,7 @@ pub struct DataProvider {
     pub bluetooth: Entity<BluetoothData>,
     pub power: Entity<PowerData>,
     pub apps: Entity<AppsData>,
+    pub processes: Entity<process_history::Recorder>,
     pub kernel: Entity<KernelData>,
     /// What connecting at startup found out about the installed RWPI service.
     pub service: Entity<ServiceCheck>,
@@ -91,6 +93,7 @@ impl Global for DataProvider {}
 impl DataProvider {
     /// Starts the provider; needs the [`Settings`](crate::settings::Settings) global.
     pub fn init(cx: &mut App) {
+        let host = rwpi_data::collectors::privileged::Host::new();
         let provider = DataProvider {
             cpu: cx.new(CpuData::new),
             memory: cx.new(MemoryData::new),
@@ -100,7 +103,8 @@ impl DataProvider {
             npu: cx.new(NpuData::new),
             bluetooth: cx.new(BluetoothData::new),
             power: cx.new(PowerData::new),
-            apps: cx.new(AppsData::new),
+            apps: cx.new(|cx| AppsData::new(host.clone(), cx)),
+            processes: cx.new(|cx| process_history::Recorder::new(host, cx)),
             kernel: cx.new(KernelData::new),
             service: cx.new(|_| ServiceCheck::default()),
         };
@@ -208,6 +212,7 @@ impl DataProvider {
         let provider = Self::global(cx);
         provider.apps.read(cx).reconnect_service();
         provider.kernel.read(cx).reconnect_service();
+        provider.processes.read(cx).reconnect_service();
     }
 }
 

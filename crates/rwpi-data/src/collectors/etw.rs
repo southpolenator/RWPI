@@ -45,6 +45,8 @@ pub enum ProcessEvent {
         exit_code: u32,
         /// Processor cycles over its whole life; Windows reports no times here.
         cycles: u64,
+        /// Lifetime transfers. Version 0 does not report them.
+        transfers_kib: Option<[u32; 2]>,
         read_operations: u64,
         write_operations: u64,
         hard_faults: u32,
@@ -115,6 +117,8 @@ pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, P
 
 #[cfg(windows)]
 mod imp {
+    #[cfg(test)]
+    mod history;
     pub mod pmc;
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::mem::size_of;
@@ -1283,6 +1287,9 @@ mod imp {
             exit_code: property(record, "ExitCode").unwrap_or(0),
             // Version 0 of the event has no counters.
             cycles: property(record, "CPUCycleCount").unwrap_or(0),
+            transfers_kib: property(record, "ReadTransferKiloBytes")
+                .zip(property(record, "WriteTransferKiloBytes"))
+                .map(|(read, write)| [read, write]),
             read_operations: u64::from(property::<u32>(record, "ReadOperationCount").unwrap_or(0)),
             write_operations: u64::from(
                 property::<u32>(record, "WriteOperationCount").unwrap_or(0),

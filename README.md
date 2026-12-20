@@ -90,6 +90,42 @@ name, or enter a complete PID. Click a column to sort or a process to see its
 details, including the parent PID. On CPU, choose **Last refresh** to inspect
 its busiest threads.
 
+Click **History** at the top of a running process's or application's
+details to jump to the charts.
+The charts show CPU as a percentage of the whole machine, private bytes
+(**Private commit**), physical disk reads and writes, and network traffic.
+On supported hardware, they also show GPU use, GPU memory and NPU use.
+The scale below each chart shows its peak. A gap means RWPI missed a reading.
+Rates need two readings. Restarting a process starts a new series.
+
+Disk history uses the same counters as the **Disk** column in Summary.
+History samples every second, so a slower table refresh can show a different
+average. Cache hits and pipes do not count. Windows charges delayed writes
+by the kernel to **System**. See **Applications › Disk** for file I/O.
+Network shows received and sent bits per second, excluding loopback traffic.
+Disk and network history need the RWPI service or administrator rights.
+With **Count** set to **Only while shown**, the foreground recorder leaves
+gaps for each trace while neither its counters nor a history panel is open.
+
+GPU use shows the busiest engine after combining the selected processes'
+work on each engine. NPU use averages across engines. GPU memory shows
+dedicated and shared bytes from Windows process counters. Windows can count
+a shared surface in several processes, so application totals may exceed the
+memory the GPU actually holds. Hover over **GPU memory ⓘ** for details.
+GPU and NPU work completed between readings can be missed if a process exits.
+
+RWPI records all processes once a second while open, including when the
+table refreshes manually. Choose 5, 15 (default), 30 or 60 minutes in
+**Settings › Applications › History**. Application charts include work by
+helpers that have since exited, such as compilers started by an editor.
+A completely new run starts a new chart.
+
+RWPI reads final counters for processes it could open. The service or an
+elevated RWPI can also catch workers that start and exit between samples.
+The ≈ symbol in the History heading indicates that some CPU time was
+estimated from processor cycles. Hover over the heading for details.
+Brief memory peaks between readings can be missed.
+
 Turn on **Process tree** beside the filters to see which process started
 each helper. In **Applications**, expand an application to see its own
 processes as a tree. In **Processes**, the tree follows parent links across
@@ -421,6 +457,22 @@ Service › Update does the same. The service also keeps the last hour of
 regular chart readings, so charts have history when RWPI starts. Settings › Refresh ›
 While RWPI is closed sets how often it samples them, plugged in (every 5 s by
 default) and on battery (every 15 s), or turns it off. See [PROJECT.md](PROJECT.md), "The RWPI service".
+
+In the same **While RWPI is closed** group, **Process history** is off by
+default. Turn it on to record processes and applications even before RWPI
+starts. Choose a separate history duration of 5, 15 (default), 30 or 60
+minutes. The service can sample every 1, 5 or 15 seconds, independently of
+the regular charts. It defaults to every second on AC and every 5 seconds
+on battery. Select **Off** for battery to pause recording while unplugged.
+While recording, the service includes disk, network and available GPU and
+NPU counters independently of which page is open.
+
+The setting applies to the whole computer. Each recorder keeps at most
+128 MiB of sample data and drops the oldest readings first. Turning process
+history off or stopping the service clears its recordings. No samples are
+saved to disk.
+The [application history experiment](docs/application-history.md) measures
+how much work can disappear when build processes exit between samples.
 
 For development, you can run the service without installing it. After building
 both executables, run this in an administrator PowerShell window.

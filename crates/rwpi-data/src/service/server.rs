@@ -24,11 +24,9 @@ use crate::collectors::shm;
 /// Client processes (UIs) served at once; a further one is refused.
 pub const MAX_CLIENT_PROCESSES: usize = 4;
 /// Connections one client process may hold at once; a further one is
-/// refused. A UI has one for the Applications worker and one for the kernel's
-/// memory while RAM › Pools or Drivers is shown
-/// (`provider::kernel`); raise it when a UI gets another worker with
-/// privileged calls.
-pub const MAX_CONNECTIONS_PER_PROCESS: usize = 2;
+/// refused. Applications, process history, kernel memory and a transient
+/// settings or history request may all be active together.
+pub const MAX_CONNECTIONS_PER_PROCESS: usize = 4;
 /// A client's first shared section; it grows when an answer does not fit.
 const INITIAL_SECTION: usize = 1 << 20;
 /// A client asks for a memory scan at most this often; sooner requests wait.
@@ -284,6 +282,12 @@ fn answer(
             Answer::Scan(Box::new(privileged.scan(&request)?))
         }
         Call::ChartHistory => Answer::History(Box::new(history.history())),
+        Call::ProcessHistory(mut ids, application, window) => {
+            anyhow::ensure!(ids.len() <= 4096, "too many process instances");
+            ids.sort_unstable();
+            ids.dedup();
+            Answer::ProcessHistory(history.process_history(&ids, application.as_deref(), window))
+        }
         Call::SetBackground(background) => {
             history.set(background)?;
             tracing::info!("background speeds {background:?}");

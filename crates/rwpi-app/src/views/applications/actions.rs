@@ -18,7 +18,7 @@ pub(super) struct Target {
     pub destination: Option<Selection>,
     pub name: String,
     pub user: String,
-    ids: Vec<ProcessId>,
+    pub(super) ids: Vec<ProcessId>,
     pub admin: bool,
     pub enabled: bool,
 }

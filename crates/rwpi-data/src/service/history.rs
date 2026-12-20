@@ -1,9 +1,10 @@
 //! Chart history kept by the RWPI service: the readings every chart is drawn
 //! from (CPU loads, RAM usage, network, disk, GPU, NPU, Bluetooth and power),
 //! for the last hour, so a UI that starts shows the time before it. Sampled at
-//! the background speed the user picks (Settings › Service), one for mains
+//! the background speed the user picks (Settings › Refresh), one for mains
 //! power and one for battery (by default every 5 s and every 15 s), or not at
-//! all.
+//! all. Optional process counters have their own retention window. A client
+//! requests only the aggregate for the instances in a visible detail panel.
 //!
 //! The UI still samples its charts itself (a reading costs less than a
 //! transfer); it takes the service's readings once, when it starts, for the
@@ -15,7 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::collectors::power::{PowerSource, PowerSourceWatch};
-use crate::collectors::privileged::{Privileged, Trace};
+use crate::collectors::privileged::{Host, Privileged, Trace};
+use crate::collectors::process_history::{processors, ProcessHistoryCollector};
 use crate::model::bluetooth::BluetoothUsage;
 use crate::model::cpu::CpuUsage;
 use crate::model::disk::DiskUsage;
@@ -24,6 +26,8 @@ use crate::model::memory::MemoryUsage;
 use crate::model::network::NetworkUsage;
 use crate::model::npu::NpuUsage;
 use crate::model::power::PowerUsage;
+use crate::model::process_history::{Frame, Point, Runs, Usage, Window};
+use crate::model::process_map::ProcessId;
 use crate::provider::channel;
 use crate::provider::worker::{self, Demand, Pass, Schedule, Worker};
 
@@ -68,6 +72,10 @@ impl BackgroundSpeed {
 /// The background speeds on mains power and on battery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Background {
+    pub processes: bool,
+    pub process_window: Window,
+    pub process_plugged: BackgroundSpeed,
+    pub process_battery: BackgroundSpeed,
     pub plugged: BackgroundSpeed,
     pub battery: BackgroundSpeed,
 }
@@ -77,6 +85,7 @@ impl Default for Background {
         Self {
             plugged: BackgroundSpeed::Normal,
             battery: BackgroundSpeed::Low,
+            ..Self::OFF
         }
     }
 }
@@ -84,13 +93,40 @@ impl Default for Background {
 /// Registry values (under the service's key) the speeds are kept in.
 const PLUGGED_VALUE: &str = "BackgroundSeconds";
 const BATTERY_VALUE: &str = "BackgroundSecondsOnBattery";
+const PROCESS_PLUGGED: &str = "ProcessIntervalSeconds";
+const PROCESS_BATTERY: &str = "ProcessIntervalSecondsOnBattery";
+const PROCESS_WINDOW: &str = "ProcessHistoryWindow";
+const PROCESSES_VALUE: &str = "ProcessHistorySeconds";
 
 impl Background {
     /// Sampling at neither speed.
     pub const OFF: Background = Background {
+        processes: false,
+        process_window: Window::Fifteen,
+        process_plugged: BackgroundSpeed::High,
+        process_battery: BackgroundSpeed::Normal,
         plugged: BackgroundSpeed::Off,
         battery: BackgroundSpeed::Off,
     };
+
+    fn process_interval(self, source: PowerSource) -> Option<Duration> {
+        if !self.processes {
+            return None;
+        }
+        match source {
+            PowerSource::Plugged => self.process_plugged,
+            PowerSource::Battery => self.process_battery,
+        }
+        .interval()
+    }
+
+    pub fn stopped(self) -> bool {
+        self.charts_stopped() && !self.processes
+    }
+
+    pub fn charts_stopped(self) -> bool {
+        self.plugged == BackgroundSpeed::Off && self.battery == BackgroundSpeed::Off
+    }
 
     /// The speeds the user set, kept across restarts of the service; the
     /// defaults where never set.
@@ -102,7 +138,22 @@ impl Background {
                 .and_then(BackgroundSpeed::from_seconds)
                 .unwrap_or(default)
         };
+        let window = |seconds| {
+            [Window::Five, Window::Fifteen, Window::Thirty, Window::Hour]
+                .into_iter()
+                .find(|w| w.span().as_secs() == u64::from(seconds))
+        };
+        let enabled = setting(PROCESSES_VALUE).and_then(window);
         Self {
+            processes: enabled.is_some(),
+            process_window: enabled
+                .or_else(|| setting(PROCESS_WINDOW).and_then(window))
+                .unwrap_or(default.process_window),
+            process_plugged: match speed(PROCESS_PLUGGED, default.process_plugged) {
+                BackgroundSpeed::Off => default.process_plugged,
+                speed => speed,
+            },
+            process_battery: speed(PROCESS_BATTERY, default.process_battery),
             plugged: speed(PLUGGED_VALUE, default.plugged),
             battery: speed(BATTERY_VALUE, default.battery),
         }
@@ -112,7 +163,12 @@ impl Background {
     pub fn record(self) -> anyhow::Result<()> {
         use crate::collectors::service_control::set_setting;
         set_setting(PLUGGED_VALUE, self.plugged.seconds())?;
-        set_setting(BATTERY_VALUE, self.battery.seconds())
+        set_setting(BATTERY_VALUE, self.battery.seconds())?;
+        let seconds = self.process_window.span().as_secs() as u32;
+        set_setting(PROCESS_PLUGGED, self.process_plugged.seconds())?;
+        set_setting(PROCESS_BATTERY, self.process_battery.seconds())?;
+        set_setting(PROCESS_WINDOW, seconds)?;
+        set_setting(PROCESSES_VALUE, if self.processes { seconds } else { 0 })
     }
 
     pub fn on(self, source: PowerSource) -> BackgroundSpeed {
@@ -165,6 +221,7 @@ type Stamp = (Instant, Duration);
 /// Readings over the last [`KEEP`].
 #[derive(Default)]
 struct Kept {
+    processes: ProcessHistory,
     cpu: VecDeque<(Stamp, CpuUsage)>,
     memory: VecDeque<(Stamp, MemoryUsage)>,
     network: VecDeque<(Stamp, NetworkUsage)>,
@@ -173,6 +230,125 @@ struct Kept {
     npu: VecDeque<(Stamp, NpuUsage)>,
     bluetooth: VecDeque<(Stamp, BluetoothUsage)>,
     power: VecDeque<(Stamp, PowerUsage)>,
+}
+
+/// Bound memory independently of the process count. On a busy machine
+/// discard whole old readings, keeping every process aligned.
+#[derive(Default)]
+pub struct ProcessHistory {
+    frames: VecDeque<Arc<Frame>>,
+    active: Arc<Runs>,
+    bytes: usize,
+}
+
+impl ProcessHistory {
+    /// Returns the earliest point affected, including corrections to earlier
+    /// intervals. Frames in a concurrent service response stay immutable.
+    pub fn push(&mut self, mut frame: Frame, window: Window) -> Instant {
+        let at = frame.at;
+        if let Some(active) = frame.active.take() {
+            self.active = active;
+        }
+        let exits = std::mem::take(&mut frame.exits);
+        self.bytes += frame.bytes();
+        self.frames.push_back(Arc::new(frame));
+        let mut changed = at;
+        let mut additions = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        for (end, row) in exits {
+            let i = if end == 0 {
+                self.frames.len() - 1
+            } else {
+                // Search from the newest end. Most exits arrive on time.
+                self.frames
+                    .iter()
+                    .rposition(|f| f.stamp < end)
+                    .map_or(0, |i| (i + 1).min(self.frames.len() - 1))
+            };
+            // A handle can give us the final counters before ETW delivers
+            // both the start and stop. Never charge that lifetime twice.
+            if self.frames[i]
+                .rows
+                .binary_search_by_key(&row.id(), |r| r.id())
+                .is_ok()
+            {
+                continue;
+            }
+            let target = &self.frames[i];
+            if target.elapsed.is_some() && (i != 0 || end == 0 || end >= target.stamp) {
+                additions.entry(i).or_default().push(row);
+            }
+        }
+        for (i, extra) in additions {
+            let target = Arc::make_mut(&mut self.frames[i]);
+            self.bytes -= target.bytes();
+            let mut rows = std::mem::take(&mut target.rows).into_vec();
+            rows.extend(extra);
+            rows.sort_unstable_by_key(|r| r.id());
+            target.rows = rows.into_boxed_slice();
+            self.bytes += target.bytes();
+            changed = changed.min(target.at);
+        }
+        self.trim(at, window);
+        changed
+    }
+
+    pub fn trim(&mut self, now: Instant, window: Window) {
+        while self.frames.front().is_some_and(|f| {
+            self.bytes > 128 * 1024 * 1024 || now.saturating_duration_since(f.at) > window.span()
+        }) {
+            if let Some(frame) = self.frames.pop_front() {
+                self.bytes -= frame.bytes();
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn snapshot(&self, now: Instant, window: Window) -> Vec<Arc<Frame>> {
+        self.frames
+            .iter()
+            .filter(|f| now.saturating_duration_since(f.at) <= window.span())
+            .cloned()
+            .collect()
+    }
+
+    /// Refresh only the tail of an already open panel.
+    pub fn points(
+        &self,
+        ids: &[ProcessId],
+        application: bool,
+        since: Option<Instant>,
+    ) -> Vec<Point> {
+        let target = self.frames.back().and_then(|f| f.target(ids, application));
+        let start = since.map_or(0, |at| self.frames.partition_point(|f| f.at < at));
+        let count = processors();
+        self.frames
+            .range(start..)
+            .map(|f| f.point(target, count))
+            .collect()
+    }
+}
+
+fn series(
+    frames: &[Arc<Frame>],
+    ids: &[ProcessId],
+    application: bool,
+    now: Instant,
+) -> Vec<Recorded<Usage>> {
+    let count = processors();
+    let target = frames.last().and_then(|f| f.target(ids, application));
+    frames
+        .iter()
+        .filter_map(|f| {
+            Some(Recorded {
+                age: now.saturating_duration_since(f.at),
+                interval: f.interval,
+                usage: f.point(target, count).usage?,
+            })
+        })
+        .collect()
 }
 
 /// Adds `usage`, if any, and drops what is older than [`KEEP`] at `now`.
@@ -245,6 +421,7 @@ struct State {
     /// How often it samples now; `None`: not at all.
     interval: Option<Duration>,
     sampling: Option<Sampling>,
+    process_sampling: Option<(Arc<()>, Sampling)>,
     /// The service's own subscription to Windows' energy estimates, kept
     /// while sampling, so a UI gets the latest estimate when it starts
     /// instead of waiting up to a minute for the next (the trace costs
@@ -253,6 +430,7 @@ struct State {
 }
 
 struct Inner {
+    host: Host,
     kept: Mutex<Kept>,
     state: Mutex<State>,
 }
@@ -281,14 +459,20 @@ impl Default for HistoryKeeper {
 impl HistoryKeeper {
     /// A keeper that does not sample until [`set`](Self::set).
     pub fn new() -> Self {
+        Self::with_host(Host::new())
+    }
+
+    fn with_host(host: Host) -> Self {
         Self {
             inner: Arc::new(Inner {
+                host,
                 kept: Mutex::default(),
                 state: Mutex::new(State {
                     background: Background::OFF,
                     source: crate::collectors::power::power_source(),
                     interval: None,
                     sampling: None,
+                    process_sampling: None,
                     energy: None,
                 }),
             }),
@@ -299,13 +483,13 @@ impl HistoryKeeper {
 
     /// The service's keeper: sampling at the speeds recorded in the registry
     /// (the defaults if never set), and recording those set later; with
-    /// `energy`, it keeps Windows' energy estimates coming while sampling.
-    pub fn recorded(energy: Box<dyn Privileged + Send>) -> Self {
+    /// the same host as other clients, it keeps Windows' energy estimates coming while sampling.
+    pub fn recorded(host: &Host) -> Self {
         let keeper = Self {
             record: true,
-            ..Self::new()
+            ..Self::with_host(host.clone())
         };
-        lock(&keeper.inner.state).energy = Some(energy);
+        lock(&keeper.inner.state).energy = Some(Box::new(host.client()));
         let background = Background::recorded();
         match keeper.apply(background) {
             Ok(()) => tracing::info!("chart history: background speeds {background:?}"),
@@ -327,6 +511,10 @@ impl HistoryKeeper {
     /// on; off at both speeds forgets the history. The service records the
     /// speeds.
     pub fn set(&self, background: Background) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            background.process_plugged != BackgroundSpeed::Off,
+            "invalid plugged-in history interval"
+        );
         if self.record {
             if let Err(e) = background.record() {
                 tracing::warn!("cannot record the background speeds: {e:#}");
@@ -340,11 +528,23 @@ impl HistoryKeeper {
             let mut state = lock(&self.inner.state);
             state.background = background;
             self.inner.apply(&mut state)?;
+            let mut kept = lock(&self.inner.kept);
+            if background.charts_stopped() {
+                *kept = Kept {
+                    processes: std::mem::take(&mut kept.processes),
+                    ..Kept::default()
+                };
+            }
+            if background.processes {
+                kept.processes
+                    .trim(Instant::now(), background.process_window);
+            } else {
+                kept.processes = ProcessHistory::default();
+            }
         }
         let mut watch = lock(&self.watch);
-        if background == Background::OFF {
+        if background.stopped() {
             *watch = None;
-            *lock(&self.inner.kept) = Kept::default();
         } else if watch.is_none() {
             let inner: Weak<Inner> = Arc::downgrade(&self.inner);
             *watch = Some(PowerSourceWatch::start(move |source| {
@@ -359,6 +559,44 @@ impl HistoryKeeper {
     /// The history, each reading's age counted from now.
     pub fn history(&self) -> ChartHistory {
         lock(&self.inner.kept).history(Instant::now())
+    }
+
+    pub fn process_history(
+        &self,
+        ids: &[ProcessId],
+        application: Option<&str>,
+        window: Window,
+    ) -> Vec<Recorded<Usage>> {
+        let now = Instant::now();
+        let frames = {
+            let state = lock(&self.inner.state);
+            let limit = state.background.process_window;
+            if !state.background.processes {
+                return Vec::new();
+            };
+            let span = if limit.span() < window.span() {
+                limit
+            } else {
+                window
+            };
+            let kept = lock(&self.inner.kept);
+            let history = &kept.processes;
+            // Session 0 may group a desktop application differently. Require
+            // both the desktop key and a surviving instance to match.
+            if let Some(key) = application {
+                let Some(run) = history.active.keys.get(key) else {
+                    return Vec::new();
+                };
+                if !ids
+                    .iter()
+                    .any(|id| history.active.members.get(id) == Some(run))
+                {
+                    return Vec::new();
+                }
+            }
+            history.snapshot(now, span)
+        };
+        series(&frames, ids, application.is_some(), now)
     }
 }
 
@@ -378,9 +616,75 @@ impl Inner {
         }
     }
 
+    fn apply_processes(self: &Arc<Self>, state: &mut State) -> anyhow::Result<()> {
+        let Some(interval) = state.background.process_interval(state.source) else {
+            state.process_sampling = None;
+            return Ok(());
+        };
+        if let Some((_, sampling)) = &state.process_sampling {
+            sampling.demand.set_schedule(Schedule::Every(interval));
+            return Ok(());
+        }
+        // A worker finishing after disable/re-enable must not put old samples
+        // back. Its client owns both the handles and the trace subscription.
+        let session = Arc::new(());
+        let active = Arc::downgrade(&session);
+        let settings = Arc::downgrade(self);
+        let host = self.host.clone();
+        let active_runs = lock(&self.kept).processes.active.clone();
+        let (tx, rx) = channel::channel();
+        let worker = worker::spawn(
+            "process-history",
+            1,
+            move || {
+                let mut collector = ProcessHistoryCollector::new(Box::new(host.client()));
+                collector.resume(active_runs);
+                Ok(collector)
+            },
+            move |collector, _| {
+                let speed = settings
+                    .upgrade()
+                    .and_then(|inner| {
+                        let state = lock(&inner.state);
+                        state.background.process_interval(state.source)
+                    })
+                    .unwrap_or(interval);
+                collector.sample(speed)
+            },
+            |_| {},
+            tx,
+        );
+        let demand = worker.demand(0, Schedule::Every(interval));
+        let inner = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("process-history-keep".into())
+            .spawn(move || {
+                while let Some(frames) = rx.recv_blocking() {
+                    let Some(inner) = inner.upgrade() else { return };
+                    let state = lock(&inner.state);
+                    if active.upgrade().is_none() {
+                        return;
+                    }
+                    let mut kept = lock(&inner.kept);
+                    for frame in frames {
+                        kept.processes.push(frame, state.background.process_window);
+                    }
+                }
+            })?;
+        state.process_sampling = Some((
+            session,
+            Sampling {
+                _worker: worker,
+                demand,
+            },
+        ));
+        Ok(())
+    }
+
     /// Starts, stops or re-times sampling for the speed that applies now.
     /// Stopped, the history stays (its readings age out of it).
     fn apply(self: &Arc<Self>, state: &mut State) -> anyhow::Result<()> {
+        self.apply_processes(state)?;
         let interval = state.background.on(state.source).interval();
         state.interval = interval;
         if let Some(energy) = &mut state.energy {
@@ -406,7 +710,10 @@ impl Inner {
             .spawn(move || {
                 while let Some(readings) = rx.recv_blocking() {
                     let Some(inner) = inner.upgrade() else { return };
-                    let interval = lock(&inner.state).interval.unwrap_or(interval);
+                    let state = lock(&inner.state);
+                    let Some(interval) = state.interval else {
+                        continue;
+                    };
                     let mut kept = lock(&inner.kept);
                     for reading in readings {
                         kept.add(reading, interval);
@@ -518,6 +825,211 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_exits_correct_only_their_interval_and_leave_memory_sampled() {
+        use crate::model::process_history::{Counters, ESTIMATED_EXIT};
+        assert_eq!(size_of::<Counters>(), 48);
+        let start = Instant::now();
+        let parent = Counters {
+            pid: 11,
+            created: 1,
+            run: 20,
+            private: 200,
+            cpu_ticks: 100_000,
+            read: 4,
+            write: 8,
+        };
+        let worker = Counters {
+            pid: 12,
+            created: 2,
+            private: 400,
+            ..parent
+        };
+        let mut kept = ProcessHistory::default();
+        let frame = |s: u64, rows: Vec<Counters>| Frame {
+            at: start + Duration::from_secs(s),
+            active: None,
+            stamp: s * 10,
+            interval: Duration::from_secs(1),
+            activity: Default::default(),
+            disk_elapsed: (s != 0).then_some(Duration::from_secs(1)),
+            elapsed: (s != 0).then_some(Duration::from_secs(1)),
+            rows: rows.into_boxed_slice(),
+            exits: vec![],
+        };
+        kept.push(frame(0, vec![parent, worker]), Window::Five);
+        let mut traffic = frame(1, vec![parent]);
+        traffic.activity.network_elapsed = Some(Duration::from_millis(500));
+        traffic.activity.network = Box::new([(parent.pid, [50, 0]), (worker.pid, [100, 200])]);
+        traffic.activity.gpu_memory = Some(Box::new([(worker.pid, [12, 24])]));
+        kept.push(traffic, Window::Five);
+        let before = kept.snapshot(frame(1, vec![]).at, Window::Five);
+        let mut late = frame(
+            2,
+            vec![
+                parent,
+                Counters {
+                    run: 25,
+                    created: 16,
+                    ..worker
+                },
+            ],
+        );
+        late.exits.push((
+            7,
+            Counters {
+                private: ESTIMATED_EXIT,
+                ..worker
+            },
+        ));
+        assert_eq!(
+            kept.push(late, Window::Five),
+            start + Duration::from_secs(1)
+        );
+        let ids = [parent.id()];
+        let points = kept.points(&ids, true, None);
+        let first = points[0].usage.unwrap();
+        assert_eq!(first.private, 600);
+        assert!(first.rates.is_none());
+        let second = points[1].usage.unwrap();
+        assert_eq!(second.private, 200);
+        let rates = second.rates.unwrap();
+        assert!(rates.estimated);
+        assert_eq!(rates.network, Some([300., 400.]));
+        assert_eq!(second.gpu_memory, Some([0, 0]));
+        assert_eq!(
+            series(&before, &ids, true, start)[1]
+                .usage
+                .rates
+                .unwrap()
+                .network,
+            Some([100., 0.])
+        );
+        assert_eq!(
+            kept.points(&ids, false, None)[1]
+                .usage
+                .unwrap()
+                .rates
+                .unwrap()
+                .network,
+            Some([100., 0.])
+        );
+        assert_eq!(points[2].usage.unwrap().rates.unwrap().network, None);
+        assert_eq!(rates.disk, Some([8., 16.]));
+        assert_eq!(rates.cpu, Some(2. / f64::from(processors())));
+        assert_eq!(points[2].usage.unwrap().rates.unwrap().disk, Some([4., 8.]));
+        assert_eq!(
+            kept.points(&ids, false, None)[1]
+                .usage
+                .unwrap()
+                .rates
+                .unwrap()
+                .disk,
+            Some([4., 8.])
+        );
+        assert_eq!(
+            series(&before, &ids, true, start)[1]
+                .usage
+                .rates
+                .unwrap()
+                .disk,
+            Some([4., 8.])
+        );
+        let mut missing = frame(3, vec![parent]);
+        // Delayed duplicate of the earlier exit must not double the totals.
+        missing.exits.push((
+            7,
+            Counters {
+                private: ESTIMATED_EXIT,
+                ..worker
+            },
+        ));
+        missing.exits.push((
+            29,
+            Counters {
+                private: ESTIMATED_EXIT,
+                ..worker
+            },
+        ));
+        missing.disk_elapsed = None;
+        kept.push(missing, Window::Five);
+        assert_eq!(
+            kept.points(&ids, true, None)[1]
+                .usage
+                .unwrap()
+                .rates
+                .unwrap()
+                .disk,
+            Some([8., 16.])
+        );
+        let rates = kept.points(&ids, true, None)[3]
+            .usage
+            .unwrap()
+            .rates
+            .unwrap();
+        assert!(rates.disk.is_none() && rates.cpu.is_some());
+        let restart = Counters {
+            run: 30,
+            created: 39,
+            ..parent
+        };
+        let mut next = frame(4, vec![restart]);
+        next.disk_elapsed = Some(Duration::from_millis(500));
+        kept.push(next, Window::Five);
+        let points = kept.points(&[restart.id()], true, None);
+        assert!(points[..4].iter().all(|p| p.usage.is_none()));
+        assert_eq!(points[4].usage.unwrap().private, 200);
+        assert_eq!(
+            points[4].usage.unwrap().rates.unwrap().disk,
+            Some([8., 16.])
+        );
+    }
+
+    #[test]
+    fn process_recording_has_independent_power_and_retention_settings() {
+        let mut b = Background::OFF;
+        assert_eq!(b.process_interval(PowerSource::Plugged), None);
+        assert_eq!(b.process_window, Window::Fifteen);
+        b.processes = true;
+        assert!(!b.stopped() && b.charts_stopped());
+        assert_eq!(
+            b.process_interval(PowerSource::Plugged),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            b.process_interval(PowerSource::Battery),
+            Some(Duration::from_secs(5))
+        );
+        b.process_battery = BackgroundSpeed::Off;
+        assert_eq!(b.process_interval(PowerSource::Battery), None);
+        assert_eq!(Window::Thirty.span().as_secs(), 1800);
+    }
+
+    #[test]
+    fn process_retention_limits_storage_and_queries_independently() {
+        let start = Instant::now();
+        let mut kept = ProcessHistory::default();
+        let frame = |s| Frame {
+            at: start + Duration::from_secs(s),
+            interval: Duration::from_secs(5),
+            rows: Box::default(),
+            active: None,
+            stamp: s,
+            activity: Default::default(),
+            disk_elapsed: None,
+            elapsed: None,
+            exits: Vec::new(),
+        };
+        for s in [0, 600, 3600, 3605] {
+            kept.push(frame(s), Window::Hour);
+        }
+        assert_eq!(kept.bytes(), 3 * frame(0).bytes());
+        assert_eq!(kept.snapshot(frame(3605).at, Window::Five).len(), 2);
+        kept.trim(frame(3605).at, Window::Fifteen);
+        assert_eq!(kept.bytes(), 2 * frame(0).bytes());
+        assert!(kept.snapshot(frame(7206).at, Window::Hour).is_empty());
+    }
+
+    #[test]
     fn readings_older_than_the_span_are_dropped_and_sent_with_their_age() {
         let start = Instant::now();
         let mut kept = Kept::default();
@@ -560,6 +1072,7 @@ mod tests {
         let high = Background {
             plugged: BackgroundSpeed::High,
             battery: BackgroundSpeed::High,
+            ..Background::OFF
         };
         keeper.set(high).expect("on");
         assert_eq!(keeper.interval(), Some(Duration::from_secs(1)));

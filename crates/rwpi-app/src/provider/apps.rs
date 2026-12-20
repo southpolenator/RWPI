@@ -89,7 +89,7 @@ pub struct AppsData {
 }
 
 impl AppsData {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(host: Host, cx: &mut Context<Self>) -> Self {
         let mut options = Options::default();
         apply_settings(&mut options, cx.global::<Settings>());
         let (tx, rx) = channel::channel();
@@ -100,7 +100,7 @@ impl AppsData {
         let source = SourceHandle::new();
         let handle = source.clone();
         let worker = apps::spawn(control.clone(), tx, move || {
-            Box::new(Source::start(Host::new().client(), &handle))
+            Box::new(Source::start(host.client(), &handle))
         });
         // The period starts with the app: its first reading is taken now,
         // whatever is shown.

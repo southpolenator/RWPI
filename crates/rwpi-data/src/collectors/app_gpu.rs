@@ -220,10 +220,12 @@ mod imp {
                 .unwrap_or_default()
         }
 
-        /// Reads the counters; what ran since the previous reading is added to
-        /// the period and returned with the time it covers. `None` for the first
-        /// reading, or when reading failed.
-        fn advance(&mut self) -> Option<(Duration, HashMap<u32, GpuProcess>)> {
+        /// Read the PDH interval without updating "Since clear" or waiting for
+        /// a minimum span. The history worker has its own sampling schedule.
+        pub(in crate::collectors) fn read_interval(
+            &mut self,
+            new_pids: &[u32],
+        ) -> Option<(Duration, HashMap<u32, GpuProcess>)> {
             let source = self.source.as_ref()?;
             let now = match source.read().context("reading the GPU counters") {
                 Ok(now) => {
@@ -239,10 +241,21 @@ mod imp {
             };
             let at = Instant::now();
             let previous = self.last.replace((at, now));
-            let (before_at, before) = previous?;
+            let (before_at, mut before) = previous?;
+            for pid in new_pids {
+                before.remove(pid);
+            }
             let (_, now) = self.last.as_ref()?;
             let used = between(&before, now);
             let span = at - before_at;
+            Some((span, used))
+        }
+
+        /// Reads the counters; what ran since the previous reading is added to
+        /// the period and returned with the time it covers. `None` for the first
+        /// reading, or when reading failed.
+        fn advance(&mut self) -> Option<(Duration, HashMap<u32, GpuProcess>)> {
+            let (span, used) = self.read_interval(&[])?;
             let gpu = AppsGpu::of(
                 instance_of_pid(&self.processes),
                 &used,

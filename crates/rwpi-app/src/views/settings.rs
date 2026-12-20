@@ -101,6 +101,7 @@ enum Group {
     Usage,
     Speeds,
     AppsRefresh,
+    History,
     Navigation,
     Table,
     Counting,
@@ -108,13 +109,14 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [Group; 10] = [
+    const ALL: [Group; 11] = [
         Group::Language,
         Group::Theme,
         Group::Toolbar,
         Group::Usage,
         Group::Speeds,
         Group::AppsRefresh,
+        Group::History,
         Group::Navigation,
         Group::Table,
         Group::Counting,
@@ -144,6 +146,7 @@ impl Group {
                 s.refresh = d.refresh;
                 s.on_battery = d.on_battery;
             }
+            Group::History => s.history_window = d.history_window,
             Group::Navigation => s.processes_tab = d.processes_tab,
             Group::Table => {
                 s.type_column = d.type_column;
@@ -456,6 +459,21 @@ impl SettingsDialog {
             Tab::Applications => vec![
                 self.navigation_group(cx),
                 self.apps_refresh_group(cx),
+                group(
+                    tr::history_title(),
+                    None,
+                    self.reset_link(Group::History, cx),
+                    body().child(row(
+                        tr::history_duration(),
+                        Some(tr::history_tip()),
+                        self.choices(
+                            cx,
+                            "process-history",
+                            cx.global::<Settings>().history_window,
+                            |s, v| s.history_window = v,
+                        ),
+                    )),
+                ),
                 self.table_group(cx),
                 self.counting_group(cx),
                 self.scan_group(cx),
@@ -678,14 +696,17 @@ impl SettingsDialog {
                 });
         let content = match self.background {
             Some(background) => {
-                let mut speeds =
-                    |id: &'static str,
+                let speeds =
+                    |cx: &mut Context<Self>,
+                     id: &'static str,
+                     allow_off: bool,
                      current: BackgroundSpeed,
                      with: fn(Background, BackgroundSpeed) -> Background| {
                         choice::buttons(
                             id,
                             BackgroundSpeed::ALL
                                 .into_iter()
+                                .filter(|speed| allow_off || *speed != BackgroundSpeed::Off)
                                 .map(|speed| (speed, background_label(speed))),
                             current,
                             cx,
@@ -698,23 +719,104 @@ impl SettingsDialog {
                     .child(row(
                         tr::plugged_in(),
                         None,
-                        speeds("background-plugged", background.plugged, |b, speed| {
-                            Background {
+                        speeds(
+                            cx,
+                            "background-plugged",
+                            true,
+                            background.plugged,
+                            |b, speed| Background {
                                 plugged: speed,
                                 ..b
-                            }
-                        }),
+                            },
+                        ),
                     ))
                     .child(row(
                         tr::on_battery(),
                         None,
-                        speeds("background-battery", background.battery, |b, speed| {
-                            Background {
+                        speeds(
+                            cx,
+                            "background-battery",
+                            true,
+                            background.battery,
+                            |b, speed| Background {
                                 battery: speed,
                                 ..b
-                            }
-                        }),
+                            },
+                        ),
                     ))
+                    .child(muted(tr::background_note()))
+                    .child(row(
+                        tr::process_history(),
+                        Some(tr::process_history_service_tip()),
+                        choice::buttons(
+                            "background-processes",
+                            [(false, tr::off()), (true, tr::on())],
+                            background.processes,
+                            cx,
+                            move |this: &mut Self, processes, cx| {
+                                this.set_background(
+                                    Background {
+                                        processes,
+                                        ..background
+                                    },
+                                    cx,
+                                )
+                            },
+                        ),
+                    ))
+                    .when(background.processes, |d| {
+                        d.child(row(
+                            tr::history_duration(),
+                            None,
+                            choice::buttons(
+                                "background-window",
+                                crate::settings::HistoryWindow::ALL
+                                    .iter()
+                                    .map(|&w| (w, w.label())),
+                                background.process_window,
+                                cx,
+                                move |this: &mut Self, process_window, cx| {
+                                    this.set_background(
+                                        Background {
+                                            process_window,
+                                            ..background
+                                        },
+                                        cx,
+                                    )
+                                },
+                            ),
+                        ))
+                    })
+                    .when(background.processes, |d| {
+                        d.child(row(
+                            tr::plugged_in(),
+                            None,
+                            speeds(
+                                cx,
+                                "history-plugged",
+                                false,
+                                background.process_plugged,
+                                |b, speed| Background {
+                                    process_plugged: speed,
+                                    ..b
+                                },
+                            ),
+                        ))
+                        .child(row(
+                            tr::on_battery(),
+                            None,
+                            speeds(
+                                cx,
+                                "history-battery",
+                                true,
+                                background.process_battery,
+                                |b, speed| Background {
+                                    process_battery: speed,
+                                    ..b
+                                },
+                            ),
+                        ))
+                    })
             }
             None if self.refused => body().child(muted(tr::background_admin_only())),
             None => body().child(
@@ -734,11 +836,9 @@ impl SettingsDialog {
             tr::while_rwpi_is_closed(),
             Some(badge(tr::service_badge(), theme::good())),
             reset,
-            content
-                .when_some(self.background_error.as_ref(), |d, e| {
-                    d.child(muted(tr::cannot_set(e)))
-                })
-                .child(muted(tr::background_note())),
+            content.when_some(self.background_error.as_ref(), |d, e| {
+                d.child(muted(tr::cannot_set(e)))
+            }),
         )
     }
 
@@ -1736,6 +1836,7 @@ mod tests {
                 min_bytes: 4 << 20,
             }),
             refresh: RefreshInterval::Manual,
+            history_window: crate::settings::HistoryWindow::Hour,
             on_battery: OnBattery::AsPluggedIn,
             recheck: Recheck::TenMinutes,
             shared_matching: SharedMatching::SizeOnly,

@@ -186,8 +186,12 @@ mod tests {
         assert_eq!(client.background().expect("settings"), Background::OFF);
         assert!(client.chart_history().expect("history").cpu.is_empty());
         let high = Background {
+            processes: true,
+            process_window: crate::model::process_history::Window::Five,
+            process_battery: BackgroundSpeed::High,
             plugged: BackgroundSpeed::High,
             battery: BackgroundSpeed::High,
+            ..Background::OFF
         };
         client.set_background(high).expect("switch on");
         assert_eq!(client.background().expect("settings"), high);
@@ -201,6 +205,70 @@ mod tests {
         };
         assert!(history.cpu.len() >= 2, "sampled every second");
         assert!(history.cpu[0].age > history.cpu[1].age, "oldest first");
+        let frame = crate::collectors::process_history::ProcessHistoryCollector::default()
+            .sample(std::time::Duration::from_secs(1))
+            .unwrap();
+        let id = frame
+            .instances()
+            .find(|p| p.pid == std::process::id())
+            .unwrap();
+        let window = crate::model::process_history::Window::Five;
+        let points = loop {
+            let points = client.process_history(&[id, id], None, window).unwrap();
+            if points.len() >= 2 || std::time::Instant::now() >= deadline {
+                break points;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(
+            points.len() >= 2 && points[1].usage.private > 0 && points[1].usage.rates.is_some()
+        );
+        let active = frame.active.as_ref().unwrap();
+        let run = active.members[&id];
+        let key = active
+            .keys
+            .iter()
+            .find(|(_, value)| **value == run)
+            .unwrap()
+            .0
+            .as_str();
+        assert!(client
+            .process_history(&[id], Some("wrong-key"), window)
+            .unwrap()
+            .is_empty());
+        let apps = client.process_history(&[id], Some(key), window).unwrap();
+        assert!(apps.len() >= 2 && apps[0].usage.private >= points[0].usage.private);
+        client
+            .set_background(Background {
+                processes: false,
+                ..high
+            })
+            .unwrap();
+        assert!(client
+            .process_history(&[id], Some(key), window)
+            .unwrap()
+            .is_empty());
+        assert!(!client.chart_history().unwrap().cpu.is_empty());
+        client
+            .set_background(Background {
+                processes: true,
+                process_battery: BackgroundSpeed::High,
+                ..Background::OFF
+            })
+            .unwrap();
+        assert!(client.chart_history().unwrap().cpu.is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while client
+            .process_history(&[id], Some(key), window)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "independent process recording"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         client.set_background(Background::OFF).expect("switch off");
         assert!(client.chart_history().expect("history").cpu.is_empty());
     }

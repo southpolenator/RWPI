@@ -201,7 +201,7 @@ fn run_service() -> anyhow::Result<()> {
 /// Keeps the charts' history at the background speeds the user set
 /// (Settings › Service), and Windows' energy estimates coming meanwhile.
 fn history_keeper(host: &Host) -> Arc<HistoryKeeper> {
-    Arc::new(HistoryKeeper::recorded(Box::new(host.client())))
+    Arc::new(HistoryKeeper::recorded(host))
 }
 
 /// Prepares, once, what makes a UI's first readings faster, while background

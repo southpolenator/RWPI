@@ -57,6 +57,7 @@ mod imp {
         exit_time: u64,
         exit_code: u32,
         cycles: u64,
+        transfers_kib: Option<[u32; 2]>,
         read_operations: u64,
         write_operations: u64,
         hard_faults: u32,
@@ -180,6 +181,7 @@ mod imp {
                         exit_time,
                         exit_code,
                         cycles,
+                        transfers_kib,
                         read_operations,
                         write_operations,
                         hard_faults,
@@ -191,6 +193,7 @@ mod imp {
                                 exit_time,
                                 exit_code,
                                 cycles,
+                                transfers_kib,
                                 read_operations,
                                 write_operations,
                                 hard_faults,
@@ -281,7 +284,10 @@ mod imp {
                     }
                 };
                 if let Some(end) = ends.get(key) {
-                    let (last, exit) = final_counters(end, counted);
+                    let (mut last, exit) = final_counters(end, counted);
+                    if end.io.is_none() {
+                        apply_transfers(&mut last, stops.get(key).and_then(|s| s.transfers_kib));
+                    }
                     exited.push(ExitedProcess {
                         info,
                         counted,
@@ -292,16 +298,18 @@ mod imp {
                 }
                 if let Some(stop) = stops.remove(key) {
                     release(&mut to_close);
+                    let mut last = ProcessCounters {
+                        cycles: stop.cycles,
+                        read_operations: stop.read_operations,
+                        write_operations: stop.write_operations,
+                        hard_faults: stop.hard_faults,
+                        ..Default::default()
+                    };
+                    apply_transfers(&mut last, stop.transfers_kib);
                     exited.push(ExitedProcess {
                         info,
                         counted,
-                        last: ProcessCounters {
-                            cycles: stop.cycles,
-                            read_operations: stop.read_operations,
-                            write_operations: stop.write_operations,
-                            hard_faults: stop.hard_faults,
-                            ..Default::default()
-                        },
+                        last,
                         exit: ExitInfo {
                             time: stop.exit_time,
                             code: Some(stop.exit_code),
@@ -344,6 +352,11 @@ mod imp {
             listed
         }
 
+        /// History consumes each exit once. Only the table needs dimmed rows.
+        pub(crate) fn forget_listed(&mut self) {
+            self.recent.clear();
+        }
+
         /// Stops the trace session while nothing is sampled (the view is hidden);
         /// the next flush starts it again. Process handles are kept, so processes
         /// that exit meanwhile are still read at the next update: at most one
@@ -363,6 +376,25 @@ mod imp {
             self.pending.clear();
             self.want_events = None;
         }
+    }
+
+    fn apply_transfers(last: &mut ProcessCounters, kib: Option<[u32; 2]>) -> bool {
+        let Some([read, write]) = kib else {
+            return false;
+        };
+        last.read_bytes = u64::from(read) * 1024;
+        last.write_bytes = u64::from(write) * 1024;
+        true
+    }
+
+    #[test]
+    fn stop_transfers_distinguish_missing_counters_from_zero() {
+        let mut counts = ProcessCounters::default();
+        assert!(!apply_transfers(&mut counts, None));
+        assert!(apply_transfers(&mut counts, Some([0, 0])));
+        assert!(apply_transfers(&mut counts, Some([u32::MAX, 123])));
+        assert_eq!(counts.read_bytes, u64::from(u32::MAX) * 1024);
+        assert_eq!(counts.write_bytes, 123 * 1024);
     }
 
     /// Final counters of an exited process from how it ended. Hard faults and

@@ -362,7 +362,7 @@ const TICKS_PER_SECOND: f64 = 10_000_000.;
 
 /// Processor time per cycle (100 ns units) over the processes in both readings,
 /// to turn the cycles of exited processes into time; `None` without data.
-fn time_per_cycle(
+pub(crate) fn time_per_cycle(
     before: &HashMap<(u32, u64), &ProcessReading>,
     current: &CpuReading,
 ) -> Option<f64> {
@@ -433,6 +433,8 @@ pub fn app_cpu(
                 hard_faults: rate(u64::from(now.hard_faults.wrapping_sub(was.hard_faults))),
                 reads: io(now.read_operations, was.read_operations),
                 writes: io(now.write_operations, was.write_operations),
+                read_bytes: io(now.read_bytes, was.read_bytes),
+                write_bytes: io(now.write_bytes, was.write_bytes),
                 // Up to the last reading it was in; its own time is unknown.
                 cpu_time: cpu_time(&was),
                 ..Default::default()

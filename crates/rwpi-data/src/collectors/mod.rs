@@ -16,6 +16,8 @@ pub mod etw;
 mod exits;
 pub mod gpu;
 pub mod graphics;
+#[cfg(all(test, windows))]
+mod history_cost;
 pub mod icon;
 pub(crate) mod identity;
 pub mod kernel;
@@ -30,6 +32,7 @@ pub mod power;
 pub mod privileged;
 pub mod process;
 pub mod process_control;
+pub mod process_history;
 pub mod service_control;
 pub mod shm;
 pub mod system;

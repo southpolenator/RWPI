@@ -57,10 +57,37 @@ pub fn stacked_area<const N: usize>(
     per_px: Duration,
     painted: ChartBounds,
 ) -> Canvas<()> {
+    stacked(runs, colors, max, move |_| per_px, painted)
+}
+
+/// Fit a chosen duration to a resizable detail panel.
+pub fn stacked_span<const N: usize>(
+    runs: Vec<Vec<StackedPoint<N>>>,
+    colors: [Option<u32>; N],
+    max: u64,
+    span: Duration,
+) -> Canvas<()> {
+    stacked(
+        runs,
+        colors,
+        max,
+        move |width| span.div_f32(width.max(1.)),
+        ChartBounds::default(),
+    )
+}
+
+fn stacked<const N: usize>(
+    runs: Vec<Vec<StackedPoint<N>>>,
+    colors: [Option<u32>; N],
+    max: u64,
+    scale: impl Fn(f32) -> Duration + 'static,
+    painted: ChartBounds,
+) -> Canvas<()> {
     canvas(
         move |bounds, _, _| painted.0.set(Some(bounds)),
         move |bounds, (), window, _| {
             grid(bounds, window);
+            let per_px = scale(f32::from(bounds.size.width));
             let shown = per_px.mul_f32(f32::from(bounds.size.width));
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 for run in &runs {
