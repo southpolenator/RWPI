@@ -354,6 +354,25 @@ updates immediately and keeps your current view and filters. Choose
 Persian, the horizontal toolbar and Settings read from right to left.
 Charts and data tables keep their usual order.
 
+### GitHub Actions
+
+The [Windows workflow](.github/workflows/windows.yml) runs formatting, build,
+Clippy and tests on pull requests, pushes to `main`, version tags and manual runs.
+Except on pull requests, it also uploads two artifacts to the workflow run:
+
+- `RWPI-<version>-x64.zip` contains both executables, the license and basic instructions.
+- The unsigned installer artifact contains the MSIX and `SHA256SUMS.txt` for both downloads.
+
+To build from a branch, select **Actions → Windows → Run workflow**. To build
+the same files locally, run `./tools/ci/package.ps1` from the repository root
+with `RWPI_MSIX_CERT_SHA1` unset. Find the files in `target/ci`.
+The MSIX requires signing before normal installation. Store identity settings
+remain local. Publishing to GitHub Releases is manual.
+
+For a release, update the [workspace version](Cargo.toml) and lockfile together.
+Push a matching tag such as `1.0.2` or `v1.0.2`. The tag must point to a commit
+that contains the workflow. Use the artifacts from that tag's run.
+
 ### Build the MSIX installer
 
 Run this from the repository root with the Windows SDK's packaging tools installed.

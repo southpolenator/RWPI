@@ -1,0 +1,66 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]*', 'v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust with rustfmt and Clippy
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Build unsigned x64 MSIX and portable ZIP
+        if: github.event_name != 'pull_request'
+        id: package
+        run: ./tools/ci/package.ps1
+
+      - name: Upload portable ZIP
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/ci/RWPI-${{ steps.package.outputs.version }}-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload unsigned installer and checksums
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RWPI-${{ steps.package.outputs.version }}-x64-unsigned-msix-and-checksums
+          path: |
+            target/ci/RWPI_${{ steps.package.outputs.version }}.0_x64_unsigned.msix
+            target/ci/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error

@@ -3004,6 +3004,16 @@ are from release builds; measure new collectors and views the same way.
 To install or update the optional service from Settings, build both executables
 with `cargo build --release --locked -p rwpi-app -p rwpi-service` before launch.
 
+### GitHub Actions
+
+`.github/workflows/windows.yml` uses GitHub-hosted Windows runners and the
+locked Cargo dependency graph. `tools/ci/package.ps1` gets the app version
+from Cargo metadata, checks release tags and calls `cargo msix`. It packages
+the same statically linked executables in the portable ZIP. Only the ZIP,
+unsigned local MSIX and SHA-256 checksums are uploaded by the build job.
+
+See [GitHub Actions](README.md#github-actions) for configuration and triggers.
+
 ### MSIX packaging
 
 `cargo msix` runs `rwpi-msix` explicitly. Ordinary workspace builds only compile
