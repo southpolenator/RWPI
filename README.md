@@ -356,12 +356,19 @@ Charts and data tables keep their usual order.
 
 ### GitHub Actions
 
-The [Windows workflow](.github/workflows/windows.yml) runs formatting, build,
-Clippy and tests on pull requests, pushes to `main`, version tags and manual runs.
-Except on pull requests, it also uploads two artifacts to the workflow run:
+The [Windows workflow](.github/workflows/windows.yml) runs on pull requests,
+pushes to `main`, version tags and manual runs. Formatting and Clippy run in
+parallel with the workspace build and tests. Each job can reuse compiled
+dependencies cached by `main`. Once both jobs pass, a separate job builds
+and uploads two artifacts on every run except pull requests:
 
 - `RWPI-<version>-x64.zip` contains both executables, the license and basic instructions.
 - The unsigned installer artifact contains the MSIX and `SHA256SUMS.txt` for both downloads.
+
+The hosted Windows VM emits no Energy Estimation Engine (E3) samples. CI
+excludes the two live tests that wait for them. To run both on a Windows PC
+that produces estimates, use `cargo test -p rwpi-data --lib receives_windows_energy_estimates`
+in an elevated terminal.
 
 To build from a branch, select **Actions → Windows → Run workflow**. To build
 the same files locally, run `./tools/ci/package.ps1` from the repository root

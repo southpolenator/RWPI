@@ -13,18 +13,45 @@ permissions:
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
+  RUSTFLAGS: -D warnings
   RUSTUP_TOOLCHAIN: '1.100.1'
 
 jobs:
   build:
     runs-on: windows-2025
     timeout-minutes: 90
-    env:
-      RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - &rust
+        name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+
+      # The job ID separates build/test, Clippy and static release dependencies.
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      # The hosted VM accepts E3 trace sessions but emits no energy estimates.
+      - name: Run tests except the two live Windows energy estimate checks
+        run: >-
+          cargo test --workspace --locked --no-fail-fast --
+          --skip collectors::etw::imp::tests::receives_windows_energy_estimates
+          --skip collectors::privileged::live::receives_windows_energy_estimates
+
+  lint:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - *checkout
 
       - name: Install Rust with rustfmt and Clippy
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
@@ -32,22 +59,26 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Build workspace
-        run: cargo build --workspace --locked
+      - *cache
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run tests
-        run: cargo test --workspace --locked --no-fail-fast
+  package:
+    if: github.event_name != 'pull_request'
+    needs: [build, lint]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *rust
+      - *cache
 
       - name: Build unsigned x64 MSIX and portable ZIP
-        if: github.event_name != 'pull_request'
         id: package
         run: ./tools/ci/package.ps1
 
       - name: Upload portable ZIP
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/ci/RWPI-${{ steps.package.outputs.version }}-x64.zip
@@ -55,7 +86,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload unsigned installer and checksums
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RWPI-${{ steps.package.outputs.version }}-x64-unsigned-msix-and-checksums

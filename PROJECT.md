@@ -1396,6 +1396,8 @@ The test selects the adapter running
 the busy helper's copies and checks shared usage on integrated GPUs and dedicated
 usage on discrete GPUs. It clears the resources on the GPU because uploading
 initial data can leave extra staging buffers in the allocation trace.
+The busy helper copies between two 16 MiB textures to reduce eviction of
+the 128 MiB allocations under test.
 
 In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
 with elevated access while Applications › GPU (last refresh) is shown and
@@ -1650,6 +1652,8 @@ The Power view (single page, toolbar tab "Power") needs no elevation. It, the
 tab and Settings › Refresh › Update speed (per view) exist only on a machine with
 energy meters (an energy meter device interface, `GUID_DEVICE_ENERGY_METER`,
 listed at startup without opening PDH) or a battery.
+If PDH returns `PDH_NO_DATA` for the optional meters and thermal zones,
+the collector still reads battery status independently.
 
 | Data | Source |
 |------|--------|
@@ -3007,10 +3011,17 @@ with `cargo build --release --locked -p rwpi-app -p rwpi-service` before launch.
 ### GitHub Actions
 
 `.github/workflows/windows.yml` uses GitHub-hosted Windows runners and the
-locked Cargo dependency graph. `tools/ci/package.ps1` gets the app version
+locked Cargo dependency graph. The build and tests share a runner while
+formatting and Clippy run on another. Each job has a separate Rust dependency
+cache. Only `main` saves caches. The package job requires both checks to
+pass and skips pull requests. `tools/ci/package.ps1` gets the app version
 from Cargo metadata, checks release tags and calls `cargo msix`. It packages
 the same statically linked executables in the portable ZIP. Only the ZIP,
-unsigned local MSIX and SHA-256 checksums are uploaded by the build job.
+unsigned local MSIX and SHA-256 checksums are uploaded by the package job.
+
+The hosted Windows VM accepts E3 trace sessions but produces no estimates.
+Only CI filters out the two live `receives_windows_energy_estimates` tests.
+Local workspace tests still include both.
 
 See [GitHub Actions](README.md#github-actions) for configuration and triggers.
 

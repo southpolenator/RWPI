@@ -437,9 +437,17 @@ mod imp {
 
         #[test]
         fn reads_compression_store_contents() {
+            // Windows Server can reject the store query when compression is
+            // disabled. Check for the store independently of the query.
+            let processes = ProcessLister::default().entries().expect("process list");
+            if !processes
+                .iter()
+                .any(|p| p.memory.name == COMPRESSION_PROCESS)
+            {
+                eprintln!("skipped: no memory compression store");
+                return;
+            }
             let stats = compression_stats().expect("store information readable");
-            // Data is compressed, so the store holds less than it was given (an
-            // empty store, e.g. with compression turned off, reports zeros).
             assert!(stats.compressed_size <= stats.data_compressed);
         }
     }

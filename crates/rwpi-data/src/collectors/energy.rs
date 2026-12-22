@@ -105,7 +105,7 @@ mod imp {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::Performance::{PDH_FMT, PDH_HCOUNTER};
+    use windows::Win32::System::Performance::{PDH_FMT, PDH_HCOUNTER, PDH_NO_DATA};
     use windows::Win32::System::Power::{
         BatteryDeviceName, BatteryInformation, BatteryManufactureName, BATTERY_CAPACITY_RELATIVE,
         BATTERY_CHARGING, BATTERY_CRITICAL, BATTERY_DISCHARGING, BATTERY_INFORMATION,
@@ -116,7 +116,7 @@ mod imp {
     };
     use windows::Win32::System::IO::DeviceIoControl;
 
-    use crate::collectors::pdh::{read_array, read_raw_array, Query};
+    use crate::collectors::pdh::{read_array, read_raw_array, PdhError, Query};
     use crate::model::power::{
         watts_between, BatteryInfo, BatteryUse, PowerUsage, RailKind, RailUse, ThermalZone,
     };
@@ -426,6 +426,23 @@ mod imp {
         /// Rail power since the previous reading (over a fresh 200 ms span the
         /// first time, or after a pause), battery state and thermal zones.
         pub fn usage(&mut self) -> anyhow::Result<PowerUsage> {
+            // A machine with neither meters nor zones can have an empty PDH
+            // query. Battery status comes from device handles independently.
+            let (rails, thermal) = match self.rail_power() {
+                Ok(rails) => (rails, self.thermal()),
+                Err(e) if e.downcast_ref::<PdhError>() == Some(&PdhError(PDH_NO_DATA)) => {
+                    (Vec::new(), Vec::new())
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(PowerUsage {
+                rails,
+                batteries: self.battery_status(),
+                thermal,
+            })
+        }
+
+        fn rail_power(&mut self) -> anyhow::Result<Vec<RailUse>> {
             let (start, before) = match self
                 .previous
                 .take()
@@ -455,14 +472,7 @@ mod imp {
                 .collect();
             rails.sort_by(|a, b| a.name.cmp(&b.name));
             self.previous = Some((Instant::now(), now));
-
-            let thermal = self.thermal();
-            let batteries = self.battery_status();
-            Ok(PowerUsage {
-                rails,
-                batteries,
-                thermal,
-            })
+            Ok(rails)
         }
 
         fn thermal(&self) -> Vec<ThermalZone> {
@@ -513,6 +523,18 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn empty_power_query_needs_no_meters_or_zones() {
+            let mut collector = PowerCollector {
+                query: Query::open().expect("empty query"),
+                energy: None,
+                zones: None,
+                batteries: Vec::new(),
+                previous: None,
+            };
+            assert_eq!(collector.usage().expect("reading"), PowerUsage::default());
+        }
 
         /// Live: rails give sensible power where the machine lists energy
         /// meters, every battery a status and thermal zones plausible temperatures.

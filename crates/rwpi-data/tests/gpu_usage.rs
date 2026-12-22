@@ -67,6 +67,9 @@ mod imp {
     const SIZE: u64 = 128 * MIB;
     const TEXTURE_WIDTH: u32 = 8192;
     const TEXTURE_HEIGHT: u32 = 4096;
+    // Use smaller scratch textures for the copy workload so it doesn't
+    // evict the allocations being measured on a GPU under memory pressure.
+    const COPY_SCALE: u32 = 8;
     /// Allowed difference between measured and expected memory: drivers round
     /// allocations up and a device's own allocations vary a little.
     const TOLERANCE: u64 = 8 * MIB;
@@ -150,12 +153,13 @@ mod imp {
     fn texture(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
+        height: u32,
         misc: u32,
         fill: f32,
     ) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: TEXTURE_WIDTH,
-            Height: TEXTURE_HEIGHT,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -217,7 +221,7 @@ mod imp {
             "share-create" => {
                 let misc =
                     (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32;
-                let shared = texture(&device, &context, misc, 0.5)?;
+                let shared = texture(&device, &context, TEXTURE_HEIGHT, misc, 0.5)?;
                 let resource: IDXGIResource1 = shared.cast()?;
                 // SAFETY: a shareable resource; the name outlives the call.
                 let handle = unsafe {
@@ -246,9 +250,10 @@ mod imp {
                 keep.push(opened.cast()?);
             }
             "busy" => {
+                let height = TEXTURE_HEIGHT / COPY_SCALE;
                 busy = Some((
-                    texture(&device, &context, 0, 0.25)?,
-                    texture(&device, &context, 0, 0.75)?,
+                    texture(&device, &context, height, 0, 0.25)?,
+                    texture(&device, &context, height, 0, 0.75)?,
                 ))
             }
             other => bail!("unknown helper role {other}"),
@@ -268,7 +273,7 @@ mod imp {
                 Some((a, b)) => {
                     // Batch the copies so polling for completion doesn't leave
                     // a fast GPU idle for most of the measurement interval.
-                    for _ in 0..16 {
+                    for _ in 0..16 * COPY_SCALE {
                         // SAFETY: both textures belong to this device.
                         unsafe {
                             context.CopyResource(a, b);
