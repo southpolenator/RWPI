@@ -4,9 +4,11 @@ use gpui::{div, prelude::*, px, rgb, svg, Context, PromptLevel, Window};
 use gpui_component::{
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
+    menu::PopupMenuItem,
     WindowExt,
 };
-use rwpi_data::collectors::process_control::{self, Accounts};
+use rwpi_data::collectors::icon::ProcessIcons;
+use rwpi_data::collectors::process_control::{self, Accounts, FileAction};
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{ApplicationsView, ProcessIdentity, Selection, TableRow, TableSource, MAIN_ROLE};
@@ -51,6 +53,15 @@ pub(super) fn app_users(source: &impl TableSource, app: usize, accounts: &Accoun
 }
 
 impl Target {
+    pub(super) fn executable_path<'a>(&self, icons: &'a ProcessIcons) -> Option<&'a str> {
+        // An application's jump destination is its main process in this sample.
+        let id = match (&self.selection, &self.destination) {
+            (Selection::Process(id), _) | (Selection::App(_), Some(Selection::Process(id))) => id,
+            _ => return None,
+        };
+        icons.get(id)?.executable_path()
+    }
+
     fn scope(&self) -> (&'static str, String) {
         match self.ids.as_slice() {
             [id] => ("PID", id.pid.to_string()),
@@ -130,6 +141,30 @@ impl Target {
             enabled,
         })
     }
+}
+
+pub(super) fn file_item(action: FileAction, path: Option<&str>) -> PopupMenuItem {
+    let label = match action {
+        FileAction::OpenLocation => tr::open_file_location(),
+        FileAction::Properties => tr::file_properties(),
+    };
+    let item = PopupMenuItem::new(label);
+    let Some(path) = path.map(str::to_owned) else {
+        return item.disabled(true);
+    };
+    item.on_click(move |_, window, cx| {
+        let path = path.clone();
+        window
+            .spawn(cx, async move |cx| {
+                if let Err(error) = cx.background_spawn(async move { action.run(path) }).await {
+                    let message = tr::action_failed(label, error);
+                    let _ = cx
+                        .prompt(PromptLevel::Critical, &message, None, &[tr::close()])
+                        .await;
+                }
+            })
+            .detach();
+    })
 }
 
 impl ApplicationsView {
@@ -249,7 +284,9 @@ impl ApplicationsView {
 mod tests {
     use super::super::{cpu, AppCpu, AppsCpu, ExitInfo, ProcessCpu};
     use super::*;
+    use rwpi_data::collectors::icon::ProcessIcon;
     use rwpi_data::collectors::process_control::Account;
+    use rwpi_data::model::apps::ProcessInfo;
 
     #[test]
     fn jumps_use_the_live_main_instance_and_its_owning_application() {
@@ -280,6 +317,26 @@ mod tests {
         };
         let app = target(&data, TableRow::App(0));
         let main = target(&data, TableRow::Process { app: 0, process: 3 });
+        let child = target(&data, TableRow::Process { app: 0, process: 0 });
+        let image = |pid, create_time, path: &str| {
+            let process = ProcessInfo {
+                pid,
+                create_time,
+                path: Some(path.into()),
+                ..Default::default()
+            };
+            (ProcessId::of(&process), ProcessIcon::from(&process))
+        };
+        let mut icons = ProcessIcons::from([
+            image(300, 1, r"C:\Tools\helper.exe"),
+            image(600, 9, r"C:\Other\reused.exe"),
+        ]);
+        assert_eq!(app.executable_path(&icons), None);
+        assert_eq!(child.executable_path(&icons), Some(r"C:\Tools\helper.exe"));
+        let path = r"C:\My Editor\Editor.exe";
+        icons.extend([image(600, 5, path)]);
+        assert_eq!(app.executable_path(&icons), Some(path));
+        assert_eq!(main.executable_path(&icons), Some(path));
         assert_eq!(app.destination, Some(main.selection));
         assert_eq!(main.destination, Some(app.selection));
 

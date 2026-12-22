@@ -1,4 +1,4 @@
-//! Process owners for the applications worker and termination by the interactive
+//! Process owners for the applications worker and actions by the interactive
 //! user. A cached owner is a display hint only. Check the actual target handle
 //! before terminating, even if the row did not show a shield.
 use std::collections::HashMap;
@@ -101,6 +101,30 @@ fn can_end(current: Option<&str>, user: Option<&str>, elevated: Option<bool>) ->
     current.is_some() && current == user && elevated == Some(false)
 }
 
+#[derive(Clone, Copy)]
+pub enum FileAction {
+    OpenLocation,
+    Properties,
+}
+
+impl FileAction {
+    /// Shell extensions need an STA, and the properties dialog can stay open
+    /// until dismissed. Call from a background task.
+    pub fn run(self, path: String) -> io::Result<()> {
+        #[cfg(windows)]
+        return std::thread::Builder::new()
+            .name("file-action".into())
+            .spawn(move || win::file_action(self, &path))?
+            .join()
+            .map_err(|_| io::Error::other("file action thread panicked"))?;
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
 /// The UI and the elevated helper both exclude themselves and system pseudo-processes.
 pub fn eligible(id: ProcessId) -> bool {
     id.pid > 4 && id.pid != std::process::id() && id.create_time != 0
@@ -126,11 +150,51 @@ mod win {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
+    };
     use windows::Win32::System::Threading::{
         GetProcessTimes, IsProcessCritical, OpenProcess, OpenProcessToken, TerminateProcess,
         WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
+
+    pub(super) fn file_action(action: FileAction, path: &str) -> io::Result<()> {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::UI::Shell::{
+            SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName, SHOP_FILEPATH,
+        };
+
+        let file = std::path::Path::new(path);
+        if !file.is_absolute() || !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = HSTRING::from(path);
+        // SAFETY: this fresh thread balances a successful initialization below.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+        // SAFETY: the NUL-terminated path lives through both calls. The absolute
+        // item list from the shell is freed once, after the selection request.
+        let result = unsafe {
+            match action {
+                FileAction::OpenLocation => {
+                    let mut item = std::ptr::null_mut();
+                    SHParseDisplayName(&path, None, &mut item, 0, None).and_then(|()| {
+                        // With no child array the item itself is selected in its parent.
+                        let result = SHOpenFolderAndSelectItems(item, None, 0);
+                        CoTaskMemFree(Some(item.cast()));
+                        result
+                    })
+                }
+                FileAction::Properties => {
+                    SHObjectProperties(None, SHOP_FILEPATH, &path, PCWSTR::null()).ok()
+                }
+            }
+        };
+        // SAFETY: balances CoInitializeEx on this thread, including on shell errors.
+        unsafe { CoUninitialize() };
+        result.map_err(Into::into)
+    }
 
     fn raw(handle: &OwnedHandle) -> HANDLE {
         HANDLE(handle.as_raw_handle())
@@ -283,6 +347,21 @@ mod tests {
             pid: 1234,
             create_time: 0
         }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_actions_reject_relative_names_and_missing_files() {
+        let missing = std::env::current_exe()
+            .expect("test executable")
+            .join("missing.exe");
+        for action in [FileAction::OpenLocation, FileAction::Properties] {
+            assert_eq!(
+                action.run("helper.exe".into()).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(action.run(missing.to_string_lossy().into_owned()).is_err());
+        }
     }
 
     #[cfg(windows)]

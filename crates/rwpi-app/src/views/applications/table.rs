@@ -14,9 +14,10 @@ use gpui::{
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::table::{Column as TableColumn, TableDelegate, TableState};
+use rwpi_data::collectors::process_control::FileAction;
 use rwpi_data::model::apps::AppKind;
 
-use super::{ApplicationsView, Column, Selection, Sort, EXITED_OPACITY};
+use super::{actions, ApplicationsView, Column, Selection, Sort, EXITED_OPACITY};
 use crate::{components::table, i18n as tr, theme};
 
 pub(super) const TOTALS_HEIGHT: Pixels = px(40.);
@@ -368,14 +369,21 @@ impl TableDelegate for AppsTable {
             return menu;
         };
         self.menu_focus = Some(menu.focus_handle(cx));
+        let path = target.executable_path(&view.process_icons);
+        let location = actions::file_item(FileAction::OpenLocation, path);
+        let properties = actions::file_item(FileAction::Properties, path);
         let end_view = self.view.clone();
         let mut end = PopupMenuItem::new(tr::end_task()).disabled(!target.enabled || view.ending);
         if target.admin {
             end = end.icon(gpui_component::Icon::empty().path(crate::assets::SHIELD_ICON));
         }
-        let menu = menu.item(end.on_click(move |_, window, cx| {
-            let _ = end_view.update(cx, |v, cx| v.confirm_end(target.clone(), window, cx));
-        }));
+        let menu = menu
+            .item(end.on_click(move |_, window, cx| {
+                let _ = end_view.update(cx, |v, cx| v.confirm_end(target.clone(), window, cx));
+            }))
+            .separator()
+            .item(location)
+            .item(properties);
         let Some((key, parent)) = view.process_targets(row_ix) else {
             return menu;
         };

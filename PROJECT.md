@@ -553,6 +553,12 @@ catalog. Check long headings, tooltips and controls in the app too.
   with 0 for the tenth column. P and A use the displayed sample to jump
   between an application and its processes. P prefers a running main process,
   then the application executable, with the oldest instance breaking ties.
+- **Open file location and Properties** use the executable path captured in
+  `ProcessIcons` for the displayed PID and creation time. Application rows use
+  the same main process as P. Neither action falls back to an icon DLL or
+  a different process. The menu captures the path before a refresh can
+  reorder the list. `process_control::FileAction` invokes the Windows shell
+  on a dedicated STA thread in the UI process.
 - **End task and User** share a snapshot of the displayed process instances.
   Service protocol 13 adds a read-only `ProcessAccounts` call for a batch of
   PID and creation time pairs. It returns user SIDs, elevation and critical

@@ -320,6 +320,12 @@ asks through Windows once for the whole selection, even when the monitoring
 service is installed. Windows may still deny access to protected processes.
 RWPI disables End task for itself, known critical processes and exited rows.
 
+Right-click an application or process and choose **Open file location** to
+select its executable in File Explorer, or **Properties** to see the file's
+Windows properties. Application rows use the main process chosen by **P**.
+An expanded child uses its own executable. Both commands are disabled when
+RWPI has no local path for that process.
+
 Right-click a process for **Go to Application** and **Go to parent process**.
 The parent action is available when the current sample or period includes the
 parent that started the process.

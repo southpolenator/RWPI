@@ -55,6 +55,12 @@ impl From<&ProcessInfo> for ProcessIcon {
 }
 
 impl ProcessIcon {
+    /// The executable from this instance's sample, without the hosted DLL
+    /// or application fallback used when choosing an icon.
+    pub fn executable_path(&self) -> Option<&str> {
+        self.exe.as_deref().filter(|path| local_path(path))
+    }
+
     /// Try an identified host DLL before its generic executable. The app
     /// often uses the same file as the process, so only request it once.
     pub fn sources(self, app: Option<String>) -> impl Iterator<Item = IconSource> {
@@ -431,6 +437,24 @@ mod tests {
             ProcessIcon::default().sources(Some(app.clone())).next(),
             Some(IconSource::File(app))
         );
+    }
+
+    #[test]
+    fn executable_actions_never_target_a_hosted_dll_or_bare_name() {
+        let mut host = ProcessInfo {
+            name: "rundll32.exe".into(),
+            command_line: Some(r"rundll32.exe C:\Tools\Widget.dll,Show".into()),
+            path: Some(r"C:\Windows\System32\rundll32.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ProcessIcon::from(&host).executable_path(),
+            host.path.as_deref()
+        );
+        host.path = Some(host.name.clone());
+        assert_eq!(ProcessIcon::from(&host).executable_path(), None);
+        host.path = None;
+        assert_eq!(ProcessIcon::from(&host).executable_path(), None);
     }
 
     #[test]
