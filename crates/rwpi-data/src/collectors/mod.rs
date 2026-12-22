@@ -22,6 +22,7 @@ pub mod icon;
 pub(crate) mod identity;
 pub mod kernel;
 pub mod language;
+pub mod launch;
 pub mod memory;
 pub mod network;
 pub mod npu;

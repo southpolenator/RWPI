@@ -16,7 +16,7 @@ use gpui_component::{
 use rwpi_data::collectors::elevation::{
     self, ElevatedProcess, OutputPipe, OutputRelay, Relaunch, Startup,
 };
-use rwpi_data::collectors::service_control;
+use rwpi_data::collectors::{launch, service_control};
 use rwpi_data::model::network::format_bits_short;
 use rwpi_data::model::power::format_watts_short;
 use rwpi_data::service::source::Origin;
@@ -84,7 +84,22 @@ type HandoffSlot = Rc<RefCell<Option<Handoff>>>;
 
 /// Runs the application until it quits. Returns the elevated copy it handed over
 /// to, if any, which the caller waits for once GPUI has shut down.
-pub fn run(restore: Restore) -> Option<Handoff> {
+pub fn run(restore: Restore, new_window: bool) -> Option<Handoff> {
+    let launch = if new_window || restore.is_restart() {
+        None
+    } else {
+        let version = env!("CARGO_PKG_VERSION");
+        Some(launch::start(WINDOW_TITLE, version, |running| {
+            Settings::load().language.apply();
+            launch::Prompt {
+                heading: tr::already_running(running),
+                focus: tr::focus_running(running),
+                alongside: tr::open_alongside(version),
+                replace: tr::close_and_open(running, version),
+                rtl: tr::rtl(),
+            }
+        })?)
+    };
     let handoff = HandoffSlot::default();
     let slot = handoff.clone();
     gpui_platform::application()
@@ -152,6 +167,7 @@ pub fn run(restore: Restore) -> Option<Handoff> {
                 // window by itself; the previous instance allowed it to take the
                 // foreground.
                 elevation::bring_own_window_to_front();
+                drop(launch);
                 // GPUI drew the title bar as Windows' app mode is.
                 cx.update(sync_title_bar);
             })

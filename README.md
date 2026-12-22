@@ -46,6 +46,12 @@ The first build takes several minutes to compile GPUI. To launch RWPI again,
 open `target\release\rwpi.exe`. The app runs without administrator rights or
 the optional service. Use the release build for performance measurements.
 
+Launching RWPI again brings an open window of the same version to the front,
+restoring it if minimized. If only another version is running, you can switch
+to it, run both versions, or close it and start the requested version. If no
+RWPI window responds, a new one opens. To open another window directly,
+run `target\release\rwpi.exe --new-window`.
+
 When you close the window, RWPI remembers the active page, including RAM
 subpages and whether you were viewing Applications or Processes. For example,
 close RWPI on **Processes › CPU** and it reopens there. On first launch or
@@ -422,8 +428,8 @@ from Settings, remove it from Settings before uninstalling RWPI to remove both.
 
 Open **Settings › System › Windows Task Manager** to see what Windows launches.
 Choose **Use RWPI** and approve the administrator prompt. This affects all users.
-Starting Task Manager, including with **Ctrl+Shift+Esc**, opens RWPI. The
-RWPI service is optional.
+Starting Task Manager, including with **Ctrl+Shift+Esc**, follows the same
+window reuse rules as starting RWPI directly. The RWPI service is optional.
 
 If another app is registered, Settings shows its command and leaves it alone.
 Undo the replacement in that app, then choose **Refresh now** in RWPI.

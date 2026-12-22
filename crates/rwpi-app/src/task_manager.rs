@@ -73,6 +73,7 @@ mod tests {
         let args = [
             LAUNCH_ARG,
             "taskmgr.exe",
+            "--new-window",
             "--restore-screen=cpu",
             "--output-pipe=untrusted",
         ];

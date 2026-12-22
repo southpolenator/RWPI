@@ -23,6 +23,7 @@ fn main() {
     let args = task_manager::app_args();
     task_manager::run_helper(&args);
     terminate::run_helper(&args);
+    let new_window = args.iter().any(|arg| arg == "--new-window");
     let restore = restore::Restore::parse(args);
     // A restarted copy must not attach to a console: its parent is the old
     // instance, whose console (e.g. an IDE task's terminal) may close when that
@@ -54,7 +55,7 @@ fn main() {
         None => {}
     }
 
-    if let Some(handoff) = app::run(restore) {
+    if let Some(handoff) = app::run(restore, new_window) {
         std::process::exit(handoff.finish());
     }
 }

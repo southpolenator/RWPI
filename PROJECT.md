@@ -44,6 +44,7 @@ crates/
       updates.rs          Windows Update (COM): last installed update, updates not installed yet
       power.rs            power source (battery or plugged in) and local time
       elevation.rs        elevation check, elevated restart and elevated runs (UAC)
+      launch.rs           window reuse, responsiveness probe and choice between app versions
       memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
       process.rs          system process list (NtQuerySystemInformation)
       process_history.rs  application runs and process deltas including exits
@@ -245,6 +246,19 @@ catalog. Check long headings, tooltips and controls in the app too.
 - `RootView` (in `app.rs`) owns the toolbar and the active screen. The window title
   "RWPI – Performance Insights" comes from the same product name as the
   executable resources and stays the same in every UI language.
+- Before GPUI starts, regular launches (including Task Manager) look for a
+  responsive RWPI window on the current user's desktop. A session-local
+  mutex per user covers startup until the window opens. A second launch waits
+  up to three seconds for it. Helpers, elevated restarts and `--new-window`
+  bypass reuse. The Task Manager argument filter also discards any
+  `--new-window` passed to taskmgr.exe.
+  `collectors::launch` checks visible GPUI windows with the product title,
+  probes each with `WM_NULL` (one-second timeout) and checks the owner's SID
+  and executable resources. A matching ProductVersion takes precedence across
+  installation paths. If only another version responds, a localized Windows
+  dialog offers to focus it, open both, or send `WM_CLOSE` and start the
+  requested version. Dismissing the dialog cancels the launch. A failed or
+  timed-out close never forces the other process to exit.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers.
