@@ -2225,8 +2225,11 @@ panel. Settings › Applications › History selects the retained and displayed
 window (`applications_history`, default `15min`, also `5min`, `30min` or
 `60min`). Opening a panel queries the local buffer, then asynchronously
 prepends older service readings. An open panel updates only the tail from
-the earliest corrected interval. Gaps break the respective graph. The
-heading tooltip explains estimated CPU and missed memory peaks.
+the earliest corrected interval. Gaps break the respective graph.
+Hovering a chart marks the nearest sample in the plotted run and shows
+its local time and values. The marker and the plot use the same time
+scale as the panel resizes. The heading tooltip explains estimated CPU
+and missed memory peaks.
 
 Both recorders use `ProcessHistoryCollector`, `ProcessMap` and `ExitTracker`.
 A process is a PID and creation time. Applications get a new run number

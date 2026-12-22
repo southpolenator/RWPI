@@ -95,6 +95,7 @@ details to jump to the charts.
 The charts show CPU as a percentage of the whole machine, private bytes
 (**Private commit**), physical disk reads and writes, and network traffic.
 On supported hardware, they also show GPU use, GPU memory and NPU use.
+Hover over a chart to see the nearest reading's time and values.
 The scale below each chart shows its peak. A gap means RWPI missed a reading.
 Rates need two readings. Restarting a process starts a new series.
 

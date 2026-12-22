@@ -60,37 +60,43 @@ pub fn stacked_area<const N: usize>(
     stacked(runs, colors, max, move |_| per_px, painted)
 }
 
+/// Use the same time scale for painting and hit testing a resizable detail chart.
+pub fn span_per_px(span: Duration, width: Pixels) -> Duration {
+    span.div_f32(f32::from(width).max(1.))
+}
+
 /// Fit a chosen duration to a resizable detail panel.
 pub fn stacked_span<const N: usize>(
-    runs: Vec<Vec<StackedPoint<N>>>,
+    runs: Rc<[Vec<StackedPoint<N>>]>,
     colors: [Option<u32>; N],
     max: u64,
     span: Duration,
+    painted: ChartBounds,
 ) -> Canvas<()> {
     stacked(
         runs,
         colors,
         max,
-        move |width| span.div_f32(width.max(1.)),
-        ChartBounds::default(),
+        move |width| span_per_px(span, width),
+        painted,
     )
 }
 
 fn stacked<const N: usize>(
-    runs: Vec<Vec<StackedPoint<N>>>,
+    runs: impl AsRef<[Vec<StackedPoint<N>>]> + 'static,
     colors: [Option<u32>; N],
     max: u64,
-    scale: impl Fn(f32) -> Duration + 'static,
+    scale: impl Fn(Pixels) -> Duration + 'static,
     painted: ChartBounds,
 ) -> Canvas<()> {
     canvas(
         move |bounds, _, _| painted.0.set(Some(bounds)),
         move |bounds, (), window, _| {
             grid(bounds, window);
-            let per_px = scale(f32::from(bounds.size.width));
+            let per_px = scale(bounds.size.width);
             let shown = per_px.mul_f32(f32::from(bounds.size.width));
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                for run in &runs {
+                for run in runs.as_ref() {
                     // From the last sample left of the edge, so the run reaches it.
                     let Some(first) = run.iter().position(|p| p.age <= shown) else {
                         continue;
@@ -351,6 +357,22 @@ fn paint_run<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_uses_the_painted_width_of_the_history_window() {
+        let chart = ChartBounds::default();
+        let span = Duration::from_secs(900);
+        for width in [300., 600.] {
+            chart.0.set(Some(Bounds::new(
+                point(px(100.), px(20.)),
+                size(px(width), px(66.)),
+            )));
+            let scale = span_per_px(span, chart.width().unwrap());
+            let at = |x| chart.age_at(point(px(x), px(50.)), scale);
+            assert_eq!(at(100. + width * 0.75), Some(span / 4));
+            assert_eq!(at(99.), None);
+        }
+    }
 
     #[test]
     fn formats_how_long_ago() {
