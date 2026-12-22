@@ -60,6 +60,7 @@ try {
     $assets = New-Item -ItemType Directory -Path "$stage\Assets" -Force
     & "$PSScriptRoot\..\..\crates\rwpi-app\resources\make-icon.ps1" -MsixAssets $assets.FullName
     Copy-Item -LiteralPath "$ReleaseDir\rwpi.exe", "$ReleaseDir\rwpi-service.exe" -Destination $stage
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\LICENSE" -Destination $stage
     $manifest.Save("$stage\AppxManifest.xml")
 
     $package = Join-Path $temp.FullName "$name.msix"

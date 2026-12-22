@@ -10,6 +10,7 @@ Target platform: **Windows 10/11, x86_64**. Non-Windows builds only need to comp
 ## Repository layout
 
 ```
+LICENSE                 Apache License 2.0, included in the MSIX package
 Cargo.toml              workspace manifest, shared dependency versions, profile overrides
 .cargo/config.toml      cargo msix alias
 tools/msix/             rwpi-msix build tool, Windows package manifest and packaging script

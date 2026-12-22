@@ -1,6 +1,7 @@
 # RWPI – Performance Insights
 
 Windows performance monitoring app written in Rust, with a GPUI front end.
+Licensed under the [Apache License 2.0](LICENSE).
 
 ## Layout
 
