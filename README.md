@@ -366,9 +366,13 @@ Charts and data tables keep their usual order.
 
 The [Windows workflow](.github/workflows/windows.yml) runs on pull requests,
 pushes to `main`, version tags and manual runs. One Windows job checks the
-version and formatting, builds the workspace, runs Clippy and tests, and
-packages successful builds except on pull requests. All steps share one
-Cargo dependency cache saved by `main`. Branch builds upload two artifacts:
+version and formatting, builds the workspace, and runs Clippy and tests.
+All steps share one Cargo dependency cache saved by `main`. Pull requests
+and pushes to `main` stop after the checks.
+
+To download a build from a branch, select **Actions → Windows → Run workflow**,
+choose the branch and check **Build ZIP and unsigned MSIX**. The box is off
+by default. When selected, a successful branch run uploads two artifacts:
 
 - `RWPI-<version>-x64.zip` contains both executables, the license and basic instructions.
 - The unsigned installer artifact contains the MSIX and `SHA256SUMS.txt` for both downloads.
@@ -378,8 +382,7 @@ excludes the two live tests that wait for them. To run both on a Windows PC
 that produces estimates, use `cargo test -p rwpi-data --lib receives_windows_energy_estimates`
 in an elevated terminal.
 
-To build from a branch, select **Actions → Windows → Run workflow**. To build
-the same files locally, run `./tools/ci/package.ps1` from the repository root
+To build the same files locally, run `./tools/ci/package.ps1` from the repository root
 with `RWPI_MSIX_CERT_SHA1` unset. Find the files in `target/ci`.
 The MSIX requires signing before normal installation. Store identity settings
 remain local.
@@ -392,8 +395,8 @@ version tag before compilation.
 **Pushing a matching tag publishes a GitHub Release** after the checks pass.
 The release includes the portable ZIP, unsigned MSIX and `SHA256SUMS.txt`.
 For example, tag `v1.0.2` on run 42 produces `RWPI-1.0.2.42-x64.zip` and
-`RWPI_1.0.2.42_x64_unsigned.msix`. A manual run on a tag creates the
-release bundle as a workflow artifact only.
+`RWPI_1.0.2.42_x64_unsigned.msix`. A manual run on a tag with packaging
+enabled uploads the release bundle as a workflow artifact without publishing.
 
 ### Build the MSIX installer
 

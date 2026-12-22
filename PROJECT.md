@@ -3019,16 +3019,17 @@ with `cargo build --release --locked -p rwpi-app -p rwpi-service` before launch.
 ### GitHub Actions
 
 `.github/workflows/windows.yml` uses one Windows runner for formatting,
-build, Clippy, tests and packaging with the locked Cargo dependency graph.
-One cache holds debug, check and static release dependencies. Only `main`
-saves it. The run number stays out of the cache key. Pull requests skip
-packaging.
+build, Clippy, tests and optional packaging with the locked Cargo dependency
+graph. Only version tag pushes and manual runs with the `package` input
+enabled build and upload packages. The input defaults to false.
+Only `main` saves the shared Cargo dependency cache. The run number stays
+out of the cache key.
 
 `tools/ci/package.ps1 -CheckVersion` checks Cargo metadata, the run number
 (1–65535) and version tags before compilation. Tags match the three-part
 workspace version with an optional lowercase `v`. Packaging calls `cargo msix`,
 checks the file and product versions on both binaries and puts the same
-statically linked binaries in the portable ZIP. Tag runs bundle the ZIP,
+statically linked binaries in the portable ZIP. Packaged tag runs bundle the ZIP,
 unsigned MSIX and checksums together. Only a tag push starts the separate
 publish job, which verifies the checksums and creates a GitHub Release.
 Only this job has repository write permission.
