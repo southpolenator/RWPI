@@ -61,6 +61,8 @@ if the saved page is unavailable, RWPI opens **Overview**.
 To check the version, right-click `rwpi.exe` or `rwpi-service.exe` in File
 Explorer and choose **Properties › Details**. Both **File version** and
 **Product version** come from the workspace version in `Cargo.toml`.
+GitHub Actions appends its Windows workflow run number. For example,
+run 42 of version `1.0.2` builds `1.0.2.42`. Reruns keep the same number.
 
 **Getting `E0658` for `drop_guard`?** The pinned `gpui-pre` 0.3.16 uses
 [`std::mem::DropGuard`](https://doc.rust-lang.org/stable/std/mem/struct.DropGuard.html),
@@ -363,10 +365,10 @@ Charts and data tables keep their usual order.
 ### GitHub Actions
 
 The [Windows workflow](.github/workflows/windows.yml) runs on pull requests,
-pushes to `main`, version tags and manual runs. Formatting and Clippy run in
-parallel with the workspace build and tests. Each job can reuse compiled
-dependencies cached by `main`. Once both jobs pass, a separate job builds
-and uploads two artifacts on every run except pull requests:
+pushes to `main`, version tags and manual runs. One Windows job checks the
+version and formatting, builds the workspace, runs Clippy and tests, and
+packages successful builds except on pull requests. All steps share one
+Cargo dependency cache saved by `main`. Branch builds upload two artifacts:
 
 - `RWPI-<version>-x64.zip` contains both executables, the license and basic instructions.
 - The unsigned installer artifact contains the MSIX and `SHA256SUMS.txt` for both downloads.
@@ -380,11 +382,18 @@ To build from a branch, select **Actions → Windows → Run workflow**. To buil
 the same files locally, run `./tools/ci/package.ps1` from the repository root
 with `RWPI_MSIX_CERT_SHA1` unset. Find the files in `target/ci`.
 The MSIX requires signing before normal installation. Store identity settings
-remain local. Publishing to GitHub Releases is manual.
+remain local.
 
-For a release, update the [workspace version](Cargo.toml) and lockfile together.
-Push a matching tag such as `1.0.2` or `v1.0.2`. The tag must point to a commit
-that contains the workflow. Use the artifacts from that tag's run.
+For a release, update `[workspace.package].version` in [Cargo.toml](Cargo.toml)
+and the lockfile together. Push a tag such as `v1.0.2` or `1.0.2` on that
+commit. Leave the CI build number out of the tag. CI rejects a mismatched
+version tag before compilation.
+
+**Pushing a matching tag publishes a GitHub Release** after the checks pass.
+The release includes the portable ZIP, unsigned MSIX and `SHA256SUMS.txt`.
+For example, tag `v1.0.2` on run 42 produces `RWPI-1.0.2.42-x64.zip` and
+`RWPI_1.0.2.42_x64_unsigned.msix`. A manual run on a tag creates the
+release bundle as a workflow artifact only.
 
 ### Build the MSIX installer
 
@@ -395,8 +404,8 @@ cargo msix
 ```
 
 The target builds both release executables for x64 and uses `MakeAppx.exe` to
-create `target\msix\RWPI_1.0.1.0_x64_unsigned.msix` for workspace version
-`1.0.1`. The package requires Windows 10 version 2004 or later, or Windows 11.
+create `target\msix\RWPI_1.0.2.0_x64_unsigned.msix` for workspace version
+`1.0.2`. The package requires Windows 10 version 2004 or later, or Windows 11.
 The first build uses a separate Cargo output directory and can take several minutes.
 
 #### Microsoft Store submission
@@ -420,7 +429,7 @@ Build the Store package from the repository root.
 cargo msix --store
 ```
 
-For version 1.0.1, upload `target\msix\RWPI_1.0.1.0_x64_store.msix`.
+For version 1.0.2, upload `target\msix\RWPI_1.0.2.0_x64_store.msix`.
 Use **RWPI – Performance Insights** as the product name in the Store listing.
 The package contains the Store identity in its manifest.
 One package includes all the UI languages. After upload, check **Languages
@@ -445,14 +454,12 @@ cargo msix
 
 The target uses the certificate subject as the package publisher and signs with
 the SDK's [SignTool](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool).
-Open `target\msix\RWPI_1.0.1.0_x64.msix` on a machine that trusts the certificate.
+Open `target\msix\RWPI_1.0.2.0_x64.msix` on a machine that trusts the certificate.
 The unsigned package uses `CN=RWPI` for signing separately.
 
 For updates, keep the same publisher and bump `[workspace.package].version` in
 the root `Cargo.toml`. Run `cargo build --workspace` to refresh `Cargo.lock`,
-then `cargo msix`. For example, `1.0.1` produces MSIX version `1.0.1.0`.
-The earlier `0.1.0` sideload test package also used `1.0.1.0`. If you installed
-that test package, Windows may see the new local package as the same version.
+then `cargo msix`. For example, `1.0.2` produces MSIX version `1.0.2.0`.
 
 Launch **RWPI – Performance Insights** from Start. The service remains optional. If you install it
 from Settings, remove it from Settings before uninstalling RWPI to remove both.

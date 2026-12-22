@@ -18,14 +18,26 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     const RESOURCE: &str = "../windows-resources/version.rc";
     println!("cargo:rerun-if-changed={RESOURCE}");
+    println!("cargo:rerun-if-env-changed=RWPI_BUILD_NUMBER");
+    let revision = match std::env::var("RWPI_BUILD_NUMBER") {
+        Ok(number) => number.parse::<u16>()?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let mut version = env!("CARGO_PKG_VERSION").to_owned();
+    if revision != 0 {
+        version.push_str(&format!(".{revision}"));
+    }
+    // Window reuse compares this string with the other executable's ProductVersion.
+    println!("cargo:rustc-env=RWPI_VERSION={version}");
     let defines = [
         format!("RWPI_PRODUCT_NAME=\"{PRODUCT_NAME}\""),
         format!("RWPI_NAME=\"{name}\""),
         format!("RWPI_FILENAME=\"{name}.exe\""),
         format!("RWPI_DESCRIPTION=\"{description}\""),
-        format!("RWPI_VERSION=\"{}\"", env!("CARGO_PKG_VERSION")),
+        format!("RWPI_VERSION=\"{version}\""),
         format!(
-            "RWPI_VERSION_PARTS={},{},{},0",
+            "RWPI_VERSION_PARTS={},{},{},{revision}",
             env!("CARGO_PKG_VERSION_MAJOR").parse::<u16>()?,
             env!("CARGO_PKG_VERSION_MINOR").parse::<u16>()?,
             env!("CARGO_PKG_VERSION_PATCH").parse::<u16>()?,

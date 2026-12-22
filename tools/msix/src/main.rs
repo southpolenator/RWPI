@@ -20,7 +20,17 @@ fn main() -> Result<()> {
         Some(flag) if flag == "--store" && args.next().is_none() => true,
         _ => anyhow::bail!("usage: cargo msix [--store]"),
     };
-    let version = package_version(env!("CARGO_PKG_VERSION"))?;
+    // Partner Center reserves the fourth field for the Store.
+    let revision = if store {
+        0
+    } else {
+        match env::var("RWPI_BUILD_NUMBER") {
+            Ok(number) => number.parse::<u16>().context("invalid RWPI_BUILD_NUMBER")?,
+            Err(env::VarError::NotPresent) => 0,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let version = package_version(env!("CARGO_PKG_VERSION"), revision)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target_dir = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
 
@@ -32,6 +42,7 @@ fn main() -> Result<()> {
         .arg("--target-dir")
         .arg(&target_dir)
         .args(["-p", "rwpi-app", "-p", "rwpi-service"])
+        .env("RWPI_BUILD_NUMBER", revision.to_string())
         .env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-feature=+crt-static")
         .status()
         .context("starting Cargo")?;
@@ -55,8 +66,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-// Match the executables' numeric file version, reserving the revision for Windows.
-fn package_version(version: &str) -> Result<String> {
+// Match the executables' numeric file version.
+fn package_version(version: &str, revision: u16) -> Result<String> {
     let fields: Vec<_> = version.split('.').collect();
     ensure!(
         fields.len() == 3
@@ -64,7 +75,7 @@ fn package_version(version: &str) -> Result<String> {
             && fields[0] != "0",
         "expected major.minor.patch with a nonzero major and each field at most 65535, got {version}"
     );
-    Ok(format!("{version}.0"))
+    Ok(format!("{version}.{revision}"))
 }
 
 #[cfg(test)]
@@ -73,15 +84,18 @@ mod tests {
 
     #[test]
     fn matches_numeric_file_version() {
-        assert_eq!(package_version("1.0.0").unwrap(), "1.0.0.0");
-        assert_eq!(package_version("1.0.1").unwrap(), "1.0.1.0");
-        assert_eq!(package_version("2.3.65535").unwrap(), "2.3.65535.0");
+        assert_eq!(package_version("1.0.1", 0).unwrap(), "1.0.1.0");
+        assert_eq!(package_version("1.0.1", 42).unwrap(), "1.0.1.42");
+        assert_eq!(
+            package_version("2.3.65535", 65535).unwrap(),
+            "2.3.65535.65535"
+        );
     }
 
     #[test]
     fn rejects_overflow_and_ambiguous_versions() {
         for version in ["0.1.0", "1.65536.0", "1.2", "1.2.3-rc.1", "1.2.3+build"] {
-            assert!(package_version(version).is_err());
+            assert!(package_version(version, 0).is_err());
         }
     }
 }

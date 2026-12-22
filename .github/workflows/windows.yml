@@ -15,30 +15,40 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   RUSTFLAGS: -D warnings
   RUSTUP_TOOLCHAIN: '1.100.1'
+  RWPI_BUILD_NUMBER: ${{ github.run_number }}
 
 jobs:
   build:
     runs-on: windows-2025
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - &rust
-        name: Install Rust
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+      - name: Install Rust with rustfmt and Clippy
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
 
-      # The job ID separates build/test, Clippy and static release dependencies.
-      - &cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check Windows version and release tag
+        run: ./tools/ci/package.ps1 -CheckVersion
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Start a combined cache instead of hitting the old build-only entry.
+          key: combined
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build workspace
         run: cargo build --workspace --locked
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # The hosted VM accepts E3 trace sessions but emits no energy estimates.
       - name: Run tests except the two live Windows energy estimate checks
@@ -47,38 +57,13 @@ jobs:
           --skip collectors::etw::imp::tests::receives_windows_energy_estimates
           --skip collectors::privileged::live::receives_windows_energy_estimates
 
-  lint:
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - *checkout
-
-      - name: Install Rust with rustfmt and Clippy
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - *cache
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  package:
-    if: github.event_name != 'pull_request'
-    needs: [build, lint]
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - *checkout
-      - *rust
-      - *cache
-
       - name: Build unsigned x64 MSIX and portable ZIP
+        if: github.event_name != 'pull_request'
         id: package
         run: ./tools/ci/package.ps1
 
       - name: Upload portable ZIP
+        if: github.event_name != 'pull_request' && github.ref_type != 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/ci/RWPI-${{ steps.package.outputs.version }}-x64.zip
@@ -86,11 +71,45 @@ jobs:
           if-no-files-found: error
 
       - name: Upload unsigned installer and checksums
+        if: github.event_name != 'pull_request' && github.ref_type != 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RWPI-${{ steps.package.outputs.version }}-x64-unsigned-msix-and-checksums
           path: |
-            target/ci/RWPI_${{ steps.package.outputs.version }}.0_x64_unsigned.msix
+            target/ci/RWPI_${{ steps.package.outputs.version }}_x64_unsigned.msix
             target/ci/SHA256SUMS.txt
           compression-level: 0
           if-no-files-found: error
+
+      - name: Upload release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RWPI-${{ steps.package.outputs.version }}-release
+          path: |
+            target/ci/RWPI-${{ steps.package.outputs.version }}-x64.zip
+            target/ci/RWPI_${{ steps.package.outputs.version }}_x64_unsigned.msix
+            target/ci/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish verified files to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "RWPI-$VERSION-release"
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "RWPI $GITHUB_REF_NAME" \
+            "RWPI-$VERSION-x64.zip" "RWPI_${VERSION}_x64_unsigned.msix" SHA256SUMS.txt

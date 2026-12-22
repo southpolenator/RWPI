@@ -88,7 +88,7 @@ pub fn run(restore: Restore, new_window: bool) -> Option<Handoff> {
     let launch = if new_window || restore.is_restart() {
         None
     } else {
-        let version = env!("CARGO_PKG_VERSION");
+        let version = env!("RWPI_VERSION");
         Some(launch::start(WINDOW_TITLE, version, |running| {
             Settings::load().language.apply();
             launch::Prompt {
