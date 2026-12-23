@@ -32,7 +32,7 @@ use crate::model::app_cpu::AppsCpu;
 use crate::model::app_energy::{split_energy, AppsEnergy, EnergyPeriod, EnergyProcess};
 use crate::model::attribution::Attribution;
 use crate::model::disk::{AppsDisk, DiskPeriod};
-use crate::model::gpu::{split, AppsGpu, GpuAllocation, GpuPeriod};
+use crate::model::gpu::{AppsGpu, GpuAllocation, GpuPeriod};
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
 use crate::model::power::EnergyEstimate;
@@ -196,9 +196,8 @@ struct Collectors {
     /// RAM each process holds for NPU work, read after each memory scan; `None`
     /// without an NPU.
     npu_memory: Option<DeviceMemory>,
-    /// Adapters whose memory is RAM (integrated GPUs, NPUs): their allocations
-    /// count in what the memory scan cannot see.
-    ram_adapters: Vec<u64>,
+    integrated_gpus: Vec<u64>,
+    npu_ids: Vec<u64>,
     energy: EnergyEstimator,
     energy_period: EnergyPeriod,
     cache: TraceUse,
@@ -231,12 +230,7 @@ pub fn spawn(
                 .inspect_err(|e| tracing::warn!("NPU memory per process unavailable: {e:#}"))
                 .ok()
                 .flatten();
-            let ram_adapters = gpus
-                .iter()
-                .filter(|g| g.integrated)
-                .map(|g| g.id)
-                .chain(ids.iter().copied())
-                .collect();
+            let integrated_gpus = gpus.iter().filter(|g| g.integrated).map(|g| g.id).collect();
             Ok(Collectors {
                 accounts: AccountCache::default(),
                 cpu: AppCpuCollector::new()?,
@@ -246,7 +240,8 @@ pub fn spawn(
                 npu: AppNpuCollector::new(&npus),
                 gpu: AppGpuCollector::new(&gpus),
                 npu_memory,
-                ram_adapters,
+                integrated_gpus,
+                npu_ids: ids,
                 energy: EnergyEstimator::new(),
                 energy_period: EnergyPeriod::new(crate::collectors::power::filetime_now()),
                 cache: TraceUse::new(Trace::Cache),
@@ -415,7 +410,8 @@ fn collect(
     // memory the memory scan cannot see.
     let gpu_memory = if privileged.elevated()
         && (pass.due.contains(AppPart::GpuMemory as usize)
-            || (wants_scan && !collectors.ram_adapters.is_empty()))
+            || (wants_scan
+                && (!collectors.integrated_gpus.is_empty() || !collectors.npu_ids.is_empty())))
     {
         match privileged.gpu_allocations() {
             Ok(allocations) => {
@@ -452,16 +448,14 @@ fn collect(
             match_contents: options.match_contents,
             classify_private: options.classify_private,
         })?;
-        // Device memory the scan cannot see: held for the GPU or NPU, in no working
-        // set. Exact per process from the allocation trace (elevated), else the
-        // NPUs' counters.
+        // Estimate overlap with working sets using allocation users when
+        // elevated. Only the NPU counters are additive without the trace.
         if let Some(allocations) = &gpu_memory {
-            let ram = &collectors.ram_adapters;
-            let by_pid = split(allocations, |a| a.resident && ram.contains(&a.adapter))
-                .into_iter()
-                .map(|(pid, share)| (pid, share.fair))
-                .collect();
-            attribution.add_device_memory(&by_pid);
+            attribution.add_device_allocations(
+                allocations,
+                &collectors.integrated_gpus,
+                &collectors.npu_ids,
+            );
         } else if let Some(npu_memory) = &collectors.npu_memory {
             match npu_memory.by_pid() {
                 Ok(by_pid) => attribution.add_device_memory(&by_pid),

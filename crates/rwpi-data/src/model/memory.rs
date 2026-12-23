@@ -249,8 +249,8 @@ pub struct MemoryBreakdown {
     pub kernel: u64,
     /// In use: the resident part of the compression store.
     pub compression_store: u64,
-    /// In use: system RAM GPUs and NPUs hold for their work. Part of it is
-    /// mapped into the processes that allocated it, as shared memory.
+    /// Resident system RAM reported by GPUs and NPUs, limited to the remainder
+    /// after private working sets. The counters cannot identify overlapping pages.
     pub graphics: u64,
     /// In use: the active system file cache. It is in the system working set; only
     /// once trimmed to standby can it be reused.
@@ -316,7 +316,7 @@ impl MemorySnapshot {
         let kernel = take(c.kernel() + self.kernel_processes_private());
         let compression_store = take(c.compression_store);
         let process_private = take(self.process_private_total());
-        // Not in any private working set: shared, or held for the device only.
+        // Overlap with private NPU buffers can reduce the shared remainder.
         let graphics = take(c.graphics.unwrap_or(0));
         MemoryBreakdown {
             process_private,

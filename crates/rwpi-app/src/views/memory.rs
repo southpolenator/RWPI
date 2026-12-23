@@ -10,7 +10,9 @@ use gpui::{
     Div, Entity, EventEmitter, Font, FontWeight, MouseMoveEvent, Pixels, Point, Stateful,
     TextAlign, TextRun, WeakEntity, Window,
 };
-use rwpi_data::collectors::power::ClockTime;
+use rwpi_data::collectors::power::{self, ClockTime};
+use rwpi_data::collectors::working_set::mapped_file_size;
+use rwpi_data::model::attribution::{Attribution, ModuleUsage};
 use rwpi_data::model::kernel::{USE_DRIVER_LOCKED, USE_KERNEL_STACK, USE_PAGE_TABLE};
 use rwpi_data::model::memory::{
     format_bytes, KernelExtras, MemoryBreakdown, MemoryCounters, MemoryHistory, MemorySnapshot,
@@ -25,13 +27,14 @@ use crate::{
         tooltip,
         widgets::{heading, kv, muted, panel, swatch},
     },
-    provider::{worker::Demand, DataProvider, KernelData, MemoryData, Schedule},
+    provider::{apps::AppPart, worker::Demand, DataProvider, KernelData, MemoryData, Schedule},
     settings::{Settings, UpdateSpeed},
     theme,
 };
 
 /// Programs listed under "Processes (private)" before the rest are summarized.
 const TOP_APPS: usize = 8;
+const TOP_FILES: usize = 10;
 /// Width of one part in a category's box (an application, a pool, …).
 const DETAIL_ITEM_WIDTH: f32 = 300.;
 /// Time per pixel of the usage chart: the fastest update speed, so the scale stays
@@ -60,6 +63,9 @@ pub struct MemoryView {
     /// The page database's exact figures for Shared & other, read only when
     /// asked (shared with RAM › Pools and Drivers).
     kernel: Entity<KernelData>,
+    /// Rank files once per working-set scan, independently of the live RAM bar.
+    files: Option<MappedFiles>,
+    scan_requested: Option<Instant>,
     /// Full snapshots, while the view is shown; the chart's counters are sampled
     /// anyway.
     snapshots: Option<Demand>,
@@ -79,6 +85,9 @@ impl MemoryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let data = DataProvider::global(cx).memory.clone();
         let kernel = DataProvider::global(cx).kernel.clone();
+        let apps = DataProvider::global(cx).apps.clone();
+        cx.observe(&apps, |view, _, cx| view.update_files(cx))
+            .detach();
         cx.observe(&kernel, |_, _, cx| cx.notify()).detach();
         cx.observe(&data, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Settings>(|view, cx| {
@@ -93,6 +102,8 @@ impl MemoryView {
         Self {
             data,
             kernel,
+            files: None,
+            scan_requested: None,
             snapshots: None,
             page: Page::new(Y_LABEL_WIDTH),
             legend_expanded: false,
@@ -112,6 +123,70 @@ impl MemoryView {
             let every = Schedule::Every(cx.global::<Settings>().system_update.interval());
             self.data.read(cx).demand_snapshots(every)
         });
+        self.update_files(cx);
+    }
+
+    /// Reuse an Applications scan even if it arrived while this panel was hidden.
+    fn update_files(&mut self, cx: &mut Context<Self>) {
+        if self.snapshots.is_none() || self.selected != Some(Kind::Shared) {
+            return;
+        }
+        let apps = DataProvider::global(cx).apps.read(cx);
+        let Some(scan) = apps.memory() else {
+            if self.scan_requested.is_none() {
+                self.request_files(cx);
+            }
+            return;
+        };
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|files| files.seq == scan.seq)
+        {
+            return;
+        }
+        let seq = scan.seq;
+        let rows = top_files(&scan.value);
+        let paths: Vec<_> = rows.iter().map(|r| r.file.path.clone()).collect();
+        self.files = Some(MappedFiles {
+            seq,
+            at: power::local_time().earlier_by(scan.taken.elapsed()),
+            unreadable: scan.value.inaccessible_processes,
+            rows,
+        });
+        self.scan_requested = None;
+        cx.notify();
+        // Display the ranking immediately. Metadata I/O can outlive a refresh.
+        if !paths.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let sizes = cx
+                    .background_spawn(async move {
+                        paths
+                            .iter()
+                            .map(|path| mapped_file_size(path))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(files) = view.files.as_mut().filter(|f| f.seq == seq) {
+                        for (row, size) in files.rows.iter_mut().zip(sizes) {
+                            row.size = size;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn request_files(&mut self, cx: &mut Context<Self>) {
+        DataProvider::global(cx)
+            .apps
+            .read(cx)
+            .request(AppPart::Memory);
+        self.scan_requested = Some(Instant::now());
+        cx.notify();
     }
 
     /// The chart sample nearest to `position`; `None` off the chart or in a gap.
@@ -284,6 +359,11 @@ impl Render for MemoryView {
                     view: cx.entity().downgrade(),
                     selected: self.selected,
                     exact,
+                    files: self.files.as_ref(),
+                    // Failed worker passes only log an error. Allow a retry.
+                    scanning: self
+                        .scan_requested
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(30)),
                 };
                 render_snapshot(snapshot, history, toggle, self.legend_expanded, &picker)
                     .into_any_element()
@@ -334,10 +414,12 @@ fn render_snapshot(
 
 /// Picks a category from the bar or legend: clicking one shows its box, clicking it
 /// again (or another) hides it. Also what the boxes link to.
-struct Picker {
+struct Picker<'a> {
     view: WeakEntity<MemoryView>,
     selected: Option<Kind>,
     exact: Exact,
+    files: Option<&'a MappedFiles>,
+    scanning: bool,
 }
 
 /// The page database's figures for Shared & other's box.
@@ -352,7 +434,7 @@ struct Exact {
     elevated: bool,
 }
 
-impl Picker {
+impl Picker<'_> {
     /// The link that reads the page database once.
     fn read_exact(&self) -> Stateful<Div> {
         let view = self.view.clone();
@@ -415,6 +497,7 @@ impl Picker {
             // The view only goes away with the window.
             let _ = view.update(cx, |view, cx| {
                 view.selected = (view.selected != Some(kind)).then_some(kind);
+                view.update_files(cx);
                 cx.notify();
             });
         }
@@ -935,6 +1018,7 @@ fn category_box(snap: &MemorySnapshot, cat: &Category, total: u64, picker: &Pick
         })
         .when(cat.kind == Kind::Shared, |d| {
             d.child(kernel_in_shared(c.kernel_extras, picker))
+                .child(mapped_files(picker))
         })
         .when(cat.kind == Kind::Kernel, |d| {
             d.child(
@@ -1013,6 +1097,203 @@ fn kernel_in_shared(extras: Option<KernelExtras>, picker: &Picker) -> Div {
         }))
         .child(div().flex().items_center().gap_4().child(action))
         .children(read)
+}
+
+struct MappedFiles {
+    seq: u64,
+    at: ClockTime,
+    unreadable: usize,
+    rows: Vec<MappedFile>,
+}
+
+struct MappedFile {
+    file: ModuleUsage,
+    size: Option<u64>,
+    apps: Vec<String>,
+}
+
+/// The scan already groups resident pages across processes. Summing app or
+/// process working sets here would count shared mappings more than once.
+fn top_files(scan: &Attribution) -> Vec<MappedFile> {
+    let mut files: Vec<_> = scan
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.resident > 0 && file.processes > 0)
+        .collect();
+    let by_size = |(_, a): &(usize, &ModuleUsage), (_, b): &(usize, &ModuleUsage)| {
+        b.resident
+            .cmp(&a.resident)
+            .then_with(|| a.path.cmp(&b.path))
+    };
+    if files.len() > TOP_FILES {
+        files.select_nth_unstable_by(TOP_FILES, by_size);
+        files.truncate(TOP_FILES);
+    }
+    files.sort_unstable_by(by_size);
+    files
+        .into_iter()
+        .map(|(index, file)| {
+            let apps = scan
+                .apps
+                .iter()
+                .filter(|app| app.modules.iter().any(|m| m.module == index))
+                .map(|app| app.name.clone())
+                .collect();
+            MappedFile {
+                file: file.clone(),
+                size: None,
+                apps,
+            }
+        })
+        .collect()
+}
+
+impl MappedFile {
+    /// Resident bytes count whole pages. Keep the size on disk as the
+    /// denominator even when page rounding or image layout makes RAM larger.
+    fn residency(&self) -> Option<(String, f32)> {
+        let size = self.size.filter(|&size| size > 0)?;
+        let percent = pct(self.file.resident, size);
+        let label = if self.file.resident > size {
+            ">100%".into()
+        } else if percent < 0.1 {
+            "<0.1%".into()
+        } else {
+            format!("{percent:.1}%")
+        };
+        Some((label, (percent / 100.).min(1.) as f32))
+    }
+
+    fn tooltip(&self) -> String {
+        let mut tip = self.file.path.clone();
+        if !self.apps.is_empty() {
+            tip.push_str("\n\n");
+            tip.push_str(tr::applications());
+            for name in self.apps.iter().take(TOP_APPS) {
+                tip.push('\n');
+                tip.push_str(name);
+            }
+            if self.apps.len() > TOP_APPS {
+                tip.push_str(&tr::more(self.apps.len() - TOP_APPS));
+            }
+        }
+        tip
+    }
+}
+
+fn mapped_files(picker: &Picker) -> Div {
+    let mut header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_4()
+        .gap_y_1()
+        .child(heading(tr::biggest_mapped_files()));
+    if let Some(files) = picker.files {
+        header = header.child(muted(tr::updated_at(files.at)));
+        if files.unreadable > 0 {
+            header = header.child(muted(tr::processes_unreadable(files.unreadable)));
+        }
+    }
+    let view = picker.view.clone();
+    header = if picker.scanning {
+        header.child(muted(tr::scanning_working_sets()))
+    } else {
+        header.child(
+            div()
+                .id("memory-refresh-files")
+                .text_sm()
+                .text_color(rgb(theme::accent()))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |view, cx| view.request_files(cx));
+                })
+                .child(tr::refresh()),
+        )
+    };
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_t_1()
+        .border_color(rgb(theme::border()))
+        .pt_3()
+        .child(header)
+        .child(muted(tr::mapped_files_note(TOP_FILES)));
+    let Some(files) = picker.files else {
+        return section.when(!picker.scanning, |d| d.child(muted(tr::not_read())));
+    };
+    if files.rows.is_empty() {
+        return section.child(muted(tr::none()));
+    }
+    let row = |name: String, size: String, resident: String, share: Div, processes: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_0p5()
+            .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+            .child(div().w(px(80.)).flex_none().text_right().child(size))
+            .child(div().w(px(80.)).flex_none().text_right().child(resident))
+            .child(share.w(relative(0.22)).flex_none().text_right())
+            .child(div().w(px(56.)).flex_none().text_right().child(processes))
+    };
+    let table = div()
+        .flex()
+        .flex_col()
+        .max_w(px(900.))
+        .text_sm()
+        .child(
+            row(
+                tr::file().into(),
+                tr::file_size().into(),
+                tr::resident().into(),
+                div().child(format!("{} %", tr::resident())),
+                tr::procs().into(),
+            )
+            .text_xs()
+            .text_color(rgb(theme::text_muted()))
+            .border_b_1()
+            .border_color(rgb(theme::border())),
+        )
+        .children(files.rows.iter().enumerate().map(|(i, entry)| {
+            let file = &entry.file;
+            let share = match entry.residency() {
+                Some((label, fraction)) => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.))
+                            .rounded_sm()
+                            .bg(rgb(theme::track()))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .rounded_sm()
+                                    .bg(rgb(theme::SERIES[1])),
+                            ),
+                    )
+                    .child(div().w(px(58.)).flex_none().child(label)),
+                None => div().child("–"),
+            };
+            row(
+                file.file_name().to_owned(),
+                entry.size.map(format_bytes).unwrap_or_else(|| "–".into()),
+                format_bytes(file.resident),
+                share,
+                file.processes.to_string(),
+            )
+            .id(("memory-mapped-file", i))
+            .hover(|s| s.bg(rgb(theme::chrome())))
+            .tooltip(tooltip::text(entry.tooltip()))
+        }));
+    section.child(table)
 }
 
 /// The live estimates' rows.
@@ -1299,6 +1580,94 @@ fn pct(part: u64, total: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_percent_uses_the_files_own_logical_size() {
+        let mut row = MappedFile {
+            file: ModuleUsage {
+                resident: 3 * 4096,
+                processes: 4,
+                ..Default::default()
+            },
+            size: None,
+            apps: Vec::new(),
+        };
+        assert_eq!(row.residency(), None);
+        row.size = Some(0);
+        assert_eq!(row.residency(), None);
+        row.size = Some(4 * 4096);
+        assert_eq!(row.residency(), Some(("75.0%".into(), 0.75)));
+        row.size = Some(row.file.resident);
+        assert_eq!(row.residency(), Some(("100.0%".into(), 1.)));
+        row.size = Some(row.file.resident - 1);
+        assert_eq!(row.residency(), Some((">100%".into(), 1.)));
+        row.size = Some(2048 * row.file.resident);
+        assert_eq!(row.residency(), Some(("<0.1%".into(), 1. / 2048.)));
+    }
+
+    #[test]
+    fn mapped_files_rank_resident_pages_once_across_apps() {
+        use rwpi_data::model::attribution::{AppAttribution, AppModule};
+        let mut scan = Attribution::default();
+        assert!(top_files(&scan).is_empty());
+        scan.modules = vec![
+            ModuleUsage {
+                path: r"C:\a\model.bin".into(),
+                resident: 8192,
+                processes: 2,
+            },
+            ModuleUsage {
+                path: r"C:\b\model.bin".into(),
+                resident: 12288,
+                processes: 1,
+            },
+            ModuleUsage {
+                path: "unmapped".into(),
+                resident: 0,
+                processes: 0,
+            },
+        ];
+        scan.apps = ["First", "Second"]
+            .into_iter()
+            .map(|name| AppAttribution {
+                name: name.into(),
+                modules: vec![AppModule {
+                    module: 0,
+                    fair: 4096,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let rows = top_files(&scan);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].file.path, r"C:\b\model.bin");
+        assert_eq!(rows[1].file.resident, 8192);
+        assert_eq!(rows[1].file.processes, 2);
+        assert_eq!(rows[1].apps, ["First", "Second"]);
+        assert!(rows[1].tooltip().contains(r"C:\a\model.bin"));
+    }
+
+    #[test]
+    fn mapped_files_break_ties_by_path_at_the_cutoff() {
+        let mut scan = Attribution {
+            modules: (0..TOP_FILES + 2)
+                .rev()
+                .map(|i| ModuleUsage {
+                    path: format!("file-{i:02}"),
+                    resident: 4096,
+                    processes: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        scan.modules[0].resident = 8192;
+        let rows = top_files(&scan);
+        assert_eq!(rows.len(), TOP_FILES);
+        assert_eq!(rows[0].file.resident, 8192);
+        for (i, row) in rows[1..].iter().enumerate() {
+            assert_eq!(row.file.path, format!("file-{i:02}"));
+        }
+    }
 
     fn shows(c: &MemoryCounters, kind: Kind) -> bool {
         groups(&MemoryBreakdown::default(), c)

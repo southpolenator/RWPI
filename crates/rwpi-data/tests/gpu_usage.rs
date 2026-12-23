@@ -251,10 +251,27 @@ mod imp {
             }
             "busy" => {
                 let height = TEXTURE_HEIGHT / COPY_SCALE;
-                busy = Some((
-                    texture(&device, &context, height, 0, 0.25)?,
-                    texture(&device, &context, height, 0, 0.75)?,
-                ))
+                let source = texture(&device, &context, height, 0, 0.75)?;
+                // A uniform clear can be copied as metadata on some adapters.
+                // Give only the busy helper real pixels to copy. The memory
+                // checks on the other helpers must stay free of staging buffers.
+                let pixels = (0..TEXTURE_WIDTH)
+                    .map(|x| x.wrapping_mul(0x9e37_79b9))
+                    .collect::<Vec<_>>()
+                    .repeat(height as usize);
+                // SAFETY: source is a single RGBA8 subresource. The buffer
+                // covers all rows at the given pitch and lives through the call.
+                unsafe {
+                    context.UpdateSubresource(
+                        &source,
+                        0,
+                        None,
+                        pixels.as_ptr().cast(),
+                        TEXTURE_WIDTH * 4,
+                        0,
+                    );
+                }
+                busy = Some((texture(&device, &context, height, 0, 0.25)?, source))
             }
             other => bail!("unknown helper role {other}"),
         }
@@ -430,6 +447,32 @@ mod imp {
                 failures,
             );
         }
+        if gpu.integrated {
+            let mut scan = privileged.scan(&Default::default())?;
+            scan.add_device_allocations(&allocations, &[gpu.id], &[]);
+            for helper in [creator, opener] {
+                let p = scan
+                    .processes
+                    .iter()
+                    .find(|p| p.pid == helper.pid)
+                    .context("shared texture helper missing from memory scan")?;
+                let exclusive = resident_shares
+                    .get(&p.pid)
+                    .context("missing texture user")?
+                    .exclusive;
+                let released = p.freed_if_ended() - p.usage.private_total() - p.exclusive_shared;
+                check(
+                    released <= exclusive && p.usage.device == resident_of(helper),
+                    format!(
+                        "shared texture: device {}, exclusive {}, added to Freed {}",
+                        mib(p.usage.device),
+                        mib(exclusive),
+                        mib(released)
+                    ),
+                    failures,
+                );
+            }
+        }
         // For information: per adapter, what the trace says is allocated and
         // resident against what the kernel's statistics say is resident.
         let mut adapters: Vec<u64> = allocations.iter().map(|a| a.adapter).collect();
@@ -498,8 +541,11 @@ mod imp {
         let mut recorder = ProcessHistoryCollector::default();
         let mut history = ProcessHistory::default();
         let interval = Duration::from_secs(1);
+        // Match the service's start-to-start interval. Sleeping a full second
+        // after a cold scan can turn the second sample into a history gap.
+        let started = Instant::now();
         history.push(recorder.sample(interval)?, Window::Five);
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(interval.saturating_sub(started.elapsed()));
         history.push(recorder.sample(interval)?, Window::Five);
         let second = cpu.sample(None, &mut map, privileged.as_mut())?;
         let apps = collector.sample(&second).context("GPU use per process")?;

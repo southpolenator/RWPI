@@ -2,17 +2,17 @@
 //!
 //! For each process, `QueryWorkingSet` lists its resident pages with a "shareable"
 //! flag and the kernel's share count. Shareable pages in file-backed regions
-//! (`MEM_IMAGE`, `MEM_MAPPED`) are identified by mapped file and page offset, so
-//! sharers can be counted exactly across processes; see `crate::model::attribution`.
+//! (`MEM_IMAGE`, `MEM_MAPPED`) are matched by file and view-relative page offset.
+//! Views starting at different file offsets can disagree on page identity.
 //!
 //! Needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. Without elevation only the
 //! user's own processes can be opened; elevated, `SeDebugPrivilege` is enabled so
 //! everything except protected processes can be.
 
 #[cfg(windows)]
-pub use imp::WorkingSetCollector;
+pub use imp::{mapped_file_size, WorkingSetCollector};
 #[cfg(not(windows))]
-pub use stub::WorkingSetCollector;
+pub use stub::{mapped_file_size, WorkingSetCollector};
 
 /// Optional parts of a scan, which cost time but do not change private, total or
 /// "freed" figures.
@@ -1070,6 +1070,21 @@ mod imp {
         size
     }
 
+    /// Logical length of a local mapped file. Query only the paths the caller
+    /// displays, outside the working-set scan. GLOBALROOT handles NT volume
+    /// names even when the volume has no drive letter.
+    pub fn mapped_file_size(path: &str) -> Option<u64> {
+        // Don't contact network shares or open other device namespaces.
+        let (volume, _) = path
+            .strip_prefix(r"\Device\HarddiskVolume")?
+            .split_once('\\')?;
+        if volume.is_empty() || !volume.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let file = std::fs::metadata(format!(r"\\?\GLOBALROOT{path}")).ok()?;
+        file.is_file().then_some(file.len())
+    }
+
     fn mapped_file_name(process: HANDLE, address: usize, buf: &mut [u16]) -> Option<String> {
         // SAFETY: `buf` is a valid writable slice; the address is only used as a lookup
         // key in the target process.
@@ -1152,6 +1167,17 @@ mod imp {
             let pages = me.pages.as_ref().expect("own process is accessible");
             assert!(pages.private_pages[PageKind::PrivateData.index()] > 0);
             assert!(pages.file_pages.iter().any(|p| p.kind == PageKind::Code));
+            let exe = std::env::current_exe().expect("current executable");
+            let mapped = pages
+                .file_pages
+                .iter()
+                .map(|p| &scan.files[p.page.file as usize])
+                .find(|path| std::path::Path::new(path).file_name() == exe.file_name())
+                .expect("mapped executable");
+            assert_eq!(
+                mapped_file_size(mapped),
+                Some(exe.metadata().expect("executable size").len())
+            );
             // Every process maps ntdll.dll and has some of it resident.
             assert!(pages
                 .file_pages
@@ -1159,6 +1185,17 @@ mod imp {
                 .any(|p| scan.files[p.page.file as usize]
                     .to_lowercase()
                     .ends_with("\\ntdll.dll")));
+        }
+
+        #[test]
+        fn mapped_file_size_ignores_remote_and_non_file_devices() {
+            for path in [
+                r"\Device\Mup\server\share\file",
+                r"\Device\NamedPipe\test",
+                r"\Device\HarddiskVolumeShadowCopy1\file",
+            ] {
+                assert_eq!(mapped_file_size(path), None);
+            }
         }
 
         fn reused(scan: &WorkingSetScan) -> usize {
@@ -1437,6 +1474,10 @@ mod imp {
 #[cfg(not(windows))]
 mod stub {
     use crate::model::attribution::WorkingSetScan;
+
+    pub fn mapped_file_size(_path: &str) -> Option<u64> {
+        None
+    }
 
     pub struct WorkingSetCollector;
 

@@ -450,6 +450,23 @@ pub struct GpuAllocation {
     pub vram_only: bool,
 }
 
+impl GpuAllocation {
+    /// Charge allocations without a recorded user to the creator. Divide
+    /// whole bytes, assigning the remainder to the first users.
+    pub(crate) fn fair_shares(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        let users = if self.users.is_empty() {
+            std::slice::from_ref(&self.creator)
+        } else {
+            &self.users
+        };
+        let n = users.len() as u64;
+        users
+            .iter()
+            .enumerate()
+            .map(move |(i, &pid)| (pid, self.size / n + u64::from((i as u64) < self.size % n)))
+    }
+}
+
 /// A process's share of GPU memory, from [`split`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuMemoryShare {
@@ -481,19 +498,11 @@ pub fn split(
 ) -> HashMap<u32, GpuMemoryShare> {
     let mut shares: HashMap<u32, GpuMemoryShare> = HashMap::new();
     for a in allocations.iter().filter(|a| keep(a)) {
-        let creator = [a.creator];
-        let users: &[u32] = if a.users.is_empty() {
-            &creator
-        } else {
-            &a.users
-        };
-        let n = users.len() as u64;
-        for (i, &pid) in users.iter().enumerate() {
+        for (pid, fair) in a.fair_shares() {
             let share = shares.entry(pid).or_default();
-            // Whole bytes: the remainder goes to the first users.
-            share.fair += a.size / n + u64::from((i as u64) < a.size % n);
+            share.fair += fair;
             share.full += a.size;
-            if n == 1 {
+            if a.users.len() <= 1 {
                 share.exclusive += a.size;
             }
         }

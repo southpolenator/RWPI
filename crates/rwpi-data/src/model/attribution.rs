@@ -2,9 +2,8 @@
 //! applications.
 //!
 //! A shared page is charged fairly: a page resident in N processes charges 1/N of a
-//! page to each. File-backed shared pages are identified by (file, page within the
-//! mapping), which is the same in every process that maps the file, so N and the
-//! sharing applications are known exactly.
+//! page to each. File-backed pages match by file and page within the mapping.
+//! This assumes that the views start at the same offset in the file.
 //!
 //! Shared pages without a backing file (pagefile-backed sections, used for shared
 //! memory between processes) have no identity visible from user mode. Their sharers
@@ -17,10 +16,12 @@
 //! always 7); without them the number of matching views is taken as the number of
 //! sharers, which also makes fair shares estimates.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::model::apps::{AppKind, ProcessInfo, Service};
+use crate::model::gpu::GpuAllocation;
 use crate::model::hash::FastMap;
 use crate::model::process_map::{AppMap, ProcessId};
 
@@ -255,19 +256,16 @@ pub struct MemoryUse {
     pub share_estimated: Shared,
     /// RAM held for GPU and NPU work (from the graphics kernel: NPUs' counters, or
     /// elevated, the fair share of resident allocations of integrated GPUs and
-    /// NPUs, whose memory is RAM). Part of it is in the working sets, mapped as
-    /// shared memory without a file or as a file (the Intel NPU driver runs a
-    /// compiled model from its cache file, mapped into the process); the rest is
-    /// held for the device only and is in no working set.
+    /// NPUs, whose memory is RAM). Working sets can include mapped files,
+    /// anonymous shared pages and private buffers used by the NPU.
     pub device: u64,
-    /// The part of `device` estimated to be in no working set: per process, `device`
-    /// less its mapped pages (data files and shared memory without a file), which
-    /// may hold the rest. A lower
-    /// bound; counted in totals and "freed if closed", which the scan alone would
-    /// miss.
+    /// Estimated share outside working sets. Included in totals even if shared.
     pub device_unmapped: u64,
-    /// How much more of `device` may be in no working set than `device_unmapped`
-    /// says.
+    /// Unmapped allocations with no users outside this process or application.
+    /// Computed by the UI worker after the service returns the working-set scan.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub device_freed: u64,
+    /// How much more exclusive device memory might be outside the working sets.
     pub device_uncertain: u64,
 }
 
@@ -307,12 +305,13 @@ impl MemoryUse {
         self.share_estimated.add(other.share_estimated);
         self.device += other.device;
         self.device_unmapped += other.device_unmapped;
+        self.device_freed += other.device_freed;
         self.device_uncertain += other.device_uncertain;
     }
 
     /// About how much "freed if closed" and the split into shared within the app,
     /// with other apps and unknown could be off: the fair share of shared memory
-    /// whose sharers are inferred or unknown, and NPU memory that may or may not
+    /// whose sharers are inferred or unknown, and exclusive device memory that may or may not
     /// be in the working sets.
     pub fn sharing_uncertainty(&self) -> u64 {
         self.sharers_inferred.fair + self.shared_unknown.fair + self.device_uncertain
@@ -393,11 +392,10 @@ pub struct ProcessAttribution {
 }
 
 impl ProcessAttribution {
-    /// Resident memory released if only this process exits: its private pages, the
-    /// shared pages no other process has resident, and its GPU and NPU memory in
-    /// no working set.
+    /// Estimated RAM released when this process exits, including device memory
+    /// outside working sets only when this process is the last user.
     pub fn freed_if_ended(&self) -> u64 {
-        self.usage.private_total() + self.exclusive_shared + self.usage.device_unmapped
+        self.usage.private_total() + self.exclusive_shared + self.usage.device_freed
     }
 }
 
@@ -459,11 +457,10 @@ impl AppAttribution {
         self.usage.total(mode)
     }
 
-    /// Resident memory released if every process of the application exits: private
-    /// pages plus shared pages no other application uses, and GPU and NPU memory
-    /// in no working set.
+    /// Estimated RAM released when all the application's processes exit,
+    /// including device memory outside working sets only if no other app uses it.
     pub fn freed_if_closed(&self) -> u64 {
-        self.usage.private_total() + self.usage.shared_within_app.fair + self.usage.device_unmapped
+        self.usage.private_total() + self.usage.shared_within_app.fair + self.usage.device_freed
     }
 
     /// Private commit that is not in the working set: never touched, trimmed to the
@@ -529,26 +526,125 @@ pub struct Attribution {
 }
 
 impl Attribution {
-    /// Adds the RAM each process holds for GPU and NPU work (`by_pid`, read right
-    /// after the scan; every scanned process is running, so a PID names it). The
-    /// device memory a process has mapped is among its mapped pages
-    /// ([`PageKind::Mapped`]: shared memory without a file, or a file the driver
-    /// mapped), so at most that much is already counted; the rest is in no
-    /// working set and is
-    /// added to its totals and what closing it frees (see
-    /// [`MemoryUse::device_unmapped`]). Replaces figures added before.
+    /// Charge each user its fair share, but only release an allocation when
+    /// its last user exits. A user missing from the scan can still keep it alive.
+    pub fn add_device_allocations(
+        &mut self,
+        allocations: &[GpuAllocation],
+        integrated_gpus: &[u64],
+        npus: &[u64],
+    ) {
+        let mut owners = HashMap::new();
+        for (app, row) in self.apps.iter().enumerate() {
+            for &i in &row.processes {
+                owners.insert(self.processes[i].pid, (app, i));
+            }
+        }
+
+        // Combine allocations with identical users before matching possible
+        // mappings. The trace order varies. Consider allocations released by
+        // a process first, then by an app, then those kept by another app.
+        let mut exclusive = HashMap::<u32, (u64, u64)>::new();
+        let mut shared = BTreeMap::new();
+        for a in allocations.iter().filter(|a| a.resident) {
+            let npu = npus.contains(&a.adapter);
+            if !npu && !integrated_gpus.contains(&a.adapter) {
+                continue;
+            }
+            if a.users.len() <= 1 {
+                let pid = a.users.first().copied().unwrap_or(a.creator);
+                let (gpu_bytes, npu_bytes) = exclusive.entry(pid).or_default();
+                if npu {
+                    *npu_bytes += a.size;
+                } else {
+                    *gpu_bytes += a.size;
+                }
+                continue;
+            }
+            let app = owners.get(&a.users[0]).map(|&(app, _)| app).filter(|app| {
+                a.users
+                    .iter()
+                    .all(|pid| owners.get(pid).is_some_and(|(other, _)| other == app))
+            });
+            let shares = shared
+                .entry((Reverse(app), a.users.as_slice()))
+                .or_insert_with(|| vec![0u64; a.users.len()]);
+            for (bytes, (_, fair)) in shares.iter_mut().zip(a.fair_shares()) {
+                *bytes += fair;
+            }
+        }
+        let mut mapped = self
+            .set_exclusive_device_memory(|pid| exclusive.get(&pid).copied().unwrap_or_default());
+        for ((Reverse(app), users), mut shares) in shared {
+            let size: u64 = shares.iter().sum();
+            for (&pid, bytes) in users.iter().zip(&mut shares) {
+                let Some(&(owner, i)) = owners.get(&pid) else {
+                    continue;
+                };
+                self.processes[i].usage.device += *bytes;
+                self.apps[owner].usage.device += *bytes;
+                let overlap = mapped[i].min(*bytes);
+                mapped[i] -= overlap;
+                *bytes -= overlap;
+            }
+
+            // A single process can map more than its fair share, even the
+            // entire surface. Spend its remaining mapped bytes only once.
+            let mut left: u64 = shares.iter().sum();
+            let mut unmapped = left;
+            for pid in users {
+                if let Some(&(_, i)) = owners.get(pid) {
+                    let overlap = mapped[i].min(unmapped);
+                    mapped[i] -= overlap;
+                    unmapped -= overlap;
+                }
+            }
+            if let Some(app) = app {
+                self.apps[app].usage.device_freed += unmapped;
+                self.apps[app].usage.device_uncertain += size - unmapped;
+            }
+            // Split any reduction proportionally among the remaining shares.
+            for (&pid, bytes) in users.iter().zip(shares) {
+                if bytes == 0 {
+                    continue;
+                }
+                let extra = (u128::from(unmapped) * u128::from(bytes) / u128::from(left)) as u64;
+                unmapped -= extra;
+                left -= bytes;
+                if let Some(&(owner, i)) = owners.get(&pid) {
+                    self.processes[i].usage.device_unmapped += extra;
+                    self.apps[owner].usage.device_unmapped += extra;
+                }
+            }
+        }
+    }
+
+    /// The NPU counters are additive on the adapters tested. GPU counters
+    /// count shared surfaces multiple times and cannot be used here.
     pub fn add_device_memory(&mut self, by_pid: &HashMap<u32, u64>) {
+        self.set_exclusive_device_memory(|pid| (0, by_pid.get(&pid).copied().unwrap_or(0)));
+    }
+
+    /// Return the mapped bytes still available to cover shared allocations.
+    fn set_exclusive_device_memory(&mut self, bytes: impl Fn(u32) -> (u64, u64)) -> Vec<u64> {
+        let mut remaining = Vec::with_capacity(self.processes.len());
         for p in &mut self.processes {
-            let device = by_pid.get(&p.pid).copied().unwrap_or(0);
-            // Nothing of an unreadable process's shared memory is counted.
-            let maybe_mapped = if p.accessible {
-                device.min(p.usage.shared[PageKind::Mapped.index()].full)
-            } else {
-                0
-            };
-            p.usage.device = device;
-            p.usage.device_unmapped = device - maybe_mapped;
-            p.usage.device_uncertain = maybe_mapped;
+            let (gpu, npu) = bytes(p.pid);
+            // OpenVINO can run a compiled model from private RAM. Allow
+            // for those buffers only up to the NPU charge, even when the
+            // process also uses a GPU. See tests/npu_memory.rs.
+            let private = npu.min(
+                p.usage.private[PageKind::PrivateData.index()]
+                    + p.usage.private[PageKind::Mapped.index()]
+                    + p.usage.private_unclassified,
+            );
+            let mapped = p.usage.shared[PageKind::Mapped.index()].full;
+            let overlap = mapped.min(gpu + npu - private);
+            remaining.push(mapped - overlap);
+            p.usage.device = gpu + npu;
+            p.usage.device_uncertain = private + overlap;
+            p.usage.device_unmapped = p.usage.device - p.usage.device_uncertain;
+            p.usage.device_freed = p.usage.device_unmapped;
         }
         for app in &mut self.apps {
             let sum = |f: fn(&MemoryUse) -> u64| -> u64 {
@@ -557,15 +653,12 @@ impl Attribution {
                     .map(|&i| f(&self.processes[i].usage))
                     .sum()
             };
-            let (device, unmapped, uncertain) = (
-                sum(|u| u.device),
-                sum(|u| u.device_unmapped),
-                sum(|u| u.device_uncertain),
-            );
-            app.usage.device = device;
-            app.usage.device_unmapped = unmapped;
-            app.usage.device_uncertain = uncertain;
+            app.usage.device = sum(|u| u.device);
+            app.usage.device_unmapped = sum(|u| u.device_unmapped);
+            app.usage.device_freed = app.usage.device_unmapped;
+            app.usage.device_uncertain = sum(|u| u.device_uncertain);
         }
+        remaining
     }
 }
 
@@ -1250,10 +1343,115 @@ mod tests {
         assert_eq!(app(&result, "c.exe").commit_not_resident(), 0);
     }
 
+    fn allocation(pages: u64, users: &[u32]) -> GpuAllocation {
+        GpuAllocation {
+            adapter: 1,
+            resident: true,
+            creator: 1,
+            size: pages * PAGE,
+            users: users.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn device_allocations_are_freed_only_with_the_last_user() {
+        let mut a = attribute(&scan(vec![
+            proc(1, "a.exe", 1, vec![]),
+            proc(2, "a.exe", 2, vec![]),
+            proc(3, "b.exe", 3, vec![]),
+        ]));
+        let allocations = [
+            allocation(5, &[]), // creator only
+            allocation(12, &[1, 2]),
+            allocation(30, &[1, 2, 3]),
+            allocation(8, &[1, 99]), // an unscanned user
+            GpuAllocation {
+                resident: false,
+                ..allocation(50, &[1])
+            },
+            GpuAllocation {
+                adapter: 2,
+                ..allocation(50, &[2])
+            },
+        ];
+        for _ in 0..2 {
+            a.add_device_allocations(&allocations, &[1], &[]);
+            let first = app(&a, "a.exe");
+            assert_eq!(first.usage.device, (5 + 12 + 20 + 4) * PAGE);
+            assert_eq!(first.total(SharedMode::Fair), 44 * PAGE);
+            assert_eq!(first.freed_if_closed(), (3 + 5 + 12) * PAGE);
+            assert_eq!(a.processes[0].freed_if_ended(), 6 * PAGE);
+            assert_eq!(a.processes[1].freed_if_ended(), 2 * PAGE);
+            assert_eq!(app(&a, "b.exe").freed_if_closed(), 3 * PAGE);
+            assert_eq!(app(&a, "b.exe").usage.device_unmapped, 10 * PAGE);
+        }
+        a.add_device_memory(&HashMap::new());
+        assert_eq!(app(&a, "a.exe").freed_if_closed(), 3 * PAGE);
+    }
+
+    #[test]
+    fn mapped_device_pages_are_deducted_before_estimating_release() {
+        let mut a = attribute(&scan(vec![
+            with_anonymous(proc(1, "a.exe", 0, vec![]), 12, 12, 1),
+            proc(2, "a.exe", 0, vec![]),
+            proc(3, "b.exe", 0, vec![]),
+        ]));
+        a.add_device_allocations(
+            &[
+                allocation(2, &[1]),
+                allocation(10, &[1, 2]),
+                allocation(30, &[1, 3]),
+            ],
+            &[1],
+            &[],
+        );
+        // One process may map the entire allocation shared with its sibling.
+        assert_eq!(a.processes[0].freed_if_ended(), 12 * PAGE);
+        assert_eq!(a.processes[0].usage.device_uncertain, 2 * PAGE);
+        let first = app(&a, "a.exe");
+        assert_eq!(first.freed_if_closed(), 12 * PAGE);
+        assert_eq!(first.usage.device_uncertain, 12 * PAGE);
+        assert_eq!(first.total(SharedMode::Fair), 27 * PAGE);
+    }
+
+    #[test]
+    fn one_user_mapping_a_shared_surface_covers_the_other_users_too() {
+        let mut a = attribute(&scan(vec![
+            with_anonymous(proc(1, "a.exe", 0, vec![]), 12, 12, 1),
+            proc(2, "b.exe", 0, vec![]),
+            proc(3, "c.exe", 0, vec![]),
+        ]));
+        for pages in [12, 15] {
+            a.add_device_allocations(&[allocation(pages, &[1, 2, 3])], &[1], &[]);
+            assert_eq!(a.processes[0].usage.device_unmapped, 0);
+            assert_eq!(
+                a.processes[1].usage.device_unmapped,
+                (pages - 12) * PAGE / 2
+            );
+            assert_eq!(
+                a.processes[2].usage.device_unmapped,
+                (pages - 12) * PAGE / 2
+            );
+            assert_eq!(
+                a.apps
+                    .iter()
+                    .map(|a| a.total(SharedMode::Fair))
+                    .sum::<u64>(),
+                pages * PAGE
+            );
+            for app in &a.apps {
+                assert_eq!(app.usage.device, pages * PAGE / 3);
+                assert_eq!(app.usage.device_freed, 0);
+                assert_eq!(app.usage.device_uncertain, 0);
+            }
+        }
+    }
+
     #[test]
     fn device_memory_in_no_working_set_is_added_as_a_lower_bound() {
         // A process with 10 pages of shared memory without a file (its own: share
-        // count 1) and 30 pages of NPU memory: at most 10 of them are mapped.
+        // count 1), 2 private and 30 NPU pages. At most 12 are already counted.
         let mapped = with_anonymous(proc(1, "ai.exe", 2, vec![]), 10, 10, 1);
         let mut unreadable = proc(2, "other.exe", 4, vec![]);
         unreadable.pages = None;
@@ -1268,19 +1466,36 @@ mod tests {
 
         let ai = app(&a, "ai.exe");
         assert_eq!(ai.usage.device, 30 * PAGE);
-        assert_eq!(ai.usage.device_unmapped, 20 * PAGE);
-        assert_eq!(ai.usage.device_uncertain, 10 * PAGE);
-        assert_eq!(ai.freed_if_closed(), before + 20 * PAGE);
-        assert_eq!(ai.total(SharedMode::Fair), 32 * PAGE);
-        assert_eq!(ai.usage.sharing_uncertainty(), 10 * PAGE);
+        assert_eq!(ai.usage.device_unmapped, 18 * PAGE);
+        assert_eq!(ai.usage.device_uncertain, 12 * PAGE);
+        assert_eq!(ai.freed_if_closed(), before + 18 * PAGE);
+        assert_eq!(ai.total(SharedMode::Fair), 30 * PAGE);
+        assert_eq!(ai.usage.sharing_uncertainty(), 12 * PAGE);
         let p = a.processes.iter().find(|p| p.pid == 1).expect("listed");
-        assert_eq!(p.freed_if_ended(), 32 * PAGE);
-        // None of an unreadable process's shared memory is counted: all of its
-        // NPU memory is added, as known.
+        assert_eq!(p.freed_if_ended(), 30 * PAGE);
+        // The private working set is known even for an unreadable process.
         let other = app(&a, "other.exe");
-        assert_eq!(other.usage.device_unmapped, 5 * PAGE);
-        assert_eq!(other.usage.device_uncertain, 0);
-        assert_eq!(other.freed_if_closed(), 9 * PAGE);
+        assert_eq!(other.usage.device_unmapped, PAGE);
+        assert_eq!(other.usage.device_uncertain, 4 * PAGE);
+        assert_eq!(other.freed_if_closed(), 5 * PAGE);
+    }
+
+    #[test]
+    fn private_npu_buffers_do_not_hide_gpu_allocations() {
+        let mut a = attribute(&scan(vec![proc(1, "ai.exe", 143, vec![])]));
+        let model = allocation(128, &[1]);
+        let gpu = GpuAllocation {
+            adapter: 2,
+            ..allocation(32, &[1])
+        };
+        a.add_device_allocations(&[model, gpu], &[2], &[1]);
+        let ai = app(&a, "ai.exe");
+        assert_eq!(ai.usage.device, 160 * PAGE);
+        assert_eq!(ai.usage.device_uncertain, 128 * PAGE);
+        assert_eq!(ai.usage.device_unmapped, 32 * PAGE);
+        assert_eq!(ai.total(SharedMode::Fair), 175 * PAGE);
+        assert_eq!(ai.freed_if_closed(), 175 * PAGE);
+        assert_eq!(a.processes[0].freed_if_ended(), 175 * PAGE);
     }
 
     #[test]
@@ -1288,7 +1503,7 @@ mod tests {
         // The Intel NPU driver runs a compiled model from its cache file, mapped
         // into the process: the NPU's memory is those file pages (measured with
         // tests/npu_memory.rs). Here 20 pages of a mapped file and 30 of NPU
-        // memory: at most 20 are already counted.
+        // memory plus 2 private pages. At most 22 are already counted.
         let model: Vec<SharedFilePage> = (0..20)
             .map(|page| SharedFilePage {
                 page: FilePage { file: 1, page },
@@ -1303,11 +1518,11 @@ mod tests {
         a.add_device_memory(&[(1, 30 * PAGE)].into());
 
         let ai = app(&a, "ai.exe");
-        assert_eq!(ai.usage.device_unmapped, 10 * PAGE);
-        assert_eq!(ai.usage.device_uncertain, 20 * PAGE);
-        assert_eq!(ai.freed_if_closed(), before + 10 * PAGE);
+        assert_eq!(ai.usage.device_unmapped, 8 * PAGE);
+        assert_eq!(ai.usage.device_uncertain, 22 * PAGE);
+        assert_eq!(ai.freed_if_closed(), before + 8 * PAGE);
         // Code pages cannot hold device memory.
-        assert_eq!(ai.usage.sharing_uncertainty(), 20 * PAGE);
+        assert_eq!(ai.usage.sharing_uncertainty(), 22 * PAGE);
     }
 
     #[test]

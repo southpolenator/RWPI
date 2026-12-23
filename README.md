@@ -83,6 +83,26 @@ display is too narrow for the chart, drag the bottom scrollbar to see both
 edges. On **RAM › System**, use the chevron beside the memory total to
 show the full list of categories and select one for details.
 
+### Find large mapped files
+
+Select **RAM › System › Shared & other** to see the ten largest mapped
+files by estimated resident RAM. **Size** is the logical length of the
+file on disk. **Resident** estimates the file's pages currently in process
+working sets. **Resident %** and the bar compare those bytes with Size.
+Hover over a row for the full path and up to eight applications using it.
+
+Windows counts whole pages, and executable images can have a different
+layout in memory. The table shows **>100%** when Resident exceeds Size.
+A dash means the size is unavailable or the percentage is undefined.
+An application may map only part of a file, so the difference between
+Size and Resident cannot predict how much more RAM it will use.
+
+The list uses the latest **Applications** memory scan. If none is available,
+opening the panel requests one. Check the timestamp or select **Refresh**
+for a new scan. Unreadable processes can leave files out of the list.
+Some pages can also back GPU or NPU allocations, so the list does not add
+anything to the RAM bar.
+
 ### Read GPU sensors
 
 Open **GPU** to see the temperature, power as a percentage of the card's
@@ -192,6 +212,15 @@ filters. Expanding an application leaves the totals unchanged. To hide the
 totals, turn off **Settings › Applications › Table › Totals row**.
 Summary splits shared RAM fairly. On Memory, **Freed** shows a dash for
 multiple entries because closing them together can free additional pages.
+
+**GPU & NPU** shows the application's share of device memory in RAM. Some
+of those pages may already appear under **Shared**, and NPU buffers can
+also appear under **Private**. RWPI estimates the
+overlap before adding device memory to **Total**. With administrator access
+or the RWPI service, **Freed** counts an allocation only when all the
+processes using it would exit. Two apps sharing a 128 MB texture can each
+show a 64 MB share while neither would free the texture on its own.
+An asterisk flags estimates with substantial uncertainty.
 
 On **Apps › Memory**, **Last refresh** shows the latest scan. Choose
 **Since clear** to see the highest reading for each RAM column. For
@@ -361,6 +390,22 @@ updates immediately and keeps your current view and filters. Choose
 **Follow Windows** to restore automatic selection. In Arabic, Hebrew and
 Persian, the horizontal toolbar and Settings read from right to left.
 Charts and data tables keep their usual order.
+
+### Test NPU memory
+
+```powershell
+cargo test --release --locked -p rwpi-data --test npu_memory
+```
+
+The workspace tests also run this check. It skips when Windows detects no
+NPU. On a machine with an NPU, the test looks for `openvino_c.dll` in
+`RWPI_OPENVINO_DIR`, the Intel installation under `INTEL_OPENVINO_DIR`, then
+`PATH`. Otherwise Windows PowerShell and `curl.exe` download the Windows x64
+OpenVINO 2026.5.1 package from PyPI once (about 84 MiB). The test checks
+its SHA-256 on every use and caches it in Cargo's `target\tmp` directory.
+No Python installation is needed. For offline runs, point `RWPI_OPENVINO_DIR`
+at a local runtime with its NPU plugin. Setup or inference failures fail
+the test. The app itself does not download or require OpenVINO.
 
 ### GitHub Actions
 

@@ -4,10 +4,8 @@
 //!
 //! The NPU's memory is RAM. Windows reports per process how much of it a process
 //! holds for the NPU (PDH `GPU Process Memory\Shared Usage`; elevated, RWPI
-//! splits the graphics kernel's allocations instead), and RWPI adds what of it
-//! is not among the process's shared memory without a file to the scan's
-//! figures. The scan also sees the model file a runtime mapped. Should the NPU's
-//! figure include pages the scan counted already, they count twice.
+//! splits the graphics kernel's allocations instead). The scan can already see
+//! those pages in private buffers, mapped files or anonymous shared memory.
 //!
 //! Each helper is a copy of this binary under its own name (its own
 //! application) that runs a model on the NPU with OpenVINO, as Windows' own AI
@@ -30,9 +28,8 @@
 //! before and after, as Task Manager's) must match what RWPI said it frees.
 //! A model counted twice is off by `SIZE`.
 //!
-//! Skipped without an NPU or without OpenVINO: it is found through
-//! `RWPI_OPENVINO_DIR` (the folder with `openvino_c.dll`), the
-//! `INTEL_OPENVINO_DIR` an OpenVINO installation sets, or the `PATH`.
+//! Skipped only without an NPU. Use an installed OpenVINO or provision the
+//! pinned Windows runtime with openvino.ps1, after checking for hardware.
 //!
 //! Runs without the libtest harness (`harness = false`): the binary is the
 //! runner and, with arguments, a launcher or a helper.
@@ -143,10 +140,7 @@ mod imp {
             // Arguments libtest would accept, e.g. a name filter, are ignored.
             _ => {
                 return match run() {
-                    Ok(()) => {
-                        println!("npu_memory: all checks passed");
-                        ExitCode::SUCCESS
-                    }
+                    Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         println!("npu_memory: FAILED: {e:#}");
                         ExitCode::FAILURE
@@ -254,20 +248,38 @@ mod imp {
 
     // ---- OpenVINO's C API, loaded at run time ------------------------------------
 
-    /// Where OpenVINO's C library is; `None` if it is not found.
-    fn openvino_library() -> Option<PathBuf> {
+    /// Resolve the runtime once for all helpers, including the offline case.
+    fn openvino_library(dir: &Path) -> Result<PathBuf> {
         let explicit = std::env::var_os(ENV_OPENVINO).map(PathBuf::from);
         let installed = std::env::var_os("INTEL_OPENVINO_DIR")
             .map(|d| PathBuf::from(d).join(r"runtime\bin\intel64\Release"));
         let on_path = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
             .unwrap_or_default();
-        explicit
+        if let Some(library) = explicit
             .into_iter()
             .chain(installed)
             .chain(on_path)
             .map(|d| d.join("openvino_c.dll"))
             .find(|p| p.is_file())
+        {
+            return std::path::absolute(library).context("absolute OpenVINO path");
+        }
+
+        let runtime = dir.join("openvino");
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/openvino.ps1"))
+            .arg(env!("CARGO_TARGET_TMPDIR"))
+            .arg(&runtime)
+            .status()
+            .context("starting Windows PowerShell to provision OpenVINO")?;
+        let library = runtime.join("openvino_c.dll");
+        ensure!(
+            status.success() && library.is_file(),
+            "OpenVINO setup failed ({status}). For offline use, set {ENV_OPENVINO} to the directory containing openvino_c.dll"
+        );
+        Ok(library)
     }
 
     type Status = i32;
@@ -294,22 +306,11 @@ mod imp {
     type Free = unsafe extern "C" fn(*mut c_void);
     type LastError = unsafe extern "C" fn() -> *const c_char;
 
-    /// `ov_available_devices_t`.
-    #[repr(C)]
-    struct Devices {
-        devices: *mut *mut c_char,
-        size: usize,
-    }
-    type AvailableDevices = unsafe extern "C" fn(*const c_void, *mut Devices) -> Status;
-    type DevicesFree = unsafe extern "C" fn(*mut Devices);
-
     /// The functions of OpenVINO's C API this test uses.
     struct OpenVino {
         core_create: CoreCreate,
         core_free: Free,
         set_property: CoreSetProperty,
-        available_devices: AvailableDevices,
-        devices_free: DevicesFree,
         read_model: CoreReadModel,
         model_free: Free,
         compile_model: CoreCompileModel,
@@ -353,8 +354,6 @@ mod imp {
                 core_create: function!("ov_core_create", CoreCreate),
                 core_free: function!("ov_core_free", Free),
                 set_property: function!("ov_core_set_property", CoreSetProperty),
-                available_devices: function!("ov_core_get_available_devices", AvailableDevices),
-                devices_free: function!("ov_available_devices_free", DevicesFree),
                 read_model: function!("ov_core_read_model", CoreReadModel),
                 model_free: function!("ov_model_free", Free),
                 compile_model: function!("ov_core_compile_model", CoreCompileModel),
@@ -402,30 +401,6 @@ mod imp {
             self.ok(unsafe { (self.core_create)(&mut core) }, "ov_core_create")?;
             Ok(core)
         }
-
-        /// Whether OpenVINO can use an NPU.
-        fn has_npu(&self, core: *const c_void) -> Result<bool> {
-            let mut devices = Devices {
-                devices: std::ptr::null_mut(),
-                size: 0,
-            };
-            // SAFETY: a live core and a valid out-structure, freed below.
-            unsafe {
-                self.ok(
-                    (self.available_devices)(core, &mut devices),
-                    "ov_core_get_available_devices",
-                )?;
-                let names: Vec<String> = (0..devices.size)
-                    .map(|i| {
-                        CStr::from_ptr(*devices.devices.add(i))
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect();
-                (self.devices_free)(&mut devices);
-                Ok(names.iter().any(|n| n.starts_with("NPU")))
-            }
-        }
     }
 
     // ---- helpers ---------------------------------------------------------------
@@ -460,7 +435,8 @@ mod imp {
     fn helper(args: &[String]) -> Result<()> {
         let load = Load::parse(args.first().context("helper name")?)?;
         let dir = env_dir()?;
-        let library = openvino_library().context("OpenVINO not found")?;
+        let library = PathBuf::from(std::env::var_os(ENV_OPENVINO).context("OpenVINO directory")?)
+            .join("openvino_c.dll");
         let ov = OpenVino::load(&library)?;
         let core = ov.core()?;
         if load == Load::NoMmap {
@@ -514,12 +490,13 @@ mod imp {
             ov.ok((ov.output_tensor)(request, 0, &mut tensor), "output tensor")?;
             ov.ok((ov.tensor_data)(tensor, &mut data), "output data")?;
             let out = std::slice::from_raw_parts(data.cast::<u16>(), n);
-            let wrong = (0..n).find(|&i| out[i] != expected(k, i));
+            let wrong = (0..n)
+                .find(|&i| out[i] != expected(k, i))
+                .map(|i| (i, out[i]));
             (ov.tensor_free)(tensor);
-            if let Some(i) = wrong {
+            if let Some((i, actual)) = wrong {
                 bail!(
-                    "the NPU's result {i} is {:#06x}, expected {:#06x}",
-                    out[i],
+                    "the NPU's result {i} is {actual:#06x}, expected {:#06x}",
                     expected(k, i)
                 );
             }
@@ -582,11 +559,15 @@ mod imp {
     }
 
     impl Fleet {
-        fn start(&mut self, load: Load) -> Result<u32> {
+        fn start(&mut self, load: Load, library: &Path) -> Result<u32> {
             let started = Instant::now();
             let mut launcher = Command::new(std::env::current_exe()?)
                 .args(["launch", load.name()])
                 .env(ENV_DIR, &self.dir)
+                .env(
+                    ENV_OPENVINO,
+                    library.parent().context("OpenVINO directory")?,
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -658,7 +639,7 @@ mod imp {
     fn scan(
         privileged: &mut dyn Privileged,
         npus: &[u64],
-        ram_adapters: &[u64],
+        integrated_gpus: &[u64],
     ) -> Result<Attribution> {
         let mut map = ProcessMap::new();
         AppCpuCollector::new()?.update_map(&mut map, privileged)?;
@@ -668,18 +649,12 @@ mod imp {
             match_contents: true,
             classify_private: true,
         })?;
-        let by_pid: HashMap<u32, u64> = if privileged.elevated() {
+        if privileged.elevated() {
             let allocations = privileged.gpu_allocations()?;
-            rwpi_data::model::gpu::split(&allocations, |a| {
-                a.resident && ram_adapters.contains(&a.adapter)
-            })
-            .into_iter()
-            .map(|(pid, share)| (pid, share.fair))
-            .collect()
+            attribution.add_device_allocations(&allocations, integrated_gpus, npus);
         } else {
-            DeviceMemory::new(npus)?.by_pid()?
-        };
-        attribution.add_device_memory(&by_pid);
+            attribution.add_device_memory(&DeviceMemory::new(npus)?.by_pid()?);
+        }
         Ok(attribution)
     }
 
@@ -732,7 +707,7 @@ mod imp {
             mib(app.freed_if_closed()),
             mib(u.private_total()),
             mib(u.shared_within_app.fair),
-            mib(u.device_unmapped),
+            mib(u.device_freed),
             mib(u.device),
             mib(u.device_uncertain),
             mib(file),
@@ -765,25 +740,14 @@ mod imp {
             println!("npu_memory: skipped, no NPU");
             return Ok(());
         };
-        let Some(library) = openvino_library() else {
-            println!(
-                "npu_memory: skipped, OpenVINO not found (set {ENV_OPENVINO} to the folder \
-                 with openvino_c.dll)"
-            );
-            return Ok(());
+        let dir = std::env::temp_dir().join(format!("rwpi-npu-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut fleet = Fleet {
+            dir,
+            running: Vec::new(),
         };
-        let ov = OpenVino::load(&library)?;
-        let core = ov.core()?;
-        let has_npu = ov.has_npu(core);
-        // SAFETY: created above, not used again.
-        unsafe { (ov.core_free)(core) };
-        if !has_npu? {
-            println!(
-                "npu_memory: skipped, OpenVINO ({}) has no NPU",
-                library.display()
-            );
-            return Ok(());
-        }
+        // Only the helpers load DLLs so they are unlocked when Fleet cleans up.
+        let library = openvino_library(&fleet.dir)?;
         println!(
             "NPU: {}; OpenVINO: {}; model {}",
             npu.name,
@@ -791,26 +755,19 @@ mod imp {
             mib(SIZE)
         );
         let npu_ids: Vec<u64> = npus.iter().map(|n| n.id).collect();
-        let ram_adapters: Vec<u64> = rwpi_data::collectors::gpu::adapters()
+        let integrated_gpus: Vec<u64> = rwpi_data::collectors::gpu::adapters()
             .iter()
             .filter(|g| g.integrated)
             .map(|g| g.id)
-            .chain(npu_ids.iter().copied())
             .collect();
 
-        let dir = std::env::temp_dir().join(format!("rwpi-npu-{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let mut fleet = Fleet {
-            dir,
-            running: Vec::new(),
-        };
         let exe = std::env::current_exe()?;
         for load in Load::ALL {
             fs::copy(&exe, fleet.dir.join(load.exe()))?;
             write_model(&fleet.dir, load)?;
         }
         for load in Load::ALL {
-            fleet.start(load)?;
+            fleet.start(load, &library)?;
         }
 
         let mut privileged = rwpi_data::service::source::privileged_for_tests()?;
@@ -827,7 +784,7 @@ mod imp {
                 "the NPU's per-process counters"
             }
         );
-        let attribution = scan(privileged.as_mut(), &npu_ids, &ram_adapters)?;
+        let attribution = scan(privileged.as_mut(), &npu_ids, &integrated_gpus)?;
         // Per helper: what RWPI says closing it frees, and how much more it may.
         let mut said: HashMap<Load, (u64, u64)> = HashMap::new();
         let mut cache_files = Vec::new();
@@ -849,6 +806,11 @@ mod imp {
                 describe(&attribution, app, &format!("{}.bin", r.load.model()))
             );
             if r.load != Load::Idle {
+                ensure!(
+                    app.usage.device > 0,
+                    "{}: no device memory recorded",
+                    r.load.name()
+                );
                 let over = app.freed_if_closed().saturating_sub(idle);
                 println!(
                     "                {} over the idle helper: {:.2} × the model",
@@ -898,6 +860,7 @@ mod imp {
         drop(fleet);
         delete_driver_cache(&cache_files);
         ensure!(failures == 0, "{failures} checks failed");
+        println!("npu_memory: all checks passed");
         Ok(())
     }
 }

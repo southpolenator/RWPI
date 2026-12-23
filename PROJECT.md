@@ -880,16 +880,19 @@ tables, driver-locked memory). Splitting it further needs per-page working-set d
 (see below). The System view groups the categories:
 
 - **In use**: processes (private working sets of user-mode processes), shared
-  & other, GPU & NPU (memory adapters hold in RAM, carved out of the remainder
-  after process private: their pages are shared or held for the device only, in
-  no private working set; shown only where Windows reports adapters), kernel & drivers (pools, drivers, kernel code and the private working
+  & other, GPU & NPU (resident system RAM reported by the adapters, limited
+  to what remains after process private), kernel & drivers (pools, drivers,
+  kernel code and the private working
   sets of kernel processes: System, Registry, Secure System), the active system
   file cache (in the system working set, so in use until trimmed to standby),
   compression store.
 - **Cache**: modified, standby.
 - **Free**.
 
-In use and cache match Task Manager's "In use" and "Cached".
+In use and cache match Task Manager's "In use" and "Cached". The system
+counters cannot identify NPU buffers already in private working sets.
+Such overlap can make the GPU & NPU segment too large and Shared & other
+too small. Applications › Memory estimates overlap per process.
 
 The bar labels each segment with the first of "type size (share)", "size (share)"
 and "size" that fits its width, measured when the segment paints. Clicking a
@@ -1012,7 +1015,27 @@ and pages of uses past the 12 named ones, shown as "Other" (measured: one,
 use 12, ~22 MB active and 3 MB standby, at kernel addresses outside the
 drivers' images; what it is is not known).
 
-**In the System view**, Shared & other's box lists the kernel's part of it
+**In the System view**, Shared & other lists the ten largest mapped files
+below the kernel figures. `MemoryView` reads the latest `AppsData::memory`
+scan on opening the box or returning to it. It requests `AppPart::Memory`
+once if there is no scan, or on Refresh. The RAM snapshot schedule never
+drives a working-set scan. While visible, the panel updates once per new
+scan sequence and shows the scan time and any unreadable process count.
+It ranks `Attribution::modules` by resident bytes, breaking ties by path,
+and omits empty entries. Tooltips show the path and up to eight applications
+referencing the module. The list can overlap GPU & NPU memory and is
+independent of the RAM bar's accounting.
+
+After ranking, a background task reads the logical lengths of just those
+files using `working_set::mapped_file_size`. It accepts local NT volume
+paths, skips network and other devices, and runs with the app's access
+rights. The view discards results from older scans. **Resident %** compares
+resident pages in bytes with the file length at lookup time. An unknown
+or zero length leaves the ratio blank (–). Whole pages and image layout
+can make the ratio exceed 100%, shown as **>100%** with a full bar.
+The working-set scan does not record the complete set of mapped ranges.
+
+Shared & other's box also lists the kernel's part of it
 (`views/memory.rs`, `kernel_in_shared`). Live, with every snapshot:
 driver locked, marked ≈, and the page database's own size, from
 `SystemPerformanceInformation` (see "Memory data sources"). Measured against
@@ -1394,16 +1417,20 @@ helper processes with known GPU use (a private 128 MiB buffer, a 128 MiB texture
 created by one process and opened by another, a busy process): unelevated,
 Windows' counters (the shared texture in full for both) and running time;
 with tracing, the split (the texture ½ and ½) and total resident shares
-against dedicated plus shared usage before and after capture. The tolerance
+against dedicated plus shared usage before and after capture. On an integrated
+GPU the test also scans both helpers and checks that the texture contributes
+to neither process's Freed estimate. The tolerance
 is 3% or 8 MiB, whichever is larger. To request the trace directly with
 Performance Log Users rights, run
 `cargo test --release -p rwpi-data --test gpu_usage -- --trace`.
 The test selects the adapter running
 the busy helper's copies and checks shared usage on integrated GPUs and dedicated
-usage on discrete GPUs. It clears the resources on the GPU because uploading
-initial data can leave extra staging buffers in the allocation trace.
-The busy helper copies between two 16 MiB textures to reduce eviction of
-the 128 MiB allocations under test.
+usage on discrete GPUs. The memory helpers clear resources on the GPU because
+uploading initial data can leave extra staging buffers in the allocation trace.
+Only the busy helper uploads a pixel pattern. It copies between two 16 MiB
+textures to reduce eviction of the 128 MiB allocations under test. In the
+earlier test with 128 MiB scratch textures, the pattern raised busy time
+on an Intel Arc 140V from 3.5% to 98%.
 
 In the app the snapshot is an Applications part (`AppPart::GpuMemory`), taken
 with elevated access while Applications › GPU (last refresh) is shown and
@@ -1533,24 +1560,36 @@ startup.
 
 **GPU and NPU memory in Applications › Memory.** NPU memory is RAM (DXCore
 reports no dedicated memory for the Intel NPU here), and so is an integrated
-GPU's. The working-set scan sees only the part
-mapped into the owning processes, as shared memory without a file or as a file
-the driver mapped; the rest is held for the device only and is in no working
-set. After each scan, elevated,
+GPU's. The working-set scan can see device pages as private NPU buffers,
+anonymous shared memory or mapped data files. Other allocations are held
+for the device alone. After each scan, elevated,
 the allocation snapshot gives each process's fair share of resident allocations
 of integrated GPUs and NPUs (a discrete card's memory is not RAM); unelevated,
 `graphics::DeviceMemory` reads each process's NPU memory (PDH `GPU Process
 Memory(*luid_<npu>*)\Shared Usage`, ~26 µs; GPUs' counters overlap, so none for
-GPUs). `Attribution::add_device_memory` adds, per process, that memory less its
-mapped pages (`PageKind::Mapped`: data files and file-less shared memory, which
-may hold the rest) to its totals and "freed if closed"
-(`MemoryUse::device_unmapped`).
-That is a lower bound, never a double count; the part that may or may not be
-mapped (`device_uncertain`) joins the "*" uncertainty. An unreadable process's
-shared memory is not counted at all, so all of its device memory is added. The
-page has a column labelled for what it counts ("GPU & NPU" elevated, "NPU"
-unelevated, none without either) and a "GPU & NPU, in no working set" bar
-segment.
+GPUs). Both paths allow private data, private mapped pages and unclassified
+private RAM to overlap the process's single-user NPU charge. Private RAM
+cannot offset GPU allocations. Shared `PageKind::Mapped` pages (data files
+and file-less shared memory) can cover the remaining charge for either
+device. Unreadable processes contribute no shared mappings to the scan.
+
+With a trace, `Attribution::add_device_allocations` groups shared allocations
+by their complete user lists. **GPU & NPU** shows the fair share. **Total**
+and the bar include only the estimated share outside the working sets
+(`device_unmapped`). **Freed** includes that extra RAM only for allocations
+whose last user would exit (`device_freed`). An allocation shared by sibling
+processes counts once for their app and zero for either process alone.
+An unscanned user also prevents a claim of exclusive use. The worker computes
+`device_freed` after receiving the scan, so the field is skipped on the wire.
+
+The trace does not identify which working-set pages back each allocation.
+RWPI allows for overlap first with single-user allocations, then those shared
+within one app, then across apps, in stable PID order within each group.
+Each user's mapped bytes offset its own share first and can cover the other
+shares of that allocation as well. Each mapped byte is deducted at most once
+per process. Unrelated mappings or private buffers can make the estimate
+low. Possible overlap with allocations released on exit (`device_uncertain`)
+contributes to the asterisk on Freed.
 
 **Mapped files hold NPU memory.** Until this was found, only file-less shared
 memory was taken off, and a model counted twice. `tests/npu_memory.rs` runs a
@@ -1572,11 +1611,27 @@ memory, the driver's for its context) and what other programs did meanwhile,
 so the test checks only that RWPI never says more. The earlier
 measurement of `WorkloadsSessionHost` (Windows' AI features, OpenVINO blobs
 mapped: 1.8 GB of NPU memory against 18.5 MB of file-less shared memory,
-"freed if closed" 1.4 → 3.2 GB) counted its compiled models twice the same way;
-it has not been measured again. The test needs an NPU and OpenVINO
-(`RWPI_OPENVINO_DIR`, the folder with `openvino_c.dll`; `INTEL_OPENVINO_DIR`;
-or the `PATH`), else it is skipped; it deletes what the driver cached for its
-models.
+"freed if closed" 1.4 → 3.2 GB) counted its compiled models twice the same way.
+In a later scan of eight processes, the trace and the NPU counters both gave
+2,317.8 MiB and only 46.4 MiB was added beyond their working sets. When
+their mapped pages fell by 128 MiB, the extra amount rose to 174.4 MiB.
+The processes were left running, so this checks the accounting only.
+
+**Private buffers can also hold a compiled model.** With OpenVINO 2026.5.1
+on Intel AI Boost, the 128 MiB model loaded without memory mapping showed
+143 MiB private and 147 MiB of NPU memory, with no mapped driver cache.
+Deducting shared mappings alone gave 272 MiB freed unelevated, while
+closing the helper returned about 161 MiB. Accounting for private overlap
+gave 143 MiB. The test checks the actual inference result and compares
+the estimate to the system-wide RAM drop with a 40 MiB noise allowance.
+
+The [NPU test](README.md#test-npu-memory) checks hardware first and skips
+only when no NPU is detected. If no local runtime is available,
+`tests/openvino.ps1` caches a pinned OpenVINO wheel, verifies its SHA-256
+and extracts the native DLLs to the temporary helper directory. Only the
+helpers load them. Each compiles explicitly for `NPU`, so an unusable plugin
+or driver fails the test. The runner removes the helpers and extracted
+DLLs on exit and cleans up identified driver cache files for its models.
 
 GPU memory is not added the same way: PDH's per-process figures for a GPU count
 shared surfaces (window contents) in every process that opened them, so they do
@@ -1831,7 +1886,10 @@ power even with the service running and the utility elevated.
 `WorkingSetCollector` lists every process working set with `QueryWorkingSet`
 (resident pages, "shareable" bit, kernel share count). Shareable pages in
 `MEM_IMAGE`/`MEM_MAPPED` regions are keyed by mapped file (`GetMappedFileNameW` on the
-allocation base) and page offset in the mapping, so sharers are counted exactly.
+allocation base) and page offset in the mapping. This counts the same page
+once across processes mapping the file from the same offset. The offset is
+relative to the view. Different views starting at different file offsets
+can therefore conflate distinct pages or count a page more than once.
 `rwpi_data::model::attribution::attribute` then charges each sharer 1/N of a page and
 computes per-app "freed if closed" (private + pages no other app uses). Pages
 shared only among one app's processes count once for the app in both "Shared
