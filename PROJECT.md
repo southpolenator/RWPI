@@ -485,10 +485,21 @@ catalog. Check long headings, tooltips and controls in the app too.
   A child's double chevron or P jumps to that instance in Processes. A jump to
   a process or its owner reveals the row and clears filters if it was hidden.
   `applications/processes.rs` sorts the page's processes across groups,
-  including singletons and individual exits. Name search matches either the
-  application or the executable. A numeric query selects an exact PID.
+  including singletons and individual exits. Both lists match application
+  names, executable names and each process's own path, case-insensitively.
+  Applications keeps the whole matching group. A numeric query in Processes
+  selects an exact PID.
   The PID column replaces the process count. Details reuse the page's values
   and the CPU sample's thread information. Grouping changes no demands.
+  Process details show the local creation time, image path and hosted
+  services from the displayed sample. The path and services travel with
+  `ProcessCpu`, `ProcessTotals` and `ProcessAttribution` so a helper or
+  retained exit keeps its own identity. Service protocol 22 carries these
+  fields in memory scans and distinguishes failed service enumeration
+  from a successful empty list. Copy uses the original path without display
+  wrapping. Open file location uses the same local path check and background
+  shell action as the context menu. A missing selection shows Exited only
+  after checking the instance against the unfiltered process list.
   The Process tree switch beside the filters defaults to off. Both lists
   share the setting (`process_tree = on` in `sorts.txt`). Each list keeps
   its own collapsed process instances (PID and creation time) across
@@ -553,11 +564,12 @@ catalog. Check long headings, tooltips and controls in the app too.
   with 0 for the tenth column. P and A use the displayed sample to jump
   between an application and its processes. P prefers a running main process,
   then the application executable, with the oldest instance breaking ties.
-- **Open file location and Properties** use the executable path captured in
-  `ProcessIcons` for the displayed PID and creation time. Application rows use
-  the same main process as P. Neither action falls back to an icon DLL or
-  a different process. The menu captures the path before a refresh can
-  reorder the list. `process_control::FileAction` invokes the Windows shell
+- **Copy path, Open file location and Properties** use the executable path
+  captured by `actions::Target` from the displayed sample. Application rows
+  use the same main process as P. An expanded child uses its own path.
+  Capturing the path keeps a refresh or PID reuse from redirecting the
+  action. Copy accepts any known path. The shell actions require a local
+  path. `process_control::FileAction` invokes the Windows shell
   on a dedicated STA thread in the UI process.
 - **End task and User** share a snapshot of the displayed process instances.
   Service protocol 13 adds a read-only `ProcessAccounts` call for a batch of
@@ -2800,7 +2812,10 @@ collectors for the archived types.
   An unelevated UI reads its own user's itself, so it loses only the roles
   and tooltips of other users' processes; command lines it got none for are
   asked again when the calls move (`IdentityResolver`, on
-  `Privileged::generation`).
+  `Privileged::generation`). A memory scan (`WorkingSetCollector::scan_for`)
+  returns only command lines supplied by the caller for the same PID and
+  creation time. A process first seen during the scan has no command line
+  in the reply.
 - *Read only, metadata only*: no call changes another process or the
   system, and no answer carries memory contents (the scan reads shared pages'
   contents to tell sections apart; only sizes, counts, names and paths leave

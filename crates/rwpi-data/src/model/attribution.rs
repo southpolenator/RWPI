@@ -380,6 +380,8 @@ pub struct ProcessAttribution {
     pub role: Option<String>,
     /// Titles of its top-level windows, front-most first.
     pub window_titles: Vec<String>,
+    pub path: Option<String>,
+    pub services: Option<Vec<Service>>,
     pub command_line: Option<String>,
     pub accessible: bool,
     pub usage: MemoryUse,
@@ -1195,6 +1197,8 @@ pub fn attribute(scan: &WorkingSetScan, apps: &AppMap) -> Attribution {
             name: p.info.name.clone(),
             role: roles[i].take(),
             window_titles: p.info.window_titles.clone(),
+            path: p.info.path.clone(),
+            services: p.info.services.clone(),
             command_line: p.info.command_line.clone(),
             accessible: p.pages.is_some(),
             usage,
@@ -1327,6 +1331,22 @@ mod tests {
             .iter()
             .find(|x| x.image == image)
             .expect("app present")
+    }
+
+    #[test]
+    fn memory_keeps_each_image_path_and_distinguishes_unknown_services_from_none() {
+        let mut parent = proc(10, "app.exe", 1, vec![]);
+        parent.info.path = Some(r"C:\Main\app.exe".into());
+        let mut helper = child_of(proc(11, "helper.exe", 1, vec![]), 10);
+        helper.info.path = Some(r"D:\Tools\helper.exe".into());
+        helper.info.services = Some(vec![]);
+        let result = attribute(&scan(vec![parent, helper]));
+        assert_eq!(result.processes[0].services, None);
+        assert_eq!(result.processes[1].services, Some(vec![]));
+        assert_eq!(
+            result.processes[1].path.as_deref(),
+            Some(r"D:\Tools\helper.exe")
+        );
     }
 
     #[test]

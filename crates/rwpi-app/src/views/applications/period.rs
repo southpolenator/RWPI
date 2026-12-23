@@ -65,6 +65,8 @@ impl<'a> From<&'a ProcessTotals> for ProcessIdentity<'a> {
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
+            path: p.path.as_deref(),
+            services: p.services.as_deref(),
             command_line: p.command_line.as_deref(),
             exit: p.exit,
         }

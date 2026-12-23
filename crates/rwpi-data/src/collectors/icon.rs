@@ -79,7 +79,7 @@ impl ProcessIcon {
 fn hosted_dll(process: &ProcessInfo) -> Option<IconSource> {
     if process.name.eq_ignore_ascii_case(GENERIC_SERVICE_HOST) {
         // A shared host has no single DLL that represents all its services.
-        if let [service] = process.services.as_slice() {
+        if let [service] = process.hosted_services() {
             return Some(IconSource::ServiceDll(service.name.clone()));
         }
     }
@@ -100,8 +100,8 @@ fn local_dll(path: &str) -> bool {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dll"))
 }
 
-// Never search for a bare name or follow a UNC path from a command line.
-fn local_path(path: &str) -> bool {
+/// Only use absolute drive paths for file actions and icon lookups.
+pub fn local_path(path: &str) -> bool {
     matches!(
         path.as_bytes(),
         [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
@@ -478,15 +478,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hosted_dll(&host), None);
-        host.services.push(crate::model::apps::Service {
+        host.services = Some(vec![crate::model::apps::Service {
             name: "example".into(),
             ..Default::default()
-        });
+        }]);
         assert_eq!(
             hosted_dll(&host),
             Some(IconSource::ServiceDll("example".into()))
         );
-        host.services.push(Default::default());
+        host.services.as_mut().unwrap().push(Default::default());
         assert_eq!(hosted_dll(&host), None);
     }
 

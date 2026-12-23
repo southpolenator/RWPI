@@ -1,13 +1,13 @@
 //! Freeze the exact instances in the displayed row before opening a menu or
 //! confirmation. A refresh may reorder the table or regroup an application.
-use gpui::{div, prelude::*, px, rgb, svg, Context, PromptLevel, Window};
+use gpui::{div, prelude::*, px, rgb, svg, ClipboardItem, Context, PromptLevel, Window};
 use gpui_component::{
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
     menu::PopupMenuItem,
     WindowExt,
 };
-use rwpi_data::collectors::icon::ProcessIcons;
+use rwpi_data::collectors::icon::local_path;
 use rwpi_data::collectors::process_control::{self, Accounts, FileAction};
 use rwpi_data::model::process_map::ProcessId;
 
@@ -18,6 +18,8 @@ use crate::{assets::SHIELD_ICON, components::widgets::kv, i18n as tr, theme};
 pub(super) struct Target {
     pub selection: Selection,
     pub destination: Option<Selection>,
+    /// The displayed process's image, or the application's jump target's image.
+    pub path: Option<String>,
     pub name: String,
     pub user: String,
     pub(super) ids: Vec<ProcessId>,
@@ -53,15 +55,6 @@ pub(super) fn app_users(source: &impl TableSource, app: usize, accounts: &Accoun
 }
 
 impl Target {
-    pub(super) fn executable_path<'a>(&self, icons: &'a ProcessIcons) -> Option<&'a str> {
-        // An application's jump destination is its main process in this sample.
-        let id = match (&self.selection, &self.destination) {
-            (Selection::Process(id), _) | (Selection::App(_), Some(Selection::Process(id))) => id,
-            _ => return None,
-        };
-        icons.get(id)?.executable_path()
-    }
-
     fn scope(&self) -> (&'static str, String) {
         match self.ids.as_slice() {
             [id] => ("PID", id.pid.to_string()),
@@ -74,7 +67,7 @@ impl Target {
         row: TableRow,
         accounts: &Accounts,
     ) -> Option<Self> {
-        let (selection, destination, name, user, ids) = match row {
+        let (selection, destination, path, name, user, ids) = match row {
             TableRow::App(index) => {
                 let app = source.app(index);
                 let mut ids = Vec::with_capacity(app.processes.len());
@@ -100,7 +93,8 @@ impl Target {
                     });
                 (
                     Selection::App(app.key.to_owned()),
-                    main.map(|p| Selection::Process(p.id())),
+                    main.as_ref().map(|p| Selection::Process(p.id())),
+                    main.and_then(|p| p.path),
                     app.name.to_string(),
                     app_users(source, index, accounts),
                     ids,
@@ -116,6 +110,7 @@ impl Target {
                 (
                     Selection::Process(p.id()),
                     Some(Selection::App(source.app(app).key.to_owned())),
+                    p.path,
                     p.name.to_owned(),
                     user(accounts, p.id()).to_owned(),
                     ids,
@@ -134,6 +129,7 @@ impl Target {
         Some(Self {
             selection,
             destination,
+            path: path.filter(|p| !p.is_empty()).map(str::to_owned),
             name,
             user,
             ids,
@@ -143,28 +139,50 @@ impl Target {
     }
 }
 
-pub(super) fn file_item(action: FileAction, path: Option<&str>) -> PopupMenuItem {
-    let label = match action {
-        FileAction::OpenLocation => tr::open_file_location(),
-        FileAction::Properties => tr::file_properties(),
-    };
-    let item = PopupMenuItem::new(label);
+pub(super) fn copy_path(path: &str, cx: &mut gpui::App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
+}
+
+pub(super) fn copy_path_item(path: Option<&str>) -> PopupMenuItem {
+    let item = PopupMenuItem::new(tr::copy_path());
     let Some(path) = path.map(str::to_owned) else {
         return item.disabled(true);
     };
-    item.on_click(move |_, window, cx| {
-        let path = path.clone();
-        window
-            .spawn(cx, async move |cx| {
-                if let Err(error) = cx.background_spawn(async move { action.run(path) }).await {
-                    let message = tr::action_failed(label, error);
-                    let _ = cx
-                        .prompt(PromptLevel::Critical, &message, None, &[tr::close()])
-                        .await;
-                }
-            })
-            .detach();
-    })
+    item.on_click(move |_, _, cx| copy_path(&path, cx))
+}
+
+fn file_label(action: FileAction) -> &'static str {
+    match action {
+        FileAction::OpenLocation => tr::open_file_location(),
+        FileAction::Properties => tr::file_properties(),
+    }
+}
+
+pub(super) fn file_item(action: FileAction, path: Option<&str>) -> PopupMenuItem {
+    let item = PopupMenuItem::new(file_label(action));
+    let Some(path) = path.filter(|p| local_path(p)).map(str::to_owned) else {
+        return item.disabled(true);
+    };
+    item.on_click(move |_, window, cx| run_file_action(action, path.clone(), window, cx))
+}
+
+pub(super) fn run_file_action(
+    action: FileAction,
+    path: String,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let label = file_label(action);
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(error) = cx.background_spawn(async move { action.run(path) }).await {
+                let message = tr::action_failed(label, error);
+                let _ = cx
+                    .prompt(PromptLevel::Critical, &message, None, &[tr::close()])
+                    .await;
+            }
+        })
+        .detach();
 }
 
 impl ApplicationsView {
@@ -284,9 +302,7 @@ impl ApplicationsView {
 mod tests {
     use super::super::{cpu, AppCpu, AppsCpu, ExitInfo, ProcessCpu};
     use super::*;
-    use rwpi_data::collectors::icon::ProcessIcon;
     use rwpi_data::collectors::process_control::Account;
-    use rwpi_data::model::apps::ProcessInfo;
 
     #[test]
     fn jumps_use_the_live_main_instance_and_its_owning_application() {
@@ -315,28 +331,19 @@ mod tests {
         let target = |data: &AppsCpu, row| {
             Target::of(&cpu::Source { cpu: data }, row, &Accounts::new()).expect("selectable row")
         };
+        data.processes[0].path = Some(r"C:\Tools\helper.exe".into());
+        assert_eq!(target(&data, TableRow::App(0)).path, None);
+        let path = r"C:\My Editor\Editor.exe";
+        data.processes[3].path = Some(path.into());
         let app = target(&data, TableRow::App(0));
         let main = target(&data, TableRow::Process { app: 0, process: 3 });
         let child = target(&data, TableRow::Process { app: 0, process: 0 });
-        let image = |pid, create_time, path: &str| {
-            let process = ProcessInfo {
-                pid,
-                create_time,
-                path: Some(path.into()),
-                ..Default::default()
-            };
-            (ProcessId::of(&process), ProcessIcon::from(&process))
-        };
-        let mut icons = ProcessIcons::from([
-            image(300, 1, r"C:\Tools\helper.exe"),
-            image(600, 9, r"C:\Other\reused.exe"),
-        ]);
-        assert_eq!(app.executable_path(&icons), None);
-        assert_eq!(child.executable_path(&icons), Some(r"C:\Tools\helper.exe"));
-        let path = r"C:\My Editor\Editor.exe";
-        icons.extend([image(600, 5, path)]);
-        assert_eq!(app.executable_path(&icons), Some(path));
-        assert_eq!(main.executable_path(&icons), Some(path));
+        // A refresh while the menu is open must not redirect any action.
+        data.processes[3].create_time = 9;
+        data.processes[3].path = Some(r"C:\Other\reused.exe".into());
+        assert_eq!(child.path.as_deref(), Some(r"C:\Tools\helper.exe"));
+        assert_eq!(app.path.as_deref(), Some(path));
+        assert_eq!(main.path.as_deref(), Some(path));
         assert_eq!(app.destination, Some(main.selection));
         assert_eq!(main.destination, Some(app.selection));
 

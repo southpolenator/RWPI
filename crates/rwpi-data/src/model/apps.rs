@@ -127,8 +127,9 @@ pub struct ProcessInfo {
     pub description: Option<String>,
     /// The image is in the Windows directory.
     pub windows_component: bool,
-    /// Services running in this process.
-    pub services: Vec<Service>,
+    /// Services running in this process. None if enumeration failed or
+    /// the process was only observed through an event.
+    pub services: Option<Vec<Service>>,
     /// Owns a visible, titled top-level window.
     pub has_window: bool,
     /// Titles of its windows, front-most first. Windows whose title is empty are
@@ -136,6 +137,12 @@ pub struct ProcessInfo {
     pub window_titles: Vec<String>,
     /// Command line, when the process could be queried.
     pub command_line: Option<String>,
+}
+
+impl ProcessInfo {
+    pub fn hosted_services(&self) -> &[Service] {
+        self.services.as_deref().unwrap_or_default()
+    }
 }
 
 /// Processes that belong together.
@@ -201,7 +208,7 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Grouping {
         let kind = kinds[r];
         let key = group_key(p, kind);
         let g = *group_index.entry(key.clone()).or_insert_with(|| {
-            let mut services = p.services.clone();
+            let mut services = p.hosted_services().to_vec();
             services.sort_by_key(|s| (s.display_name.to_lowercase(), s.name.to_lowercase()));
             groups.push(AppGroup {
                 key,
@@ -227,7 +234,7 @@ pub fn group_processes(processes: &[ProcessInfo]) -> Grouping {
 fn own_kind(p: &ProcessInfo) -> AppKind {
     if is_kernel_process(p.pid, p.parent_pid, &p.name) {
         AppKind::Kernel
-    } else if !p.services.is_empty() {
+    } else if !p.hosted_services().is_empty() {
         AppKind::Service
     } else if p.windows_component {
         AppKind::Windows
@@ -239,7 +246,7 @@ fn own_kind(p: &ProcessInfo) -> AppKind {
 fn group_key(p: &ProcessInfo, kind: AppKind) -> String {
     let id = match kind {
         AppKind::Service => p
-            .services
+            .hosted_services()
             .iter()
             .map(|s| s.name.to_lowercase())
             .min()
@@ -495,12 +502,12 @@ mod tests {
     #[test]
     fn services_are_named_by_display_name() {
         let mut host = windows(30, 5, "svchost.exe");
-        host.services = vec![
+        host.services = Some(vec![
             service("wuauserv", "Windows Update"),
             service("BITS", "Background Intelligent Transfer Service"),
-        ];
+        ]);
         let mut single = windows(31, 5, "svchost.exe");
-        single.services = vec![service("Dnscache", "DNS Client")];
+        single.services = Some(vec![service("Dnscache", "DNS Client")]);
         let procs = [windows(5, 0, "services.exe"), host, single];
         let g = group_processes(&procs);
         let multi = group_of_pid(&g, &procs, 30);
@@ -517,9 +524,9 @@ mod tests {
     #[test]
     fn dedicated_service_takes_in_children_but_svchost_does_not() {
         let mut indexer = windows(40, 5, "SearchIndexer.exe");
-        indexer.services = vec![service("WSearch", "Windows Search")];
+        indexer.services = Some(vec![service("WSearch", "Windows Search")]);
         let mut dcom = windows(41, 5, "svchost.exe");
-        dcom.services = vec![service("DcomLaunch", "DCOM Server Process Launcher")];
+        dcom.services = Some(vec![service("DcomLaunch", "DCOM Server Process Launcher")]);
         let procs = [
             windows(5, 0, "services.exe"),
             indexer,

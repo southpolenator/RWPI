@@ -161,12 +161,17 @@ pub struct LocalDateTime {
     pub day: u8,
     pub hour: u8,
     pub minute: u8,
+    pub second: u8,
 }
 
 impl LocalDateTime {
     /// "2026-12-10".
     pub fn date(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    pub fn with_seconds(&self) -> String {
+        format!("{self}:{:02}", self.second)
     }
 }
 
@@ -285,8 +290,10 @@ mod tests {
             day: 7,
             hour: 9,
             minute: 5,
+            second: 4,
         };
         assert_eq!(t.date(), "2026-03-07");
         assert_eq!(t.to_string(), "2026-03-07 09:05");
+        assert_eq!(t.with_seconds(), "2026-03-07 09:05:04");
     }
 }

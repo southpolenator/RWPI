@@ -1,7 +1,10 @@
 //! Individual processes from the same sample as the grouped Applications table.
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Div, EventEmitter};
-use rwpi_data::model::apps::AppKind;
+use rwpi_data::collectors::{icon::local_path, process_control::FileAction, system};
+use rwpi_data::model::app_cpu::AppsCpu;
+use rwpi_data::model::apps::{service_name, AppKind, Service};
+use rwpi_data::model::attribution::Attribution;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{
@@ -12,15 +15,127 @@ use super::{
 use crate::{
     components::{
         choice,
-        widgets::{heading, muted, panel},
+        widgets::{heading, kv, muted, panel},
     },
-    i18n as tr, theme,
+    i18n as tr,
+    provider::apps::Part,
+    theme,
 };
 
 pub struct GroupingChanged;
 impl EventEmitter<GroupingChanged> for ApplicationsView {}
 
+fn started(create_time: u64) -> Div {
+    let time = (create_time != 0)
+        .then(|| system::local_date_time(create_time))
+        .flatten()
+        .map_or_else(|| tr::unknown().to_string(), |t| t.with_seconds());
+    kv(tr::started(), time)
+}
+
+// Filters and collapsed branches can hide a running process, and a cached
+// page can predate it. Use the latest full list. In the same pass the memory
+// scan follows the CPU reading and can include processes started since.
+pub(super) fn has_ended(
+    id: ProcessId,
+    cpu: Option<&Part<AppsCpu>>,
+    memory: Option<&Part<Attribution>>,
+) -> bool {
+    if let Some(scan) = memory.filter(|scan| cpu.is_none_or(|c| c.seq <= scan.seq)) {
+        return !scan
+            .value
+            .processes
+            .iter()
+            .any(|p| ProcessIdentity::from(p).id() == id);
+    }
+    cpu.is_some_and(|c| {
+        !c.value
+            .processes
+            .iter()
+            .any(|p| p.exit.is_none() && ProcessIdentity::from(p).id() == id)
+    })
+}
+
+pub(super) fn ended_detail(id: ProcessId) -> Div {
+    panel()
+        .child(heading(format!("{} · PID {}", tr::exited(), id.pid)))
+        .child(started(id.create_time))
+}
+
+fn executable(path: Option<&str>) -> Div {
+    let section = div().flex().flex_col().gap_1().child(heading(tr::path()));
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return section.child(muted(tr::unknown()));
+    };
+    let link = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .text_sm()
+            .cursor_pointer()
+            .text_color(rgb(theme::accent()))
+            .hover(|d| d.underline())
+            .child(label)
+    };
+    // Keep wrapping hints out of the clipboard and shell arguments.
+    let copy = path.to_owned();
+    let actions = div()
+        .flex()
+        .flex_wrap()
+        .gap_3()
+        .when(tr::rtl(), |d| d.flex_row_reverse())
+        .child(
+            link("copy-process-path", tr::copy_path()).on_click(move |_, _, cx| {
+                super::actions::copy_path(&copy, cx);
+            }),
+        )
+        .when(local_path(path), |d| {
+            let path = path.to_owned();
+            d.child(
+                link("open-process-folder", tr::open_file_location()).on_click(
+                    move |_, window, cx| {
+                        super::actions::run_file_action(
+                            FileAction::OpenLocation,
+                            path.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                ),
+            )
+        });
+    section
+        .child(muted(super::wrappable_path(path)))
+        .child(actions)
+}
+
+fn hosted_services(services: Option<&[Service]>) -> Div {
+    match services {
+        None => kv(tr::services(), tr::unknown().into()),
+        Some([]) => kv(tr::services(), tr::none().into()),
+        Some(services) => div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(heading(tr::services()))
+            .children(services.iter().map(|s| {
+                let display = service_name(s);
+                muted(if display == s.name {
+                    s.name.clone()
+                } else {
+                    format!("{display} ({})", s.name)
+                })
+            })),
+    }
+}
+
 impl ProcessIdentity<'_> {
+    pub(super) fn matches_query(&self, query: &str) -> bool {
+        self.name.to_lowercase().contains(query)
+            || self
+                .path
+                .is_some_and(|path| path.to_lowercase().contains(query))
+    }
+
     pub(super) fn is_parent_of(&self, child: &ProcessIdentity) -> bool {
         child.parent_pid != 0
             && child.parent_pid != child.pid
@@ -60,7 +175,7 @@ pub(super) fn process_rows(
             let p = source.process(index);
             let matches = match pid {
                 Some(id) => p.pid == id,
-                None => matches_group || p.name.to_lowercase().contains(&query),
+                None => matches_group || p.matches_query(&query),
             };
             if !matches {
                 continue;
@@ -342,6 +457,9 @@ impl ApplicationsView {
                     .as_ref()
                     .map(|e| muted(super::exit_description(e))),
             )
+            .child(started(process.create_time))
+            .child(executable(process.path))
+            .child(hosted_services(process.services))
             .child(div().flex().flex_col().children(figures));
         if self.page == Page::Cpu && !self.since_clear() {
             let TableRow::Process { process: i, .. } = row else {
@@ -358,10 +476,13 @@ impl ApplicationsView {
                         .iter()
                         .map(|title| muted(title.clone())),
                 )
-                .when_some(process.command_line, |d, line| {
-                    d.child(heading(tr::command_lines()))
-                        .child(muted(super::wrappable_path(line)))
-                }),
+                .child(heading(tr::command_lines()))
+                .child(muted(
+                    process
+                        .command_line
+                        .filter(|line| !line.is_empty())
+                        .map_or_else(|| tr::unknown().to_string(), super::wrappable_path),
+                )),
         )
     }
 }
@@ -382,6 +503,49 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn missing_row_checks_the_latest_complete_sample_by_instance() {
+        use rwpi_data::model::attribution::ProcessAttribution;
+        let id = ProcessId {
+            pid: 42,
+            create_time: 10,
+        };
+        let mut cpu = Part {
+            seq: 2,
+            taken: std::time::Instant::now(),
+            value: AppsCpu {
+                processes: vec![process(42, 0, 10, Some(15)), process(42, 0, 20, None)],
+                ..Default::default()
+            }
+            .into(),
+        };
+        let mut scan = Part {
+            seq: 1,
+            taken: cpu.taken,
+            value: Attribution {
+                processes: vec![ProcessAttribution {
+                    pid: 42,
+                    create_time: 10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .into(),
+        };
+        assert!(!has_ended(id, None, None));
+        assert!(!has_ended(id, None, Some(&scan)));
+        assert!(has_ended(id, Some(&cpu), Some(&scan)));
+        std::sync::Arc::make_mut(&mut cpu.value).processes.remove(0);
+        assert!(has_ended(id, Some(&cpu), None));
+        let replacement = ProcessId {
+            create_time: 20,
+            ..id
+        };
+        assert!(!has_ended(replacement, Some(&cpu), Some(&scan)));
+        scan.seq = 2;
+        assert!(has_ended(replacement, Some(&cpu), Some(&scan)));
     }
 
     #[test]

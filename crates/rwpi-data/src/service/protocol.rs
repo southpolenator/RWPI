@@ -29,7 +29,7 @@ use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -280,7 +280,7 @@ mod tests {
             path: Some(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
             description: Some("Firefox".into()),
             windows_component: false,
-            services: Vec::new(),
+            services: Some(Vec::new()),
             has_window: true,
             window_titles: vec!["A page".into()],
             command_line: Some("firefox.exe -contentproc".into()),

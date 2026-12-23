@@ -416,6 +416,8 @@ struct ProcessIdentity<'a> {
     name: &'a str,
     role: Option<&'a str>,
     window_titles: &'a [String],
+    path: Option<&'a str>,
+    services: Option<&'a [Service]>,
     command_line: Option<&'a str>,
     /// Set when it has exited (and is still listed for a while).
     exit: Option<ExitInfo>,
@@ -430,6 +432,8 @@ impl<'a> From<&'a ProcessAttribution> for ProcessIdentity<'a> {
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
+            path: p.path.as_deref(),
+            services: p.services.as_deref(),
             command_line: p.command_line.as_deref(),
             exit: None,
         }
@@ -445,6 +449,8 @@ impl<'a> From<&'a ProcessCpu> for ProcessIdentity<'a> {
             name: &p.name,
             role: p.role.as_deref(),
             window_titles: &p.window_titles,
+            path: p.path.as_deref(),
+            services: p.services.as_deref(),
             command_line: p.command_line.as_deref(),
             exit: p.exit,
         }
@@ -598,17 +604,19 @@ impl Rows {
     }
 }
 
-/// Whether the name filter `query` (lower case) keeps application `app`: its
-/// name or one of its processes' image names contains it. An empty query
-/// keeps every application.
+/// Keep the whole group when any of its processes matches.
 fn matches_query(s: &impl TableSource, app: usize, query: &str) -> bool {
-    let has = |name: &str| name.to_lowercase().contains(query);
     let app = s.app(app);
-    query.is_empty() || has(app.name) || app.processes.iter().any(|&p| has(s.process(p).name))
+    query.is_empty()
+        || app.name.to_lowercase().contains(query)
+        || app
+            .processes
+            .iter()
+            .any(|&p| s.process(p).matches_query(query))
 }
 
 /// The applications of kind `filter` (all when `None`) whose name or
-/// processes' names contain `query` (case-insensitive), sorted by `sort`, each
+/// processes' names or paths contain `query` (case-insensitive), sorted by `sort`, each
 /// followed by its processes when its key is in `expanded`. In flat mode running
 /// processes come first, then exited ones (summed up in one row when there are
 /// more than `EXITED_ROWS`). Ties are ordered by name (applications) or PID
@@ -1049,7 +1057,7 @@ fn filter_hint(processes: bool) -> &'static str {
     if processes {
         tr::filter_processes()
     } else {
-        tr::filter_by_name()
+        tr::filter_applications()
     }
 }
 
@@ -2254,6 +2262,9 @@ impl Render for ApplicationsView {
             .flatten();
         let detail = if let Some(row @ TableRow::Process { .. }) = focus {
             self.process_detail(row, &columns, cx)
+        } else if let Some(Selection::Process(id)) = self.list.selected {
+            let data = self.data.read(cx);
+            processes::has_ended(id, data.cpu(), data.memory()).then(|| processes::ended_detail(id))
         } else {
             selected.and_then(|key| match (self.page, since_clear) {
                 (Page::Summary, false) => summary::detail(self, &key, cx),
@@ -3214,6 +3225,7 @@ mod tests {
     fn the_name_filter_keeps_applications_named_or_running_a_matching_process() {
         let mut a = attribution();
         a.processes[2].name = "Search.exe".into();
+        a.processes[1].path = Some(r"D:\Tools\x.exe".into());
         let source = memory::Source {
             a: &a,
             mode: SharedMode::Fair,
@@ -3240,7 +3252,39 @@ mod tests {
         // By a process's image name.
         assert_eq!(listed("search"), [TableRow::App(1)]);
         assert_eq!(listed("x.exe"), [TableRow::App(0)]);
+        assert_eq!(listed(r" tools\X "), [TableRow::App(0)]);
         assert!(listed("nothing").is_empty());
+    }
+
+    #[test]
+    fn path_search_only_matches_the_process_image_and_keeps_numeric_pids_exact() {
+        let mut data = attribution();
+        data.apps[0].path = Some(r"C:\Parent\x.exe".into());
+        data.processes[0].path = data.apps[0].path.clone();
+        data.processes[1].path = Some(r"D:\Tést tools\12\x.exe".into());
+        data.processes[2].command_line = Some(r"x.exe D:\Tést tools\private".into());
+        let source = memory::Source {
+            a: &data,
+            mode: SharedMode::Fair,
+        };
+        let list = |query| {
+            processes::process_rows(
+                &source,
+                &Accounts::new(),
+                None,
+                query,
+                Sort::by(Column::Pid),
+                RowOptions::default(),
+            )
+            .rows
+        };
+        assert_eq!(
+            list(r"  TÉST TOOLS\12  "),
+            [TableRow::Process { app: 0, process: 1 }]
+        );
+        assert_eq!(list("parent"), [TableRow::Process { app: 0, process: 0 }]);
+        assert_eq!(list("12"), [TableRow::Process { app: 1, process: 2 }]);
+        assert!(list("private").is_empty());
     }
 
     #[test]

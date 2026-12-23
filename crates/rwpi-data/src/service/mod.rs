@@ -138,7 +138,18 @@ mod tests {
                 classify_private: true,
             })
             .expect("scan");
-        assert!(attribution.processes.iter().any(|p| p.pid == me.pid));
+        let own = attribution
+            .processes
+            .iter()
+            .find(|p| p.pid == me.pid && p.create_time == me.create_time)
+            .expect("test process in the scan");
+        assert!(own.path.as_deref().is_some_and(|path| !path.is_empty()));
+        // The request supplied no identities. A scan must not independently
+        // disclose arguments, even when the service could read them.
+        assert!(attribution
+            .processes
+            .iter()
+            .all(|p| p.command_line.is_none()));
         // The kernel's memory, read in the service as it would be here.
         let start = std::time::Instant::now();
         let kernel = client.kernel_memory().expect("kernel memory");

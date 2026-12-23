@@ -114,10 +114,21 @@ has seen the fan running. Otherwise a zero reading stays hidden. See the
 ### Inspect individual processes
 
 Open **Apps** and choose **Processes** beside the resource tabs. This lists
-individual processes across applications. Search for an executable or application
-name, or enter a complete PID. Click a column to sort or a process to see its
-details, including the parent PID. On CPU, choose **Last refresh** to inspect
-its busiest threads.
+individual processes across applications. Search for an executable name,
+application name or part of an executable path. For example, type
+`\Tools\` to find helpers running from that folder. Each process matches
+its own path, even if its application runs from another folder. Enter a
+complete PID to find that number. In **Applications**, a matching process
+keeps its whole group visible.
+
+Click a process or an expanded child to see its parent PID, local start
+time, executable path and hosted Windows services. **Copy path** copies
+the original path. **Open file location** selects a local executable in
+File Explorer. **Unknown** marks unavailable information. **None** means
+the process hosts no services. Command lines follow the access rules in
+**Settings › Service**. If the selected process disappears after a refresh,
+the panel shows **Exited** even if Windows reuses its PID.
+On CPU, choose **Last refresh** to inspect its busiest threads.
 
 Click **History** at the top of a running process's or application's
 details to jump to the charts.
@@ -351,11 +362,11 @@ asks through Windows once for the whole selection, even when the monitoring
 service is installed. Windows may still deny access to protected processes.
 RWPI disables End task for itself, known critical processes and exited rows.
 
-Right-click an application or process and choose **Open file location** to
-select its executable in File Explorer, or **Properties** to see the file's
-Windows properties. Application rows use the main process chosen by **P**.
-An expanded child uses its own executable. Both commands are disabled when
-RWPI has no local path for that process.
+Right-click an application or process and choose **Copy path** to copy its
+executable path. **Open file location** selects the file in Explorer and
+**Properties** shows its Windows properties. Application rows use the main
+process chosen by **P**. An expanded child uses its own executable.
+Copy requires a known path. The other two actions require a local path.
 
 Right-click a process for **Go to Application** and **Go to parent process**.
 The parent action is available when the current sample or period includes the

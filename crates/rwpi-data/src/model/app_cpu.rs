@@ -254,6 +254,8 @@ pub struct ProcessCpu {
     /// What the process does in its application; see [`crate::model::roles`].
     pub role: Option<String>,
     pub window_titles: Vec<String>,
+    pub path: Option<String>,
+    pub services: Option<Vec<Service>>,
     pub command_line: Option<String>,
     pub usage: CpuUse,
     /// Threads that ran or switched, most processor time first; none once exited.
@@ -461,6 +463,8 @@ pub fn app_cpu(
             name: e.info.name.clone(),
             role: roles.next().flatten(),
             window_titles: Vec::new(),
+            path: e.info.path.clone(),
+            services: e.info.services.clone(),
             command_line: e.info.command_line.clone(),
             usage,
             threads: Vec::new(),
@@ -524,6 +528,8 @@ pub fn app_cpu(
             name: p.info.name.clone(),
             role,
             window_titles: p.info.window_titles.clone(),
+            path: p.info.path.clone(),
+            services: p.info.services.clone(),
             command_line: p.info.command_line.clone(),
             usage: CpuUse {
                 user: ticks(now.user_time, was.user_time),
@@ -748,6 +754,35 @@ mod tests {
         CpuReading {
             processes,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpu_and_period_keep_the_process_image_and_hosted_services() {
+        let mut host = process(10, 1, "host.exe", 0, 0);
+        host.info.path = Some(r"C:\Main\host.exe".into());
+        host.info.services = Some(vec![Service {
+            name: "worker".into(),
+            display_name: "Worker Service".into(),
+        }]);
+        let mut helper = process(11, 10, "helper.exe", 0, 0);
+        helper.info.path = Some(r"D:\Tools\helper.exe".into());
+        helper.info.services = Some(vec![]);
+        let current = reading(vec![host, helper]);
+        let cpu = app_cpu(&reading(vec![]), &current, &[], Duration::from_secs(1), 1);
+        let period = crate::model::cpu_period::CpuPeriod::of(&cpu, 0);
+        for p in &cpu.processes {
+            let expected = &current
+                .processes
+                .iter()
+                .find(|r| r.info.pid == p.pid)
+                .unwrap()
+                .info;
+            assert_eq!(p.path, expected.path);
+            assert_eq!(p.services, expected.services);
+            let total = period.processes.iter().find(|t| t.pid == p.pid).unwrap();
+            assert_eq!(total.path, expected.path);
+            assert_eq!(total.services, expected.services);
         }
     }
 

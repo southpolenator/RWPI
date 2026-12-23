@@ -328,6 +328,7 @@ mod imp {
             day: local.wDay as u8,
             hour: local.wHour as u8,
             minute: local.wMinute as u8,
+            second: local.wSecond as u8,
         })
     }
 }

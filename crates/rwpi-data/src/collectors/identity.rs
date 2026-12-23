@@ -138,14 +138,14 @@ mod imp {
             let mut services = match self.services() {
                 Ok(services) => {
                     self.services_failing = false;
-                    services
+                    Some(services)
                 }
                 Err(e) => {
                     if !self.services_failing {
                         tracing::warn!("cannot list services: {e:#}");
                         self.services_failing = true;
                     }
-                    HashMap::new()
+                    None
                 }
             };
             let mut windows = top_level_windows();
@@ -192,7 +192,9 @@ mod imp {
                     path,
                     description,
                     windows_component,
-                    services: services.remove(&pid).unwrap_or_default(),
+                    services: services
+                        .as_mut()
+                        .map(|s| s.remove(&pid).unwrap_or_default()),
                     has_window,
                     window_titles,
                     command_line,
@@ -755,7 +757,7 @@ mod imp {
             // Some svchost instance hosts the RPC service on every system.
             assert!(infos
                 .iter()
-                .flat_map(|p| &p.services)
+                .flat_map(ProcessInfo::hosted_services)
                 .any(|s| s.name.eq_ignore_ascii_case("RpcSs")));
         }
     }

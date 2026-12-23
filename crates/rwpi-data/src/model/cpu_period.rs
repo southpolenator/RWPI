@@ -76,6 +76,8 @@ pub struct ProcessTotals {
     pub name: String,
     pub role: Option<String>,
     pub window_titles: Vec<String>,
+    pub path: Option<String>,
+    pub services: Option<Vec<Service>>,
     pub command_line: Option<String>,
     /// Key of its application in the latest sample it was in.
     pub app: String,
@@ -153,6 +155,8 @@ impl CpuPeriod {
                     name: p.name.clone(),
                     role: p.role.clone(),
                     window_titles: p.window_titles.clone(),
+                    path: p.path.clone(),
+                    services: p.services.clone(),
                     command_line: p.command_line.clone(),
                     app: app.key.clone(),
                     totals: used,

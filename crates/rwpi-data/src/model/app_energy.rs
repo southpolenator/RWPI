@@ -243,7 +243,7 @@ fn narrow_to_service(
     let runs = |i: &usize| {
         processes[*i]
             .info
-            .services
+            .hosted_services()
             .iter()
             .any(|s| s.name.eq_ignore_ascii_case(tag))
     };
@@ -394,10 +394,10 @@ mod tests {
     #[test]
     fn records_go_to_the_processes_they_name_shared_by_processor_time() {
         let mut bth = info(10, "svchost.exe", Some(r"C:\Windows\System32\svchost.exe"));
-        bth.services = vec![Service {
+        bth.services = Some(vec![Service {
             name: "bthserv".into(),
             display_name: "Bluetooth Support Service".into(),
-        }];
+        }]);
         let mut rpc = info(11, "svchost.exe", Some(r"C:\Windows\System32\svchost.exe"));
         rpc.command_line = Some(r"C:\Windows\system32\svchost.exe -k RPCSS -p".into());
         let code = [

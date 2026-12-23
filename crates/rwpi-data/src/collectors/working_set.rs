@@ -284,11 +284,7 @@ mod imp {
                 .identity
                 .identify(&entries, None)
                 .into_iter()
-                .map(|own| {
-                    by_id
-                        .get(&ProcessId::of(&own))
-                        .map_or(own, |&info| info.clone())
-                })
+                .map(|own| scan_identity(own, &by_id))
                 .collect();
             let apps = AppMap::of(known);
             let scan = self.scan_listed(start, &entries, infos, &apps)?;
@@ -1131,9 +1127,43 @@ mod imp {
         adjusted.is_ok() && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
     }
 
+    fn scan_identity(
+        mut own: ProcessInfo,
+        known: &HashMap<ProcessId, &ProcessInfo>,
+    ) -> ProcessInfo {
+        if let Some(&info) = known.get(&ProcessId::of(&own)) {
+            return info.clone();
+        }
+        // A process can start between the client's sample and the service's
+        // scan. Only the CommandLines request may grant access to its arguments.
+        own.command_line = None;
+        own
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn scan_only_returns_command_lines_supplied_for_the_same_instance() {
+            let known = ProcessInfo {
+                pid: 42,
+                create_time: 10,
+                command_line: Some("client".into()),
+                ..Default::default()
+            };
+            let by_id = HashMap::from([(ProcessId::of(&known), &known)]);
+            let mut own = ProcessInfo {
+                command_line: Some("private".into()),
+                path: Some(r"C:\Tools\helper.exe".into()),
+                ..known.clone()
+            };
+            assert_eq!(scan_identity(own.clone(), &by_id), known);
+            own.create_time += 1;
+            let late = scan_identity(own.clone(), &by_id);
+            assert_eq!(late.command_line, None);
+            assert_eq!(late.path, own.path);
+        }
 
         #[test]
         fn classifies_pages() {

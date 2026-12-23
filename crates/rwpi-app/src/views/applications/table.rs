@@ -369,7 +369,8 @@ impl TableDelegate for AppsTable {
             return menu;
         };
         self.menu_focus = Some(menu.focus_handle(cx));
-        let path = target.executable_path(&view.process_icons);
+        let path = target.path.as_deref();
+        let copy_path = actions::copy_path_item(path);
         let location = actions::file_item(FileAction::OpenLocation, path);
         let properties = actions::file_item(FileAction::Properties, path);
         let end_view = self.view.clone();
@@ -382,6 +383,7 @@ impl TableDelegate for AppsTable {
                 let _ = end_view.update(cx, |v, cx| v.confirm_end(target.clone(), window, cx));
             }))
             .separator()
+            .item(copy_path)
             .item(location)
             .item(properties);
         let Some((key, parent)) = view.process_targets(row_ix) else {
