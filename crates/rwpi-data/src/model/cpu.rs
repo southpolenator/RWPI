@@ -59,6 +59,8 @@ impl CacheKind {
 pub struct Cache {
     pub level: u8,
     pub kind: CacheKind,
+    /// Bytes per cache line, or zero if Windows did not report it.
+    pub line_size: u16,
     pub size: u64,
     pub logical: Vec<ProcessorId>,
 }
@@ -211,6 +213,25 @@ impl CpuInfo {
                 }
             })
             .collect()
+    }
+
+    /// Misses are summed across processors. Only convert them to bytes when
+    /// every processor's outermost data or unified cache has the same line size.
+    pub fn last_level_line_size(&self) -> Option<u16> {
+        let mut sizes = self.cores.iter().flat_map(|core| &core.logical).map(|id| {
+            self.caches
+                .iter()
+                .filter(|cache| {
+                    matches!(cache.kind, CacheKind::Data | CacheKind::Unified)
+                        && cache.level > 0
+                        && cache.logical.contains(id)
+                })
+                .max_by_key(|cache| cache.level)
+                .map(|cache| cache.line_size)
+        });
+        let bytes = sizes.next()??;
+        (bytes >= 8 && bytes.is_power_of_two() && sizes.all(|size| size == Some(bytes)))
+            .then_some(bytes)
     }
 
     /// Caches grouped by level and kind, L1 first, instruction before data.
@@ -507,9 +528,30 @@ mod tests {
         Cache {
             level,
             kind,
+            line_size: 64,
             size,
             logical: ids(logical),
         }
+    }
+
+    #[test]
+    fn line_size_uses_the_last_data_cache_of_each_processor() {
+        assert_eq!(CpuInfo::default().last_level_line_size(), None);
+        let mut info = hybrid();
+        info.caches[0].line_size = 32;
+        let last = info.caches.last_mut().unwrap();
+        last.line_size = 128;
+        assert_eq!(info.last_level_line_size(), Some(128));
+        info.caches.last_mut().unwrap().logical = ids(&[0, 1]);
+        assert_eq!(info.last_level_line_size(), None);
+        info.caches.pop();
+        assert_eq!(info.last_level_line_size(), Some(64));
+        for invalid in [0, 3, 96] {
+            info.caches.last_mut().unwrap().line_size = invalid;
+            assert_eq!(info.last_level_line_size(), None);
+        }
+        info.caches.clear();
+        assert_eq!(info.last_level_line_size(), None);
     }
 
     /// 2 P-cores with two threads each and 4 E-cores; an L2 per P-core and one

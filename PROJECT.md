@@ -469,20 +469,39 @@ catalog. Check long headings, tooltips and controls in the app too.
   Switching lists swaps their filters, input, cursor and detail selection.
   Applications can show details for an application key or an expanded process
   instance (PID plus creation time). Both lists use the same process panel.
-  `applications/sorting.rs` remembers the chosen column and direction for each
-  of the eight pages in each list. Closing the window or restarting elevated
-  saves changed choices in `%APPDATA%\RWPI\sorts.txt`. The file uses page
-  and column identifiers independent of language and column positions.
-  Both periods share the page's choice. Unavailable metrics temporarily use
-  the page default. Hidden Type and User columns temporarily use name order.
-  Widths and column order use the same file with separate `.live` and
-  `.period` entries per list and page. Each entry lists column keys in
-  display order with optional widths in logical pixels, e.g.
-  `Name Kind Cpu:96 Processes User`. Hidden columns retain their settings.
-  The header context menu resets widths and order by clearing just that
-  layout, preserving the page's shared sort. `applications/layout.rs` applies
-  the saved order within the frozen and scrolling sections, retaining each
-  column's original cell index for all rows including totals.
+  `applications/tables.rs` manages the shared tab strip and the column
+  picker in the details pane. The title, close button and search field stay
+  above a separate scroll area for the filters and checkboxes.
+  A built-in table can be hidden and restored
+  from +. A custom table starts blank or copies another table. Duplicates
+  retain the original resource page's details and defaults.
+  In `applications/sorting.rs`, `SavedTables::update` saves each completed
+  edit to `%APPDATA%\RWPI\sorts.txt`. It writes and syncs a temporary file
+  in the same directory before replacing the previous snapshot. Failed
+  writes stay pending for retry on the next edit, close or elevated restart.
+  A window with no pending changes skips the write. Stable IDs identify presets and
+  custom tables independently of tab position, display name and language.
+  `tabs` includes hidden presets with a minus prefix. Each list and table
+  has one sort shared across periods. Each table has a shared `Visibility`
+  per period for Applications and Processes. The distinct keys `Processes`
+  and `Pid` apply only in their respective lists. Widths remain per list
+  and period. The `.live` and `.period` entries still store widths in
+  logical pixels and explicit visibility choices, for example `Cpu:96 +Cpu
+  -User`. Loading merges overrides from both lists, showing a column when
+  explicit choices conflict. Saving writes the common choices to both
+  entries for compatibility. Resetting widths affects only the current layout.
+  `column_order` applies to every list, period and table, including hidden
+  fields. Earlier per-page orders are merged on load. Earlier tabs take
+  precedence for conflicting positions, then Applications and live layouts
+  within each tab. `applications/layout.rs` keeps frozen and scrolling columns
+  separate and preserves cell indices for rows and totals.
+  `applications/mixed.rs` combines the base page's demands with those of
+  the selected columns. It reuses the resource pages' formatters and
+  comparisons. Mixed tables use the CPU process list and join independent
+  memory and power samples by application key and process instance. Missing
+  matches display a dash. The same mapping applies to filtered totals.
+  Δ RAM measures the change in fairly attributed bytes per second between
+  accessible scans and displays decimal MB/s.
   A child's double chevron or P jumps to that instance in Processes. A jump to
   a process or its owner reveals the row and clears filters if it was hidden.
   `applications/processes.rs` sorts the page's processes across groups,
@@ -524,7 +543,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   keep their individual rows in both tree modes.
   In both lists the sortable Type column follows the name by default. Settings ›
   Applications › Table › Type column (`applications_type_column = on` by
-  default) controls both lists. When hidden, a Type sort displays rows in
+  default) sets the default for both lists. When hidden, a Type sort displays rows in
   name order while preserving the user's sort choice. Sorting by type
   keeps children under their application in PID order. Expanded
   children and grouped exits are indented one icon width in the name column.
@@ -1987,14 +2006,14 @@ mapping it):
   every attached process. Logging is set up with `log_internal_errors(false)`,
   because tracing-subscriber reports a failed write with `eprintln!`, which panics
   on a broken stderr (the pipe, once the old instance has ended).
-- Memory scans run only while Applications › Summary or Memory is visible
-  (the view demands `AppPart::Memory` only then), on the schedule from Settings (see "Refresh and
-  battery").
+- Summary, Memory and tables that include memory metrics demand
+  `AppPart::Memory` while visible, on the schedule from Settings
+  (see "Refresh and battery").
 
 #### Memory since Clear
 
 The UI worker updates `provider::apps::MemoryPeriod` from each completed
-Memory or Summary scan after adding device memory. Both period choices use
+memory scan after adding device memory. Both period choices use
 the same demand and schedule. Clear starts a new period and immediately
 scans if Memory is demanded, including on manual refresh. Otherwise the
 next demand obtains a fresh baseline. No scans run just to maintain peaks.
@@ -2015,11 +2034,12 @@ The footer reports the period and actual counter coverage.
 
 #### Cache misses on Applications and Processes
 
-Settings › Applications › Table › LLC misses/s is off by default. While
-Memory is visible, the option holds a separate `AppPart::Cache` demand.
-Changing it wakes the worker even on manual refresh. Leaving Memory, hiding
-the view or disabling the option releases the subscription. Summary and
-the background trace setting never request it.
+Settings › Applications › Table › LLC misses/s is off by default. The visible
+table holds an `AppPart::Cache` demand only when the option is enabled,
+either LLC misses or estimated memory traffic is selected and the provider
+has the required privileges. Changing the demand wakes the worker even on
+manual refresh. Hiding both columns or the view releases the subscription.
+Background tracing alone never requests it.
 
 The UI or service opens one `LLCMisses` counter through `Trace::Cache`.
 Protocol 16 introduced the subscription status and startup diagnostics,
@@ -2031,6 +2051,17 @@ Queued events can arrive after a refresh. If the earliest observed switch
 predates the scanned process, the PID may have been recycled and the rate
 is discarded. Missing observations show a dash. Application and filtered
 totals sum observed rates once per process, including measured zeros.
+
+The optional `MemoryTraffic` column uses these same samples. The CPU
+collector retains `CACHE_RELATIONSHIP.LineSize` from
+`GetLogicalProcessorInformationEx`. `CpuInfo::last_level_line_size` selects
+the highest data or unified cache for each logical processor. Missing,
+invalid or conflicting sizes give a dash. A common line size in bytes
+multiplied by misses/s and divided by 1,000,000 gives decimal MB/s.
+Since clear applies the same conversion to accumulated misses for MB.
+Both columns sort on the unrounded miss count or rate. No extra trace or
+service protocol change is needed. See the cache-miss experiment below for
+how core type and workload affect the estimate.
 
 Since clear accumulates raw counts before rounding rates. Starting the
 cache subscription again on Clear sets a fresh timestamp boundary in

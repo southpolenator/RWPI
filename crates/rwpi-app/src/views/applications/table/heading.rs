@@ -98,16 +98,22 @@ impl RenderOnce for Heading {
                     return menu;
                 };
                 let current = entity.read(cx);
-                let (processes, page, period) =
-                    (current.processes, current.page, current.since_clear());
+                let (processes, page, period) = (
+                    current.processes,
+                    current.preferences.active,
+                    current.since_clear(),
+                );
                 let layout = current.preferences.layout(processes, page, period);
                 let view = view.clone();
                 menu.item(
                     PopupMenuItem::new(tr::reset_column_layout())
-                        .disabled(*layout == Default::default())
+                        .disabled(!layout.has_widths())
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |view, cx| {
-                                view.preferences.reset_layout(processes, page, period);
+                                if view.preferences.find(page).is_some() {
+                                    view.preferences
+                                        .update(|p| p.reset_layout(processes, page, period));
+                                }
                                 cx.notify();
                             });
                         }),
@@ -216,6 +222,7 @@ impl TableCol {
             Some(Handles) => (tr::handles_tip(), normal),
             Some(Freed) => (tr::ram_freed_if_closed(), "RAM"),
             Some(Commit) => (normal, tr::commit()),
+            Some(MemoryTraffic) => (normal, if period { "≈ MB" } else { "≈ MB/s" }),
             Some(Shared) => (normal, tr::shared()),
             Some(Cpu) => (normal, "CPU"),
             Some(Kernel) => (normal, tr::kernel()),
@@ -296,16 +303,18 @@ impl TableCol {
             Some(Name) => assets::APPLICATIONS_ICON,
             Some(Pid) => assets::PID_ICON,
             Some(Processes) => assets::PROCESSES_ICON,
-            Some(Freed | Private | Shared | Total | Commit | DeviceMemory) => assets::MEMORY_ICON,
+            Some(Freed | Private | Shared | Total | Commit | RamChange | DeviceMemory) => {
+                assets::MEMORY_ICON
+            }
             Some(Cpu | CpuTime | Kernel | PowerCpu) => assets::CPU_ICON,
             Some(Threads) => assets::THREADS_ICON,
             Some(Handles) => assets::HANDLES_ICON,
             Some(Switches) => assets::SWITCHES_ICON,
-            Some(Faults) => assets::FAULTS_ICON,
+            Some(Faults | HardFaults) => assets::FAULTS_ICON,
             Some(Io) => assets::IO_ICON,
             Some(Started) => assets::STARTED_ICON,
             Some(Exited) => assets::EXITED_ICON,
-            Some(CacheMisses) => assets::CACHE_MISSES_ICON,
+            Some(CacheMisses | MemoryTraffic) => assets::CACHE_MISSES_ICON,
             Some(
                 Network | Received | Sent | LoopbackReceived | LoopbackSent | Average | Connections
                 | Listening | Udp | PowerNetwork,
@@ -317,7 +326,7 @@ impl TableCol {
                 Gpu | GpuEngine | GpuTime | GpuDedicated | GpuShared | GpuMemory | GpuAllocated
                 | GpuPinned | GpuVramOnly | PowerGpu,
             ) => assets::GPU_ICON,
-            Some(Npu | NpuTime | PowerNpu) => assets::NPU_ICON,
+            Some(Npu | NpuMemory | NpuTime | PowerNpu) => assets::NPU_ICON,
             Some(PowerDisplay) => assets::DISPLAY_ICON,
             Some(Power | PowerOther) => assets::POWER_ICON,
             None => assets::BARS_ICON,

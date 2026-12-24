@@ -302,7 +302,7 @@ pub(super) fn row(
     Some(match row {
         TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
-            let (row, ids) = view.totals_row(&cpu.apps);
+            let (row, ids) = view.totals_for(&cpu.apps, view.filtered_for(super::Page::Power));
             cells(row, view, power_of(cpu, energy, &ids), 8.)
         }
         TableRow::App(app) => {

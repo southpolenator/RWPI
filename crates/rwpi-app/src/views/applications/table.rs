@@ -81,7 +81,7 @@ enum Identity {
 
 pub(super) struct RowCells {
     identity: Identity,
-    figures: Vec<Figure>,
+    pub(super) figures: Vec<Figure>,
     dim: bool,
 }
 
@@ -331,8 +331,9 @@ impl TableDelegate for AppsTable {
             cx.defer_in(window, move |table, _, cx| {
                 let delegate = table.delegate();
                 let _ = delegate.view.update(cx, |view, cx| {
-                    view.edit_layout()
-                        .set_width(&delegate.columns, key, f32::from(width));
+                    view.edit_layout(|layout| {
+                        layout.set_width(&delegate.columns, key, f32::from(width))
+                    });
                     cx.notify();
                 });
             });

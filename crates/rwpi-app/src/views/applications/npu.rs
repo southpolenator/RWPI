@@ -43,7 +43,7 @@ pub(super) fn npu_of(cpu: &AppsCpu, npu: &AppsNpu, processes: &[usize]) -> NpuPr
 
 fn compare(a: NpuProcess, b: NpuProcess, column: Column) -> Ordering {
     match column {
-        Column::DeviceMemory => a.memory.cmp(&b.memory),
+        Column::NpuMemory => a.memory.cmp(&b.memory),
         _ => a.busy.cmp(&b.busy).then(a.memory.cmp(&b.memory)),
     }
 }
@@ -108,7 +108,7 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     vec![
         col(Column::Processes, tr::proc(), super::COL_PROCESSES),
         col(Column::Npu, "NPU", COL_NPU).tip(tr::npu_tip()),
-        col(Column::DeviceMemory, tr::npu_memory(), COL_MEMORY).tip(tr::npu_memory_tip()),
+        col(Column::NpuMemory, tr::npu_memory(), COL_MEMORY).tip(tr::npu_memory_tip()),
     ]
 }
 

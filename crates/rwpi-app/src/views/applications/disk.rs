@@ -156,10 +156,10 @@ pub(super) fn rows(view: &ApplicationsView) -> Option<Rows> {
     Some(view.table_rows(&Source::new(cpu, view.disk.as_deref())))
 }
 
-pub(super) fn columns(view: &ApplicationsView) -> Vec<ColumnSpec> {
+pub(super) fn columns(physical: bool) -> Vec<ColumnSpec> {
     use super::col;
     let mut columns = vec![col(Column::Processes, tr::proc(), super::COL_PROCESSES)];
-    if view.disk.is_some() {
+    if physical {
         columns.extend([
             col(Column::Disk, tr::disk(), COL_RATE).tip(tr::disk_tip()),
             col(Column::DiskRead, tr::disk_read(), COL_RATE),

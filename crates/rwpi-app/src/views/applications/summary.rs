@@ -756,7 +756,11 @@ fn page_link(page: Page, cx: &mut Context<ApplicationsView>) -> impl IntoElement
         .text_color(gpui::rgb(theme::accent()))
         .cursor_pointer()
         .hover(|s| s.underline())
-        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ShowPage(page))))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.preferences
+                .update(|p| p.activate(super::sorting::Id::Builtin(page)));
+            cx.emit(ShowPage(page))
+        }))
         .child(tr::details())
 }
 

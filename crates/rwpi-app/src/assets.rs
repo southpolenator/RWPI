@@ -40,6 +40,7 @@ icons! {
     CHEVRON_DOWN_ICON => "icons/chevron-down.svg",
     REFRESH_ICON => "icons/refresh.svg",
     CLOSE_ICON => "icons/close.svg",
+    COLUMNS_ICON => "icons/columns.svg",
     // Table column tooltips.
     USER_ICON => "icons/columns/user.svg",
     PID_ICON => "icons/columns/pid.svg",

@@ -73,14 +73,15 @@ impl<'a> From<&'a ProcessTotals> for ProcessIdentity<'a> {
     }
 }
 
-struct Source<'a> {
-    period: &'a CpuPeriod,
+pub(super) struct Source<'a> {
+    pub(super) period: &'a CpuPeriod,
 }
 
 fn compare(a: &CpuTotals, b: &CpuTotals, column: Column) -> Ordering {
     match column {
         Column::Kernel => a.kernel.total_cmp(&b.kernel),
         Column::Switches => a.context_switches.total_cmp(&b.context_switches),
+        Column::HardFaults => a.hard_faults.total_cmp(&b.hard_faults),
         Column::Faults => a.page_faults.total_cmp(&b.page_faults),
         Column::Io => a.io().total_cmp(&b.io()),
         _ => a.time().total_cmp(&b.time()),
@@ -140,6 +141,7 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
         col(Column::CpuTime, tr::cpu_time(), COL_TIME),
         col(Column::Switches, tr::switches(), COL_COUNT),
         col(Column::Faults, tr::faults(), COL_COUNT),
+        col(Column::HardFaults, tr::hard_faults(), 112.),
         col(Column::Io, "I/O", COL_COUNT),
         col(Column::Started, tr::started(), COL_SMALL).tip(tr::started_tip()),
         col(Column::Exited, tr::exited(), COL_SMALL).tip(tr::exited_tip()),
@@ -279,6 +281,7 @@ fn cells(
         .child(cell(format_seconds(t.time())))
         .child(cell(count(t.context_switches)))
         .child(cell(count(t.page_faults)))
+        .child(cell(count(t.hard_faults)))
         .child(cell(count(t.io())))
         .child(cell(started))
         .child(cell(exited))

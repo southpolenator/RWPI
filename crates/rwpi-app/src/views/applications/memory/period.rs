@@ -35,7 +35,7 @@ impl<'a> Source<'a> {
             Column::Shared => p.shared?.get(self.mode),
             Column::Commit => p.commit,
             Column::DeviceMemory => p.device,
-            Column::CacheMisses => return p.misses,
+            Column::CacheMisses | Column::MemoryTraffic => return p.misses,
             _ => p.usage(self.mode).total(self.mode),
         })
     }
@@ -174,7 +174,11 @@ pub(in crate::views::applications) fn row(
         TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
             let filtered = view.list.filter.is_some() || !view.list.query.trim().is_empty();
-            let t = source.totals(view.filtered_rows(), view.processes, filtered);
+            let t = source.totals(
+                view.filtered_for(super::super::Page::Memory),
+                view.processes,
+                filtered,
+            );
             (
                 view.totals_header(t.count, t.processes),
                 t.peaks,
@@ -228,7 +232,9 @@ pub(in crate::views::applications) fn row(
                 r.child(value(Column::DeviceMemory))
             })
             .child(value(Column::Commit))
-            .when(view.show_cache_misses, |r| r.child(miss_cell(misses)))
+            .when(view.show_cache_misses, |r| {
+                cache_cells(r, misses, view.cache_line_size)
+            })
             .child(bar_cell(bar, px(if process { 6. } else { 8. }))),
     )
 }
@@ -282,11 +288,8 @@ pub(in crate::views::applications) fn detail(
                 d.child(kv(label, format_bytes(p.device)))
             })
             .child(kv(tr::private_commit(), format_bytes(p.commit)))
-            .when(view.show_cache_misses, |d| {
-                d.child(kv(
-                    tr::cache_total(),
-                    p.misses.map(format_count).unwrap_or_else(|| "–".into()),
-                ))
+            .when(view.cache_column_visible(), |d| {
+                cache_details(d, view, p.misses)
             })
             .child(heading(tr::by_sharing()))
             .child(segments_detail(
@@ -354,6 +357,10 @@ mod tests {
         assert_eq!(source.compare_apps(0, 1, Column::Freed), Ordering::Less);
         assert_eq!(
             source.compare_processes(0, 1, Column::CacheMisses),
+            Ordering::Greater
+        );
+        assert_eq!(
+            source.compare_processes(0, 1, Column::MemoryTraffic),
             Ordering::Greater
         );
         let rows = [

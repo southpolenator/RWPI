@@ -19,6 +19,7 @@ mod history;
 mod keyboard;
 mod layout;
 mod memory;
+mod mixed;
 mod network;
 mod network_period;
 mod notes;
@@ -26,6 +27,7 @@ mod npu;
 mod npu_period;
 mod period;
 mod processes;
+mod tables;
 pub use processes::GroupingChanged;
 mod sorting;
 mod summary;
@@ -169,15 +171,19 @@ impl Page {
         }
     }
 
-    /// The pages this machine has: GPU and NPU only with the hardware.
+    fn available(self, present: Present) -> bool {
+        match self {
+            Page::Gpu => present.gpu,
+            Page::Npu => present.npu,
+            _ => true,
+        }
+    }
+
+    #[cfg(test)]
     fn shown(present: Present) -> Vec<Page> {
         Page::ALL
             .into_iter()
-            .filter(|page| match page {
-                Page::Gpu => present.gpu,
-                Page::Npu => present.npu,
-                _ => true,
-            })
+            .filter(|p| p.available(present))
             .collect()
     }
 }
@@ -256,6 +262,9 @@ sortable_columns! {
     Handles,
     Switches,
     Faults,
+    HardFaults,
+    RamChange,
+    NpuMemory,
     Io,
     CpuTime,
     Started,
@@ -304,6 +313,7 @@ sortable_columns! {
     /// GPU and NPU memory held in RAM (the Memory and NPU pages).
     DeviceMemory,
     CacheMisses,
+    MemoryTraffic,
     /// NPU running time over a period.
     NpuTime,
     /// Components of Windows' energy estimate (W or Wh).
@@ -370,6 +380,7 @@ impl Sort {
 }
 
 /// A numeric column of a page's table.
+#[derive(Clone, Copy)]
 struct ColumnSpec {
     column: Column,
     label: &'static str,
@@ -994,6 +1005,7 @@ pub struct ApplicationsView {
     show_ancestors: bool,
     ancestry: Arc<Ancestry>,
     show_cache_misses: bool,
+    cache_line_size: Option<u16>,
     cache_demand: Option<Demand>,
     accounts: Arc<Accounts>,
     process_icons: Arc<ProcessIcons>,
@@ -1005,7 +1017,10 @@ pub struct ApplicationsView {
     reveal: bool,
     list: ListState,
     other_list: ListState,
-    preferences: sorting::TablePreferences,
+    preferences: sorting::SavedTables,
+    picker: tables::Picker,
+    plan: mixed::Plan,
+    ram_change: mixed::RamChange,
     /// The order in use with the current set of columns.
     active_sort: Sort,
     mode: SharedMode,
@@ -1062,7 +1077,7 @@ fn filter_hint(processes: bool) -> &'static str {
 }
 
 impl ApplicationsView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cache_line_size: Option<u16>, cx: &mut Context<Self>) -> Self {
         let power = power::power_source();
         let schedule = cx.global::<Settings>().applications_schedule(power);
         let present = Present::of(cx);
@@ -1089,11 +1104,11 @@ impl ApplicationsView {
             let columns = table.read(cx).delegate().columns();
             match event {
                 TableEvent::ColumnWidthsChanged(widths) => {
-                    view.edit_layout().resize(columns, widths)
+                    view.edit_layout(|layout| layout.resize(columns, widths))
                 }
-                TableEvent::MoveColumn(from, to) => {
-                    view.edit_layout().move_column(columns, *from, *to)
-                }
+                TableEvent::MoveColumn(from, to) => view
+                    .preferences
+                    .update(|p| p.move_column(columns, *from, *to)),
                 _ => return,
             }
             cx.notify();
@@ -1177,6 +1192,7 @@ impl ApplicationsView {
             show_user: cx.global::<Settings>().user_column.is_on(),
             show_ancestors: cx.global::<Settings>().exited_ancestors.is_on(),
             ancestry: Default::default(),
+            cache_line_size,
             show_cache_misses: cx.global::<Settings>().cache_misses.is_on(),
             cache_demand: None,
             accounts: Default::default(),
@@ -1188,7 +1204,10 @@ impl ApplicationsView {
             reveal: false,
             list,
             other_list,
-            preferences: sorting::TablePreferences::load(),
+            preferences: sorting::SavedTables::load(),
+            picker: tables::Picker::new(window, cx),
+            plan: Default::default(),
+            ram_change: Default::default(),
             active_sort: Sort::by(Column::Freed),
             mode: SharedMode::Fair,
             breakdown: Breakdown::Sharing,
@@ -1222,6 +1241,7 @@ impl ApplicationsView {
     }
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.language_changed(window, cx);
         self.gpu_engines = gpu_engines(&DataProvider::global(cx).gpu.read(cx).gpus());
         for (list, processes) in [
             (&self.list, self.processes),
@@ -1296,6 +1316,8 @@ impl ApplicationsView {
             self.network = Some(part.value.clone());
         }
         if let Some(part) = data.memory().filter(|p| p.seq > seen) {
+            self.ram_change
+                .sample(part.taken, self.memory.as_ref(), &part.value);
             self.memory = Some(MemoryData::new(part.value.clone()));
             self.memory_period = data.memory_period.clone();
         }
@@ -1319,10 +1341,14 @@ impl ApplicationsView {
 
     /// Shows `page`, or with `None` hides the view.
     pub fn show(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
-        self.focus_table = page.is_some();
+        self.focus_table = page.is_some() && !self.picker.open;
         self.shown = page;
         match page {
-            Some(page) => self.page = page,
+            Some(page) => {
+                self.preferences.update(|p| p.resolve(self.present, page));
+                self.page = self.preferences.current().page();
+                self.shown = Some(self.page);
+            }
             // Its demands go, and with them perhaps the reading that would end it.
             None => {
                 self.refreshing = false;
@@ -1333,14 +1359,24 @@ impl ApplicationsView {
         cx.notify();
     }
 
+    fn cache_column_visible(&self) -> bool {
+        self.show_cache_misses
+            && self
+                .visibility()
+                .uses_cache(self.preferences.current().base == Some(Page::Memory))
+    }
+
     /// Demands only what the shown page needs: the memory scan is expensive, and
     /// any periodic wake-up costs battery. The provider refreshes at once what is
     /// missing or older than the refresh interval; nothing is demanded while the
     /// view is hidden.
     fn update_demands(&mut self, cx: &App) {
         let data = self.data.read(cx);
-        let parts = needs(self.shown, self.period, self.elevated, self.present);
-        let cache = self.shown == Some(Page::Memory) && self.show_cache_misses && self.elevated;
+        let parts = self.required_parts();
+        if !parts.memory {
+            self.ram_change = Default::default()
+        }
+        let cache = parts.memory && self.cache_column_visible() && self.elevated;
         if cache != self.cache_demand.is_some() {
             self.cache_demand = cache.then(|| data.demand(AppPart::Cache, Schedule::Manual));
             // A manual refresh schedule may otherwise leave the profiler running
@@ -1400,9 +1436,10 @@ impl ApplicationsView {
     /// Activating a row toggles its details in the current list.
     fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
         self.list.cursor = Some(selection.clone());
-        if self.list.selected.as_ref() == Some(&selection) {
+        if !self.picker.open && self.list.selected.as_ref() == Some(&selection) {
             self.unselect(cx);
         } else {
+            self.picker.open = false;
             self.list.selected = Some(selection);
             self.detail_scroll = Default::default();
             cx.notify();
@@ -1432,6 +1469,7 @@ impl ApplicationsView {
 
     /// Close the detail panel for the active list.
     fn unselect(&mut self, cx: &mut Context<Self>) {
+        self.picker.open = false;
         self.list.selected = None;
         self.inspect(None, cx);
         cx.notify();
@@ -1448,10 +1486,8 @@ impl ApplicationsView {
         self.network.as_ref().is_some_and(|n| n.traffic)
     }
 
-    pub(crate) fn save_table_preferences(&self) {
-        if let Err(error) = self.preferences.save() {
-            tracing::warn!("cannot save application table preferences: {error:#}");
-        }
+    pub(crate) fn retry_table_save(&mut self) {
+        self.preferences.save();
     }
 
     /// Explains unreadable processes and what would make them readable; when not
@@ -1670,14 +1706,11 @@ impl ApplicationsView {
             )
     }
 
-    /// The button in the detail panel's top-right corner that unselects the
-    /// application.
-    fn close_detail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Closes the column picker or clears the current row selection.
+    fn close_detail(&self, cx: &Context<Self>) -> Stateful<Div> {
         div()
             .id("close-detail")
-            .absolute()
-            .top(px(8.))
-            .right(px(8.))
+            .flex_none()
             .size(px(22.))
             .flex()
             .items_center()
@@ -1741,7 +1774,7 @@ impl ApplicationsView {
                 self.preferences.tree,
                 cx,
                 |this, tree, cx| {
-                    this.preferences.set_tree(tree);
+                    this.preferences.update(|p| p.set_tree(tree));
                     this.focus_table = true;
                     this.reveal_cursor = true;
                     cx.notify();
@@ -1760,7 +1793,8 @@ impl ApplicationsView {
             .when(self.page == Page::Memory, |d| {
                 d.children(memory::controls(self, compact, cx))
             })
-            .child(period::controls(self, cx));
+            .child(period::controls(self, cx))
+            .child(self.columns_button(fit, cx));
         div()
             .flex()
             .flex_wrap()
@@ -1770,27 +1804,6 @@ impl ApplicationsView {
             .gap_y_2()
             .child(filters)
             .child(options)
-    }
-
-    /// A row of the shown page's table; `i` is its index.
-    fn table_row(&self, i: usize, row: TableRow, cx: &mut Context<Self>) -> Option<RowCells> {
-        match (self.page, self.since_clear()) {
-            (Page::Summary, false) => summary::row(self, i, row, cx),
-            (Page::Summary, true) => summary_period::row(self, i, row, cx),
-            (Page::Cpu, false) => cpu::row(self, i, row, cx),
-            (Page::Cpu, true) => period::row(self, i, row, cx),
-            (Page::Memory, false) => memory::row(self, i, row, cx),
-            (Page::Memory, true) => memory::period::row(self, i, row, cx),
-            (Page::Network, false) => network::row(self, i, row, cx),
-            (Page::Network, true) => network_period::row(self, i, row, cx),
-            (Page::Disk, false) => disk::row(self, i, row, cx),
-            (Page::Disk, true) => disk_period::row(self, i, row, cx),
-            (Page::Gpu, false) => gpu::row(self, i, row, cx),
-            (Page::Gpu, true) => gpu_period::row(self, i, row, cx),
-            (Page::Npu, false) => npu::row(self, i, row, cx),
-            (Page::Npu, true) => npu_period::row(self, i, row, cx),
-            (Page::Power, _) => energy::row(self, i, row, cx),
-        }
     }
 
     /// The cells of the table's row `i`; the table asks for a row as it lays
@@ -1812,9 +1825,16 @@ impl ApplicationsView {
     where
         AppIdentity<'a>: From<&'a T>,
     {
+        self.totals_for(apps, self.filtered_rows())
+    }
+
+    fn totals_for<'a, T>(&self, apps: &'a [T], rows: &'a [TableRow]) -> (RowCells, Vec<usize>)
+    where
+        AppIdentity<'a>: From<&'a T>,
+    {
         let mut applications = 0;
         let mut processes = Vec::new();
-        for (app, ids) in contributors(apps, self.filtered_rows(), self.processes) {
+        for (app, ids) in contributors(apps, rows, self.processes) {
             applications += usize::from(app.is_some());
             processes.extend_from_slice(ids);
         }
@@ -1831,7 +1851,7 @@ impl ApplicationsView {
     fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
         self.active_sort = self.active_sort.clicked(column);
         self.preferences
-            .set(self.processes, self.page, self.active_sort);
+            .update(|p| p.set(self.processes, p.active, self.active_sort));
         cx.notify();
     }
 
@@ -1839,9 +1859,10 @@ impl ApplicationsView {
         self.period == Period::SinceClear
     }
 
-    fn edit_layout(&mut self) -> &mut layout::Layout {
+    fn edit_layout(&mut self, edit: impl FnOnce(&mut layout::Layout)) {
+        let period = self.since_clear();
         self.preferences
-            .edit_layout(self.processes, self.page, self.since_clear())
+            .update(|p| edit(p.edit_layout(self.processes, p.active, period)));
     }
 
     /// Build columns in RowCells order before applying the user's layout.
@@ -1881,13 +1902,18 @@ impl ApplicationsView {
             cols.push(TableCol::new(None, tr::bars(), COL_BAR, None));
         }
         self.preferences
-            .layout(self.processes, self.page, self.since_clear())
+            .layout(self.processes, self.preferences.active, self.since_clear())
             .apply(
                 &mut cols,
                 f32::from(self.table_width),
                 self.processes,
                 self.show_type,
+                self.visibility(),
             );
+        if !self.visibility().visible(columns[0].column.key(), true) {
+            cols.retain(|c| c.sort != Some(columns[0].column))
+        }
+        self.preferences.global.order(&mut cols);
         cols
     }
 
@@ -2032,294 +2058,14 @@ impl crate::views::MinSize for ApplicationsView {
     }
 }
 
-impl Render for ApplicationsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_table) {
-            self.table.focus_handle(cx).focus(window, cx);
-        }
-        let fit = Fit::of(f32::from(self.width));
-        let view = cx.entity().downgrade();
-        let pages = Page::shown(self.present);
-        // The overflow menu only when the tabs do not fit (it would show
-        // regardless): known from the tabs' scroll range at the last layout,
-        // which changes only with the page's width, which re-renders.
-        let overflow = self.tabs_scroll.max_offset().x > px(0.);
-        let tabs = TabBar::new("app-pages")
-            .underline()
-            .small()
-            .track_scroll(&self.tabs_scroll)
-            .menu(overflow)
-            .selected_index(pages.iter().position(|&p| p == self.page).unwrap_or(0))
-            .children(pages.iter().map(|page| Tab::new().label(page.label())))
-            .when(!cx.global::<Settings>().processes_tab.is_on(), |tabs| {
-                tabs.prefix(
-                    div()
-                        .flex_none()
-                        .pr_3()
-                        .child(self.grouping_control(fit, cx)),
-                )
-            })
-            .suffix(self.refresh_stamp(fit, cx))
-            // `RootView` owns navigation: it shows the page and remembers it.
-            .on_click(cx.listener(move |_, ix: &usize, _, cx| {
-                if let Some(&page) = pages.get(*ix) {
-                    cx.emit(ShowPage(page));
-                }
-            }));
-        let header = div()
-            .flex_none()
-            .px_4()
-            .pt_1()
-            .pb_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(tabs)
-            .child(self.controls(fit, cx));
-        // The page: one framed panel of header, table and footer.
-        let frame = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::panel()))
-            .overflow_hidden()
-            .child(header);
-        let root = div()
-            .relative()
-            .size_full()
-            .p_4()
-            .child(measure(view.clone(), |v| &mut v.width));
-        let notice_body = |text: AnyElement| div().p_4().child(text);
-
-        let since_clear = self.since_clear();
-        // Traffic over a period is counted only elevated, and only by the trace.
-        let no_traffic = self
-            .period_data
-            .as_ref()
-            .is_some_and(|p| p.network.is_none());
-        if self.page == Page::Network && since_clear && (!self.elevated || no_traffic) {
-            let unavailable = network_period::unavailable(self, cx).into_any_element();
-            return root.child(frame.child(notice_body(unavailable)));
-        }
-        if self.page == Page::Power && !self.elevated {
-            let unavailable = energy::unavailable(self, cx).into_any_element();
-            return root.child(frame.child(notice_body(unavailable)));
-        }
-        let (status, mut columns, bar) = match (self.page, since_clear) {
-            (Page::Summary, false) => (
-                summary::status(self, cx),
-                summary::columns(
-                    self.values,
-                    self.traffic(),
-                    self.disk.is_some(),
-                    self.gpu.is_some(),
-                    self.npu.is_some(),
-                    self.elevated,
-                ),
-                false,
-            ),
-            (Page::Summary, true) => (
-                summary_period::status(self, cx),
-                summary_period::columns(self),
-                false,
-            ),
-            (Page::Cpu, false) => (cpu::status(self, cx), cpu::columns(), true),
-            (Page::Cpu, true) => (period::status(self), period::columns(), true),
-            (Page::Memory, _) => (
-                memory::status(self, cx),
-                memory::columns(
-                    self.mode,
-                    self.device_memory,
-                    self.show_cache_misses,
-                    since_clear,
-                ),
-                true,
-            ),
-            (Page::Network, false) => (
-                network::status(self, cx),
-                network::columns(self.traffic()),
-                self.traffic(),
-            ),
-            (Page::Network, true) => (
-                network_period::status(self),
-                network_period::columns(),
-                true,
-            ),
-            (Page::Disk, false) => (disk::status(self, cx), disk::columns(self), true),
-            (Page::Disk, true) => (
-                disk_period::status(self, cx),
-                disk_period::columns(self),
-                true,
-            ),
-            (Page::Gpu, false) => (
-                gpu::status(self),
-                gpu::columns(self.discrete_gpu, self.gpu_memory.is_some()),
-                true,
-            ),
-            (Page::Gpu, true) => (gpu_period::status(self), gpu_period::columns(), true),
-            (Page::Npu, false) => (npu::status(self), npu::columns(), false),
-            (Page::Npu, true) => (npu_period::status(self), npu_period::columns(), false),
-            (Page::Power, _) => (
-                energy::status(self, cx),
-                energy::columns(self.present.npu, since_clear),
-                true,
-            ),
-        };
-        if self.processes {
-            columns[0] = col(Column::Pid, "PID", COL_PID);
-        }
-        let sort = self
-            .preferences
-            .order(self.processes, self.page, &columns)
-            .visible(self.show_type, self.show_user);
-        self.active_sort = sort;
-        let rows = match (self.page, since_clear) {
-            (Page::Summary, false) => summary::rows(self),
-            (Page::Summary, true) => summary_period::rows(self),
-            (Page::Cpu, false) => cpu::rows(self),
-            (Page::Cpu, true) => period::rows(self),
-            (Page::Memory, false) => memory::rows(self),
-            (Page::Memory, true) => memory::period::rows(self),
-            (Page::Network, false) => network::rows(self),
-            (Page::Network, true) => network_period::rows(self),
-            (Page::Disk, false) => disk::rows(self),
-            (Page::Disk, true) => disk_period::rows(self),
-            (Page::Gpu, false) => gpu::rows(self),
-            (Page::Gpu, true) => gpu_period::rows(self),
-            (Page::Npu, false) => npu::rows(self),
-            (Page::Npu, true) => npu_period::rows(self),
-            (Page::Power, _) => energy::rows(self),
-        };
-        let Some(Rows {
-            mut tree,
-            rows,
-            targets,
-            selected,
-            focus,
-        }) = rows
-        else {
-            self.charts = None;
-            self.update_history_traces(cx);
-            return root.child(
-                frame.child(notice_body(
-                    muted(match (self.page, since_clear) {
-                        (Page::Memory, _) => tr::scanning_working_sets(),
-                        (Page::Power, true) => tr::waiting_for_windows_energy_estimate(),
-                        (_, true) => tr::measuring_use_since_the_start(),
-                        (Page::Network, false) => tr::listing_connections(),
-                        (Page::Summary | Page::Cpu | Page::Disk, false) => {
-                            tr::measuring_processor_use()
-                        }
-                        (Page::Gpu, false) => tr::measuring_gpu_use(),
-                        (Page::Npu, false) => tr::measuring_npu_use(),
-                        (Page::Power, _) if self.cpu.is_some() => {
-                            tr::waiting_for_windows_energy_estimate()
-                        }
-                        (Page::Power, _) => tr::measuring_processor_use(),
-                    })
-                    .into_any_element(),
-                )),
-            );
-        };
-        // A direct jump may target a row hidden by the other list's filters.
-        // Plain mode switches always preserve both lists, including empty results.
-        let reset = self.reveal
-            && focus.is_none()
-            && (self.list.filter.is_some() || !self.list.query.is_empty());
-        if reset {
-            self.list.filter = None;
-            self.list.query.clear();
-            self.list
-                .input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            cx.notify();
-        }
-        let reveal = if self.reveal && !reset {
-            self.reveal = false;
-            focus.and_then(|target| rows.iter().position(|row| *row == target))
-        } else {
-            None
-        };
-        let inspect = selected
-            .as_deref()
-            .filter(|_| self.page == Page::Cpu && !since_clear);
-        if self.inspect(inspect, cx) && inspect.is_some() {
-            self.data.read(cx).request(AppPart::Cpu);
-        }
-
-        if let Some(tree) = &mut tree {
-            for id in tree.opened.drain() {
-                self.list.collapsed.remove(&id);
-            }
-        }
-        self.tree = tree;
-        self.rows = rows;
-        self.summary_totals = (self.page == Page::Summary && !since_clear)
-            .then(|| summary::totals(self, self.filtered_rows()))
-            .flatten();
-        let detail = if let Some(row @ TableRow::Process { .. }) = focus {
-            self.process_detail(row, &columns, cx)
-        } else if let Some(Selection::Process(id)) = self.list.selected {
-            let data = self.data.read(cx);
-            processes::has_ended(id, data.cpu(), data.memory()).then(|| processes::ended_detail(id))
-        } else {
-            selected.and_then(|key| match (self.page, since_clear) {
-                (Page::Summary, false) => summary::detail(self, &key, cx),
-                (Page::Summary, true) => summary_period::detail(self, &key, cx),
-                (Page::Cpu, false) => cpu::detail(self, &key, cx),
-                (Page::Cpu, true) => period::detail(self, &key, cx),
-                (Page::Memory, false) => memory::detail(self, &key, cx),
-                (Page::Memory, true) => memory::period::detail(self, &key, cx),
-                (Page::Network, false) => network::detail(self, &key),
-                (Page::Network, true) => network_period::detail(self, &key),
-                (Page::Disk, false) => disk::detail(self, &key),
-                (Page::Gpu, false) => gpu::detail(self, &key),
-                (Page::Gpu, true) => gpu_period::detail(self, &key),
-                (Page::Npu, false) => npu::detail(self, &key),
-                (Page::Npu, true) => npu_period::detail(self, &key),
-                (Page::Disk, true) => disk_period::detail(self, &key),
-                (Page::Power, _) => energy::detail(self, &key),
-            })
-        };
-
-        let target = focus
-            .and_then(|row| self.rows.iter().position(|r| *r == row))
-            .and_then(|i| targets[i].as_ref())
-            .filter(|t| detail.is_some() && !t.ids.is_empty() && self.shown.is_some());
-        history::follow(&mut self.charts, target, cx);
-        self.update_history_traces(cx);
-        let table_columns = self.table_columns(&columns, bar);
-        let empty = if self.processes
-            || (self.list.filter.is_none() && self.list.query.trim().is_empty())
-        {
-            tr::nothing_to_list()
-        } else {
-            tr::no_application_matches_the_filters()
-        };
-        let count = self.rows.len();
-        let totals = count > 0 && cx.global::<Settings>().totals.is_on();
-        self.targets = targets;
-        let cursor = std::mem::take(&mut self.reveal_cursor)
-            .then(|| self.cursor_index())
-            .flatten();
-        self.table.update(cx, |table, cx| {
-            if table
-                .delegate_mut()
-                .set(count, totals, table_columns, sort, empty)
-            {
-                table.refresh(cx);
-            }
-            if let Some(index) = reveal {
-                table.scroll_to_row(index, cx);
-            } else if let Some(index) = cursor {
-                keyboard::scroll_to(table, index);
-            }
-        });
-
-        let body = div()
+impl ApplicationsView {
+    fn body(
+        &self,
+        content: impl IntoElement,
+        detail: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
             .id("app-body")
             .flex_1()
             .min_h(px(0.))
@@ -2336,25 +2082,12 @@ impl Render for ApplicationsView {
                     this.set_detail_share(share, DETAIL_SAVE_DELAY, cx);
                 }
             }))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .child(measure(view, |v| &mut v.table_width))
-                    .key_context("ApplicationsTable")
-                    .on_key_down(cx.listener(Self::table_key))
-                    .child(
-                        crate::components::table::table(&self.table).when(totals, |table| {
-                            table.header_row_height(table::TOTALS_HEIGHT)
-                        }),
-                    ),
-            )
+            .child(content)
             .children(detail.map(|panel| {
                 // Part of the frame: no box of its own.
                 let panel = panel.border_0().rounded_none();
-                let panel = if let Some(charts) = &self.charts {
+                let panel = if let Some(charts) = self.charts.as_ref().filter(|_| !self.picker.open)
+                {
                     let anchor = self.detail_scroll.anchor();
                     let panel = panel.child(
                         div()
@@ -2400,11 +2133,13 @@ impl Render for ApplicationsView {
                     .w(px(width))
                     .flex_none()
                     .h_full()
-                    .child(
+                    .child(if self.picker.open {
+                        panel
+                    } else {
                         scroll_y("app-detail", &self.detail_scroll, panel)
                             .size_full()
-                            .child(self.close_detail(cx)),
-                    )
+                            .child(self.close_detail(cx).absolute().top(px(8.)).right(px(8.)))
+                    })
                     // Its hairline is the border between table and panel.
                     .child(
                         resize_handle::<ResizeDetail, ResizeDetail>(
@@ -2418,7 +2153,259 @@ impl Render for ApplicationsView {
                         }))
                         .tooltip(tooltip::text(tr::resize_tip())),
                     )
-            }));
+            }))
+    }
+}
+
+impl Render for ApplicationsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_table) {
+            self.table.focus_handle(cx).focus(window, cx);
+        }
+        let fit = Fit::of(f32::from(self.width));
+        let view = cx.entity().downgrade();
+        let tabs = self.tabs(fit, cx);
+        let settings = cx.global::<Settings>();
+        self.show_type = self
+            .visibility()
+            .visible("Kind", settings.type_column.is_on());
+        self.show_user = self
+            .visibility()
+            .visible("User", settings.user_column.is_on());
+        let header = div()
+            .flex_none()
+            .px_4()
+            .pt_1()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(tabs)
+            .child(self.controls(fit, cx));
+        // The page: one framed panel of header, table and footer.
+        let frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::panel()))
+            .overflow_hidden()
+            .child(header);
+        let root = div()
+            .relative()
+            .size_full()
+            .p_4()
+            .child(measure(view.clone(), |v| &mut v.width));
+        let notice_body = |text: AnyElement, this: &Self, cx: &mut Context<Self>| {
+            let detail = this.picker.open.then(|| this.column_picker(cx));
+            this.body(div().flex_1().p_4().child(text), detail, cx)
+        };
+        let mixed = self.visibility().extra().next().is_some();
+
+        let since_clear = self.since_clear();
+        // Traffic over a period is counted only elevated, and only by the trace.
+        let no_traffic = self
+            .period_data
+            .as_ref()
+            .is_some_and(|p| p.network.is_none());
+        if !mixed && self.page == Page::Network && since_clear && (!self.elevated || no_traffic) {
+            let unavailable = network_period::unavailable(self, cx).into_any_element();
+            return root.child(frame.child(notice_body(unavailable, self, cx)));
+        }
+        if !mixed && self.page == Page::Power && !self.elevated {
+            let unavailable = energy::unavailable(self, cx).into_any_element();
+            return root.child(frame.child(notice_body(unavailable, self, cx)));
+        }
+        let mut status = match (self.page, since_clear) {
+            _ if self.preferences.current().base.is_none() => Vec::new(),
+            (Page::Summary, false) => summary::status(self, cx),
+            (Page::Summary, true) => summary_period::status(self, cx),
+            (Page::Memory, _) => memory::status(self, cx),
+            (Page::Cpu, false) => cpu::status(self, cx),
+            (Page::Cpu, true) => period::status(self),
+            (Page::Network, false) => network::status(self, cx),
+            (Page::Network, true) => network_period::status(self),
+            (Page::Disk, false) => disk::status(self, cx),
+            (Page::Disk, true) => disk_period::status(self, cx),
+            (Page::Gpu, false) => gpu::status(self),
+            (Page::Gpu, true) => gpu_period::status(self),
+            (Page::Npu, false) => npu::status(self),
+            (Page::Npu, true) => npu_period::status(self),
+            (Page::Power, _) => energy::status(self, cx),
+        };
+        if self.page != Page::Memory {
+            memory::cache_status(self, &mut status, cx);
+        }
+        let (plan, columns, bar) = self.make_plan();
+        self.plan = plan;
+        let sort = self
+            .preferences
+            .order(self.processes, self.preferences.active, &columns)
+            .visible(self.show_type, self.show_user);
+        self.active_sort = if matches!(sort.column, Column::Kind | Column::Name | Column::User)
+            || columns
+                .iter()
+                .any(|c| c.column == sort.column && self.visibility().visible(c.column.key(), true))
+        {
+            sort
+        } else {
+            Sort {
+                column: Column::Name,
+                descending: false,
+            }
+        };
+        let rows = self.display_rows();
+        let Some(Rows {
+            mut tree,
+            rows,
+            targets,
+            selected,
+            focus,
+        }) = rows
+        else {
+            self.charts = None;
+            self.update_history_traces(cx);
+            return root.child(
+                frame.child(notice_body(
+                    muted(match (self.page, since_clear) {
+                        (Page::Memory, _) => tr::scanning_working_sets(),
+                        (Page::Power, true) => tr::waiting_for_windows_energy_estimate(),
+                        (_, true) => tr::measuring_use_since_the_start(),
+                        (Page::Network, false) => tr::listing_connections(),
+                        (Page::Summary | Page::Cpu | Page::Disk, false) => {
+                            tr::measuring_processor_use()
+                        }
+                        (Page::Gpu, false) => tr::measuring_gpu_use(),
+                        (Page::Npu, false) => tr::measuring_npu_use(),
+                        (Page::Power, _) if self.cpu.is_some() => {
+                            tr::waiting_for_windows_energy_estimate()
+                        }
+                        (Page::Power, _) => tr::measuring_processor_use(),
+                    })
+                    .into_any_element(),
+                    self,
+                    cx,
+                )),
+            );
+        };
+        // A direct jump may target a row hidden by the other list's filters.
+        // Plain mode switches always preserve both lists, including empty results.
+        let reset = self.reveal
+            && focus.is_none()
+            && (self.list.filter.is_some() || !self.list.query.is_empty());
+        if reset {
+            self.list.filter = None;
+            self.list.query.clear();
+            self.list
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        }
+        let reveal = if self.reveal && !reset {
+            self.reveal = false;
+            focus.and_then(|target| rows.iter().position(|row| *row == target))
+        } else {
+            None
+        };
+        let inspect = selected.as_deref().filter(|_| {
+            self.preferences.current().base == Some(Page::Cpu) && !since_clear && !self.picker.open
+        });
+        if self.inspect(inspect, cx) && inspect.is_some() {
+            self.data.read(cx).request(AppPart::Cpu);
+        }
+
+        if let Some(tree) = &mut tree {
+            for id in tree.opened.drain() {
+                self.list.collapsed.remove(&id);
+            }
+        }
+        self.tree = tree;
+        self.rows = rows;
+        self.plan
+            .filter(self.tree.as_ref().map_or(&self.rows, |tree| &tree.all));
+        self.summary_totals = (self.page == Page::Summary && !since_clear)
+            .then(|| summary::totals(self, self.filtered_rows()))
+            .flatten();
+        let detail = if self.picker.open {
+            Some(self.column_picker(cx))
+        } else if let Some(row @ TableRow::Process { .. }) = focus {
+            self.row_detail(row, &columns, cx)
+        } else if let Some(Selection::Process(id)) = self.list.selected {
+            let data = self.data.read(cx);
+            processes::has_ended(id, data.cpu(), data.memory()).then(|| processes::ended_detail(id))
+        } else if self.preferences.current().base.is_none() {
+            focus.and_then(|row| self.row_detail(row, &columns, cx))
+        } else {
+            selected.and_then(|key| match (self.page, since_clear) {
+                (Page::Summary, false) => summary::detail(self, &key, cx),
+                (Page::Summary, true) => summary_period::detail(self, &key, cx),
+                (Page::Cpu, false) => cpu::detail(self, &key, cx),
+                (Page::Cpu, true) => period::detail(self, &key, cx),
+                (Page::Memory, false) => memory::detail(self, &key, cx),
+                (Page::Memory, true) => memory::period::detail(self, &key, cx),
+                (Page::Network, false) => network::detail(self, &key),
+                (Page::Network, true) => network_period::detail(self, &key),
+                (Page::Disk, false) => disk::detail(self, &key),
+                (Page::Gpu, false) => gpu::detail(self, &key),
+                (Page::Gpu, true) => gpu_period::detail(self, &key),
+                (Page::Npu, false) => npu::detail(self, &key),
+                (Page::Npu, true) => npu_period::detail(self, &key),
+                (Page::Disk, true) => disk_period::detail(self, &key),
+                (Page::Power, _) => energy::detail(self, &key),
+            })
+        };
+
+        let target = focus
+            .filter(|_| !self.picker.open)
+            .and_then(|row| self.rows.iter().position(|r| *r == row))
+            .and_then(|i| targets[i].as_ref())
+            .filter(|t| detail.is_some() && !t.ids.is_empty() && self.shown.is_some());
+        history::follow(&mut self.charts, target, cx);
+        self.update_history_traces(cx);
+        let table_columns = self.table_columns(&columns, bar);
+        let empty = if self.processes
+            || (self.list.filter.is_none() && self.list.query.trim().is_empty())
+        {
+            tr::nothing_to_list()
+        } else {
+            tr::no_application_matches_the_filters()
+        };
+        let count = self.rows.len();
+        let totals = count > 0 && cx.global::<Settings>().totals.is_on();
+        self.targets = targets;
+        let cursor = std::mem::take(&mut self.reveal_cursor)
+            .then(|| self.cursor_index())
+            .flatten();
+        self.table.update(cx, |table, cx| {
+            if table
+                .delegate_mut()
+                .set(count, totals, table_columns, self.active_sort, empty)
+            {
+                table.refresh(cx);
+            }
+            if let Some(index) = reveal {
+                table.scroll_to_row(index, cx);
+            } else if let Some(index) = cursor {
+                keyboard::scroll_to(table, index);
+            }
+        });
+
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(measure(view, |v| &mut v.table_width))
+            .key_context("ApplicationsTable")
+            .on_key_down(cx.listener(Self::table_key))
+            .child(
+                crate::components::table::table(&self.table).when(totals, |table| {
+                    table.header_row_height(table::TOTALS_HEIGHT)
+                }),
+            );
+        let body = self.body(content, detail, cx);
         root.child(
             frame
                 .child(body)

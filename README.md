@@ -188,8 +188,8 @@ of their own remain in the table in either mode, including in **Since clear**.
 Branches start open. Click a chevron to collapse or expand a branch.
 Sorting orders the roots and each set of siblings separately. Collapsing
 a branch leaves the totals unchanged. Each view keeps its branch choices
-across refreshes. RWPI remembers the **Process tree** switch for both views
-when you close the window. Turn it off to return to the flat list.
+across refreshes. RWPI saves the **Process tree** switch for both views
+as soon as you change it. Turn it off to return to the flat list.
 
 Application rows show the application's EXE icon. Process rows, including
 expanded children, use the process's own icon. RWPI tries the hosted DLL
@@ -213,10 +213,35 @@ its total, for an icon alongside the full label and an explanation where
 available. In Summary, the RAM and GPU tips also explain how their totals
 are calculated. Hover over **Type** for a guide to the category icons.
 
-RWPI remembers widths and order separately for each resource page in
-**Applications** and **Processes**, with separate layouts for **Last refresh**
-and **Since clear**. Right-click any heading and choose **Reset column
-widths and order** to restore just that layout. The sort order stays the same.
+Use **+** beside the tabs to create a table. Right-click a tab to duplicate
+it or pick **Columns**. You can also open **Columns** beside the period
+selector. Search or choose a resource to narrow the list, then check the
+columns you want. For example, combine CPU, **Δ RAM (MB/s)**, disk and
+network activity. The search field stays visible as you scroll. Select a
+row to replace the picker with its details.
+
+Drag tabs to reorder them. Right-click a custom table to rename or delete
+it. You can hide a built-in table and bring it back with **+**. At least
+one tab stays visible. Resetting a built-in table restores its default
+columns, widths and sorting in both lists and periods.
+
+RWPI saves table changes as you make them, including new tables, column
+choices, sorting and layout. Dragging a heading changes the column order
+across all tables. Each table shares its column choices between
+**Applications** and **Processes**. **Process count** belongs to Applications
+and **PID** to Processes. You can hide either independently. The two lists
+keep their own widths and sorts. **Last refresh** and **Since clear** keep
+separate column selections and widths.
+
+Hiding a column keeps its position and width. Right-click a heading and
+choose **Reset column widths** to restore just the widths for the current
+layout.
+
+**Δ RAM (MB/s)** shows how fast RAM use grew or shrank between two scans,
+splitting shared pages fairly. It measures the net change in usage. Reading
+the same memory repeatedly can use bandwidth while this figure stays at
+zero. **Hard faults/s** counts page faults requiring a read from storage.
+Use **Since clear** for the accumulated hard fault count.
 
 By default, totals appear below the column labels, including in **Since clear**.
 The name column counts the applications or processes matching the current
@@ -241,12 +266,11 @@ the highest total actually observed, and the bars show its breakdown
 at that moment. Switching between **Split fairly** and **Charge fully**
 preserves both sets of peaks.
 
-RWPI tracks the applications and processes in each Memory or Summary
-scan. Spikes between scans can be missed. The unfiltered totals row
+RWPI tracks the applications and processes in each memory scan. Spikes between scans can be missed. The unfiltered totals row
 uses the combined peak from a single scan. When a filter matches several
 rows, their combined RAM peak is unknown and shows a dash. **Clear**
 restarts the period across all Apps pages and takes a fresh scan when
-Memory is open, even on manual refresh.
+the active table uses memory readings, even on manual refresh.
 
 To compare cache activity alongside RAM usage, turn on **Settings ›
 Applications › Table › LLC misses/s**. Open **Apps › Memory** and wait for
@@ -254,14 +278,25 @@ the next refresh, or refresh manually. Click the heading to sort either
 applications or processes by observed last-level cache misses per second.
 An application sums the readings of its processes. A dash means no usable
 sample. Zero means a counter was read and recorded no misses. **Since
-clear** shows the total **LLC misses** recorded while Memory was open.
+clear** shows the total **LLC misses** recorded while counting was active.
 Expand the footer to see how long counting was active.
+
+With that setting enabled, open **Columns › Memory** and select **Est.
+memory traffic (MB/s)**. You can hide **LLC misses/s** and keep the
+estimate. For **Since clear**, choose **Est. memory traffic (MB)** to
+see the accumulated estimate for the intervals counted.
+
+RWPI multiplies observed LLC misses by the cache line size Windows reports.
+For example, one million misses per second with 64-byte lines gives 64 MB/s.
+The estimate shows a dash if the line size is unknown or inconsistent
+across processors. Prefetching and stores can also cause misses, so actual
+DRAM reads and writes can differ from this estimate.
 
 This trace is off by default because it can block another profiler.
 It needs administrator rights or the matching RWPI service and a free
-`LLCMisses` hardware counter. It runs only while this page is visible,
-including between manual refreshes. Leave Memory or switch the column
-off before starting a hardware profiler.
+`LLCMisses` hardware counter. It runs while the visible table shows either
+column, including between manual refreshes. Hide both columns or turn off
+the setting before starting a hardware profiler.
 
 If the counters are busy, open the cache warning below the
 table. It lists the recording sessions Windows reports, with names when
@@ -320,7 +355,7 @@ The service skips allocation traces while RWPI is closed, so **Pinned VRAM**
 and **VRAM-only** begin with the first live trace. **Dedicated** and
 **Shared** still show the service's earlier readings.
 
-To hide **Type** in both lists, turn off **Settings › Applications › Table ›
+To hide **Type** by default in both lists, turn off **Settings › Applications › Table ›
 Type column**. The icon beside the name stays visible. If you were sorting by
 type, the list switches to name order until you show the column again or
 choose another sort.
@@ -328,7 +363,7 @@ choose another sort.
 The sortable **User** column shows the Windows account running each process.
 Local usernames appear without the computer name. Domain users keep their
 domain. An application can list several accounts. Hover for the full list,
-or hide the column under **Settings › Applications › Table › User column**.
+or hide the column by default under **Settings › Applications › Table › User column**.
 
 **Unknown** means RWPI could not read the account. Some processes restrict
 access or exit before RWPI can check them. The optional RWPI service can
@@ -383,11 +418,10 @@ opens the branches leading to the process and clears filters if needed.
 To put **Processes** on the main toolbar, open **Settings › Applications › Navigation**
 and choose **Separate toolbar tab**. With short labels, the tabs read **Apps**
 and **Procs**. Choose **Inside Applications** to move Processes back.
-The change takes effect immediately. Both layouts share the resource page,
+The change takes effect immediately. Both layouts share the active table,
 refresh schedule and period. RWPI saves the sort column and direction for each
-resource page separately in **Applications** and **Processes** when you close
-the window. If a column is unavailable, RWPI keeps your choice for when it
-returns. Filters and row selections last only while RWPI is open.
+table separately in **Applications** and **Processes**. If a column is
+unavailable, RWPI keeps your choice for when it returns. Filters and row selections last only while RWPI is open.
 
 ### Choose a language
 

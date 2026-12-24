@@ -56,8 +56,48 @@ fn misses(a: &Attribution, app: &AppAttribution) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-fn miss_cell(rate: Option<u64>) -> super::table::Figure {
-    cell(rate.map(format_count).unwrap_or_else(|| "–".to_string()))
+fn traffic_label(period: bool) -> &'static str {
+    if period {
+        tr::memory_traffic_total()
+    } else {
+        tr::memory_traffic()
+    }
+}
+
+// Use the same conversion for a live rate and for accumulated misses.
+// Convert before multiplying so even a long-running total cannot overflow.
+fn traffic(misses: Option<u64>, line_size: Option<u16>) -> String {
+    let Some((misses, bytes)) = misses.zip(line_size) else {
+        return "–".into();
+    };
+    format!("{:.2}", misses as f64 * f64::from(bytes) / 1_000_000.)
+}
+
+fn cache_cells(row: RowCells, misses: Option<u64>, line_size: Option<u16>) -> RowCells {
+    row.child(cell(misses.map(format_count).unwrap_or_else(|| "–".into())))
+        .child(cell(traffic(misses, line_size)))
+}
+
+fn cache_details(panel: Div, view: &ApplicationsView, misses: Option<u64>) -> Div {
+    let visibility = view.visibility();
+    let period = view.since_clear();
+    panel
+        .when(visibility.visible("CacheMisses", true), |d| {
+            d.child(kv(
+                if period {
+                    tr::cache_total()
+                } else {
+                    tr::cache_misses()
+                },
+                misses.map(format_count).unwrap_or_else(|| "–".into()),
+            ))
+        })
+        .when(visibility.visible("MemoryTraffic", false), |d| {
+            d.child(kv(
+                traffic_label(period),
+                traffic(misses, view.cache_line_size),
+            ))
+        })
 }
 
 impl TableSource for Source<'_> {
@@ -78,7 +118,9 @@ impl TableSource for Source<'_> {
         let mode = self.mode;
         match column {
             Column::Processes => a.processes.len().cmp(&b.processes.len()),
-            Column::CacheMisses => misses(self.a, a).cmp(&misses(self.a, b)),
+            Column::CacheMisses | Column::MemoryTraffic => {
+                misses(self.a, a).cmp(&misses(self.a, b))
+            }
             Column::Freed => a.freed_if_closed().cmp(&b.freed_if_closed()),
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
@@ -93,7 +135,9 @@ impl TableSource for Source<'_> {
         let mode = self.mode;
         match column {
             Column::Freed => a.freed_if_ended().cmp(&b.freed_if_ended()),
-            Column::CacheMisses => a.cache_misses_per_sec.cmp(&b.cache_misses_per_sec),
+            Column::CacheMisses | Column::MemoryTraffic => {
+                a.cache_misses_per_sec.cmp(&b.cache_misses_per_sec)
+            }
             Column::Private => a.usage.private_total().cmp(&b.usage.private_total()),
             Column::Shared => a.usage.shared_total(mode).cmp(&b.usage.shared_total(mode)),
             Column::Commit => a.private_commit.cmp(&b.private_commit),
@@ -151,6 +195,12 @@ pub(super) fn columns(
     } else if cache {
         columns.push(
             super::col(Column::CacheMisses, tr::cache_misses(), 144.).tip(tr::cache_misses_tip()),
+        );
+    }
+    if cache {
+        columns.push(
+            super::col(Column::MemoryTraffic, traffic_label(since_clear), 208.)
+                .tip(tr::memory_traffic_tip()),
         );
     }
     columns
@@ -288,12 +338,37 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
     let mut lines = Vec::new();
     if view.since_clear() {
         if let Some(period) = &view.memory_period {
-            lines.push(period::status(period, view.show_cache_misses));
+            lines.push(period::status(period, view.cache_column_visible()));
         }
     }
     lines.push(summary);
-    if view.show_cache_misses {
-        let label = if view.since_clear() {
+    cache_status(view, &mut lines, cx);
+    if a.inaccessible_processes > 0 {
+        lines.push(view.access_notice(a, cx));
+    }
+    lines.push(Note::legend(&segment_styles(
+        view.breakdown,
+        view.device_memory.is_some(),
+    )));
+    lines
+}
+
+pub(super) fn cache_status(
+    view: &ApplicationsView,
+    lines: &mut Vec<Note>,
+    cx: &mut Context<ApplicationsView>,
+) {
+    let Some(memory) = &view.memory else {
+        return;
+    };
+    let a = &memory.attribution;
+    if view.cache_column_visible() {
+        let label = if !view.visibility().visible(
+            "CacheMisses",
+            view.preferences.current().base == Some(super::Page::Memory),
+        ) {
+            traffic_label(view.since_clear())
+        } else if view.since_clear() {
             tr::cache_total()
         } else {
             tr::cache_misses()
@@ -306,20 +381,9 @@ pub(super) fn status(view: &ApplicationsView, cx: &mut Context<ApplicationsView>
         } else if !view.since_clear()
             && a.processes.iter().all(|p| p.cache_misses_per_sec.is_none())
         {
-            lines.push(Note::info(
-                tr::cache_misses_tip(),
-                format!("{}  –", tr::cache_misses()),
-            ));
+            lines.push(Note::info(tr::cache_misses_tip(), format!("{label}  –")));
         }
     }
-    if a.inaccessible_processes > 0 {
-        lines.push(view.access_notice(a, cx));
-    }
-    lines.push(Note::legend(&segment_styles(
-        view.breakdown,
-        view.device_memory.is_some(),
-    )));
-    lines
 }
 
 /// Keep each application's own full shares in grouped mode. Summing its
@@ -355,7 +419,8 @@ pub(super) fn row(
     Some(match row {
         TableRow::Ancestor(_) => return None,
         TableRow::Totals => {
-            let (applications, total) = totals(a, view.filtered_rows(), view.processes);
+            let (applications, total) =
+                totals(a, view.filtered_for(super::Page::Memory), view.processes);
             let row = view.totals_header(applications, total.processes.len());
             // The scan cannot tell what would be freed by closing several
             // independent entries together.
@@ -373,7 +438,7 @@ pub(super) fn row(
                 view.device_memory.is_some(),
             )
             .when(view.show_cache_misses, |row| {
-                row.child(miss_cell(misses(a, &total)))
+                cache_cells(row, misses(a, &total), view.cache_line_size)
             })
             .child(bar_cell(
                 parts(&total.usage, view.mode, view.breakdown),
@@ -391,7 +456,7 @@ pub(super) fn row(
                 view.device_memory.is_some(),
             )
             .when(view.show_cache_misses, |row| {
-                row.child(miss_cell(misses(a, app)))
+                cache_cells(row, misses(a, app), view.cache_line_size)
             })
             .child(bar_cell(
                 parts(&app.usage, view.mode, view.breakdown),
@@ -407,7 +472,7 @@ pub(super) fn row(
                 view.device_memory.is_some(),
             )
             .when(view.show_cache_misses, |row| {
-                row.child(miss_cell(p.cache_misses_per_sec))
+                cache_cells(row, p.cache_misses_per_sec, view.cache_line_size)
             })
             .child(bar_cell(parts(&p.usage, view.mode, view.breakdown), px(6.)))
         }
@@ -683,6 +748,9 @@ pub(super) fn detail(
                         ),
                     )),
             )
+            .when(view.cache_column_visible(), |d| {
+                cache_details(d, view, misses(a, app))
+            })
             .child(heading(tr::by_sharing()))
             .child(segments_detail(&sharing_segments, total))
             .when(uncertain_values, |d| d.child(muted(tr::uncertain_note())))
@@ -853,6 +921,15 @@ mod tests {
     }
 
     #[test]
+    fn traffic_uses_decimal_megabytes_and_preserves_missing_samples() {
+        assert_eq!(traffic(Some(1_000_000), Some(64)), "64.00");
+        assert_eq!(traffic(Some(1_250_000), Some(128)), "160.00");
+        assert_eq!(traffic(Some(0), Some(64)), "0.00");
+        assert_eq!(traffic(None, Some(64)), "–");
+        assert_eq!(traffic(Some(100), None), "–");
+    }
+
+    #[test]
     fn cache_misses_sort_and_total_observed_processes_once() {
         let process = |rate| ProcessAttribution {
             cache_misses_per_sec: rate,
@@ -885,6 +962,14 @@ mod tests {
             source.compare_processes(0, 1, Column::CacheMisses),
             Ordering::Less
         );
+        assert_eq!(
+            source.compare_apps(0, 1, Column::MemoryTraffic),
+            Ordering::Greater
+        );
+        assert_eq!(
+            source.compare_processes(0, 1, Column::MemoryTraffic),
+            Ordering::Less
+        );
         assert_eq!(misses(&a, &app(vec![2])), None);
         assert_eq!(misses(&a, &a.apps[2]), Some(0));
         let rows = [TableRow::App(0), TableRow::Process { app: 0, process: 1 }];
@@ -897,6 +982,16 @@ mod tests {
                     .any(|c| c.column == Column::CacheMisses),
                 enabled
             );
+            for since_clear in [false, true] {
+                let specs = columns(SharedMode::Fair, None, enabled, since_clear);
+                assert_eq!(
+                    specs
+                        .iter()
+                        .find(|s| s.column == Column::MemoryTraffic)
+                        .map(|s| s.label),
+                    enabled.then(|| traffic_label(since_clear))
+                );
+            }
             let period = columns(SharedMode::Fair, None, enabled, true);
             assert_eq!(
                 period

@@ -474,6 +474,7 @@ mod imp {
                     info.caches.push(Cache {
                         level: cache.Level,
                         kind: cache_kind(cache.Type),
+                        line_size: cache.LineSize,
                         size: u64::from(cache.CacheSize),
                         logical: masked_processors(
                             record,

@@ -1,4 +1,7 @@
-//! Column order and explicit widths. A missing width follows the page default.
+//! Visibility belongs to a table and period. Widths belong to a particular
+//! grouping, since application names and process names can need different space.
+
+use std::collections::BTreeMap;
 
 use gpui::Pixels;
 
@@ -45,13 +48,50 @@ impl TableCol {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Visibility(BTreeMap<&'static str, bool>);
+
+impl Visibility {
+    pub(super) fn uses_cache(&self, memory_table: bool) -> bool {
+        self.visible(Column::CacheMisses.key(), memory_table)
+            || self.visible(Column::MemoryTraffic.key(), false)
+    }
+
+    pub(super) fn visible(&self, key: &str, default: bool) -> bool {
+        self.0.get(key).copied().unwrap_or(default)
+    }
+
+    pub(super) fn toggle(&mut self, key: &'static str, default: bool) {
+        let show = !self.visible(key, default);
+        if show == default {
+            self.0.remove(key);
+        } else {
+            self.0.insert(key, show);
+        }
+    }
+
+    pub(super) fn extra(&self) -> impl Iterator<Item = Column> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, show)| **show)
+            .filter_map(|(key, _)| Column::from_key(key))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Layout(Vec<(&'static str, Option<f32>)>);
 
 impl Layout {
     pub(super) fn parse(text: &str) -> Self {
+        Self::parse_for(text, &mut Visibility::default())
+    }
+
+    pub(super) fn parse_for(text: &str, visibility: &mut Visibility) -> Self {
         let mut entries = Vec::new();
         for token in text.split_whitespace() {
+            let visible = token.starts_with('+');
+            let changed = visible || token.starts_with('-');
+            let token = token.trim_start_matches(['+', '-']);
             let (key, width) = match token.split_once(':') {
                 Some((key, value)) => (
                     key,
@@ -69,6 +109,14 @@ impl Layout {
                     None => continue,
                 },
             };
+            if changed {
+                if key != "Name" {
+                    // Older files can specify different selections in each list.
+                    // Keep explicit choices from either and prefer showing on conflict.
+                    *visibility.0.entry(key).or_default() |= visible;
+                }
+                continue;
+            }
             if !entries.iter().any(|&(k, _)| k == key) {
                 entries.push((key, width));
             }
@@ -77,16 +125,55 @@ impl Layout {
     }
 
     pub(super) fn format(&self) -> Option<String> {
-        (!self.0.is_empty()).then(|| {
-            self.0
-                .iter()
-                .map(|(key, width)| match width {
-                    Some(width) => format!("{key}:{width}"),
-                    None => key.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        self.format_for(&Visibility::default(), false)
+    }
+
+    // Keep the existing file format readable by earlier versions. Only PID
+    // and process count belong to one grouping each.
+    pub(super) fn format_for(&self, visibility: &Visibility, processes: bool) -> Option<String> {
+        let widths = self.0.iter().map(|(key, width)| match width {
+            Some(width) => format!("{key}:{width}"),
+            None => key.to_string(),
+        });
+        let skip = if processes { "Processes" } else { "Pid" };
+        let choices = visibility
+            .0
+            .iter()
+            .filter(|(key, _)| **key != skip)
+            .map(|(key, show)| format!("{}{key}", if *show { "+" } else { "-" }));
+        let text = widths.chain(choices).collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub(super) fn has_widths(&self) -> bool {
+        self.0.iter().any(|(_, w)| w.is_some())
+    }
+    pub(super) fn reset_widths(&mut self) {
+        self.0.clear()
+    }
+    // Only replace the slots for keys in this layout. Other pages and newly
+    // introduced fields retain their positions in the shared order.
+    pub(super) fn merge_order(&mut self, layout: &Self) {
+        let mut keys = layout.0.iter().map(|e| e.0);
+        for (key, _) in &mut self.0 {
+            if layout.0.iter().any(|e| e.0 == *key) {
+                if let Some(next) = keys.next() {
+                    *key = next;
+                }
+            }
+        }
+    }
+
+    pub(super) fn order(&self, cols: &mut [TableCol]) {
+        cols.sort_by_key(|c| {
+            (
+                !c.frozen(),
+                self.0
+                    .iter()
+                    .position(|(k, _)| *k == c.key())
+                    .unwrap_or(usize::MAX),
+            )
+        });
     }
 
     pub(super) fn apply(
@@ -95,6 +182,7 @@ impl Layout {
         table: f32,
         processes: bool,
         show_type: bool,
+        visibility: &Visibility,
     ) {
         for (source, col) in cols.iter_mut().enumerate() {
             col.source = source;
@@ -122,6 +210,7 @@ impl Layout {
         {
             let others = cols[1 + usize::from(show_type)..]
                 .iter()
+                .filter(|c| visibility.visible(c.key(), true))
                 .map(|c| c.width)
                 .sum();
             cols[0].width = name_width(table, others, processes, kind);
@@ -132,15 +221,7 @@ impl Layout {
             cols[1].max_width = (frozen - cols[0].width).min(MAX_WIDTH);
         }
         // Stable sort leaves newly available columns in their default order.
-        cols.sort_by_key(|c| {
-            (
-                !c.frozen(),
-                self.0
-                    .iter()
-                    .position(|(k, _)| *k == c.key())
-                    .unwrap_or(usize::MAX),
-            )
-        });
+        self.order(cols);
     }
 
     // Columns absent from this sample (hardware, permissions, settings) keep
@@ -190,6 +271,23 @@ mod tests {
     use super::*;
     use gpui::px;
 
+    #[test]
+    fn traffic_can_keep_the_counter_active_without_the_raw_column() {
+        let mut layout = Visibility::default();
+        assert!(layout.uses_cache(true));
+        assert!(!layout.uses_cache(false));
+        layout.toggle("CacheMisses", true);
+        assert!(!layout.uses_cache(true));
+        layout.toggle("MemoryTraffic", false);
+        let mut saved = Visibility::default();
+        Layout::parse_for(
+            &Layout::default().format_for(&layout, false).unwrap(),
+            &mut saved,
+        );
+        assert!(saved.uses_cache(true));
+        assert!(saved.uses_cache(false));
+    }
+
     fn columns() -> Vec<TableCol> {
         [
             Some(Column::Name),
@@ -208,7 +306,7 @@ mod tests {
     fn reordering_preserves_cell_sources_widths_and_frozen_regions() {
         let mut layout = Layout::default();
         let mut cols = columns();
-        layout.apply(&mut cols, 1000., false, true);
+        layout.apply(&mut cols, 1000., false, true, &Visibility::default());
         layout.resize(
             &cols,
             &[px(597.), px(80.), px(80.), px(80.), px(124.5), px(80.)],
@@ -217,7 +315,13 @@ mod tests {
         layout.move_column(&cols, 1, 0);
         layout.move_column(&cols, 5, 0);
         let mut restored = columns();
-        Layout::parse(&layout.format().unwrap()).apply(&mut restored, 1000., false, true);
+        Layout::parse(&layout.format().unwrap()).apply(
+            &mut restored,
+            1000.,
+            false,
+            true,
+            &Visibility::default(),
+        );
         assert_eq!(
             restored.iter().map(|c| c.source).collect::<Vec<_>>(),
             [1, 0, 4, 2, 3, 5]
@@ -233,11 +337,11 @@ mod tests {
         let mut subset = columns();
         subset.remove(3);
         subset.remove(1);
-        layout.apply(&mut subset, 800., false, false);
+        layout.apply(&mut subset, 800., false, false, &Visibility::default());
         assert_eq!(subset[2].source, 2);
         layout.move_column(&subset, 3, 2);
         let mut all = columns();
-        layout.apply(&mut all, 800., false, true);
+        layout.apply(&mut all, 800., false, true, &Visibility::default());
         assert_eq!(all[3].width, 182.);
         assert_eq!(all[4].sort, None);
         assert_eq!(all[5].source, 4);
@@ -247,7 +351,7 @@ mod tests {
     fn invalid_widths_and_large_frozen_columns_leave_room_to_scroll() {
         let layout = Layout::parse("Cpu:NaN Cpu:200 Unknown:88 Kind:400 Name:220 User:inf Bar:-1");
         let mut cols = columns();
-        layout.apply(&mut cols, 300., false, true);
+        layout.apply(&mut cols, 300., false, true, &Visibility::default());
         assert_eq!(cols[0].sort, Some(Column::Kind));
         assert_eq!(cols[1].sort, Some(Column::Name));
         assert!(cols[0].width + cols[1].width <= 300. - COL_PROCESSES);
@@ -255,7 +359,7 @@ mod tests {
         assert_eq!(cols[1].max_width, cols[1].width);
         assert!(cols[2..].iter().all(|c| c.width == 80.));
         let mut wider = columns();
-        layout.apply(&mut wider, 1400., false, true);
+        layout.apply(&mut wider, 1400., false, true, &Visibility::default());
         assert_eq!(wider[0].width, 400.);
         assert_eq!(wider[1].width, 220.);
     }

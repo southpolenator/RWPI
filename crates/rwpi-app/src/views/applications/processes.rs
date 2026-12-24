@@ -222,9 +222,9 @@ where
 impl ApplicationsView {
     pub(super) fn process_targets(&self, index: usize) -> Option<(String, Option<ProcessId>)> {
         let (app, child) = self.identities(*self.rows.get(index)?)?;
-        let parent = if self.page == Page::Memory {
+        let parent = if self.anchor() == Page::Memory {
             parent_id(&child, &self.memory.as_ref()?.attribution.processes)
-        } else if self.page == Page::Power && self.since_clear() {
+        } else if self.anchor() == Page::Power && self.since_clear() {
             parent_id(&child, &self.power_period.as_ref()?.cpu.processes)
         } else if self.since_clear() {
             parent_id(&child, &self.period_data.as_ref()?.cpu.processes)
@@ -238,6 +238,7 @@ impl ApplicationsView {
         self.set_processes(matches!(target, Selection::Process(_)), cx);
         self.list.cursor = Some(target.clone());
         self.focus_table = true;
+        self.picker.open = false;
         self.list.selected = Some(target);
         self.detail_scroll = Default::default();
         self.reveal = true;
@@ -254,6 +255,7 @@ impl ApplicationsView {
             self.focus_table = true;
             self.detail_scroll = Default::default();
             std::mem::swap(&mut self.list, &mut self.other_list);
+            self.update_demands(cx);
             cx.emit(GroupingChanged);
             cx.notify();
         }
@@ -275,7 +277,7 @@ impl ApplicationsView {
         }
     }
 
-    pub(super) fn table_rows(&self, source: &impl TableSource) -> Rows {
+    pub(super) fn ordered_rows(&self, source: &impl TableSource) -> Rows {
         let list = &self.list;
         let options = RowOptions {
             selected: list.selected.as_ref(),
@@ -363,20 +365,20 @@ impl ApplicationsView {
         let TableRow::Process { app, process } = row else {
             return None;
         };
-        if self.page == Page::Memory {
+        if self.anchor() == Page::Memory {
             let data = &self.memory.as_ref()?.attribution;
             Some((
                 data.apps.get(app)?.into(),
                 data.processes.get(process)?.into(),
             ))
-        } else if self.since_clear() && self.page != Page::Power {
+        } else if self.since_clear() && self.anchor() != Page::Power {
             let data = &self.period_data.as_ref()?.cpu;
             Some((
                 data.apps.get(app)?.into(),
                 data.processes.get(process)?.into(),
             ))
         } else {
-            let data = if self.page == Page::Power && self.since_clear() {
+            let data = if self.anchor() == Page::Power && self.since_clear() {
                 &self.power_period.as_ref()?.cpu
             } else {
                 self.cpu.as_deref()?
@@ -388,14 +390,12 @@ impl ApplicationsView {
         }
     }
 
-    pub(super) fn process_detail(
+    pub(super) fn row_detail(
         &self,
         row: TableRow,
         columns: &[ColumnSpec],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let (app, process) = self.identities(row)?;
-        let key = app.key.to_string();
         // Reuse the page's formatted cells, including unavailable and estimated
         // amounts. Skip the PID in the header and the optional trailing bar.
         let cells = self.table_row(usize::MAX, row, cx)?;
@@ -418,6 +418,23 @@ impl ApplicationsView {
                             .child(value),
                     )
             });
+        if let TableRow::App(i) = row {
+            let source = self.cpu_source()?;
+            let app = source.app(i);
+            return Some(
+                panel()
+                    .child(super::app_header(
+                        app.name,
+                        app.kind,
+                        app.processes.len(),
+                        app.path,
+                        &[],
+                    ))
+                    .child(div().flex().flex_col().children(figures)),
+            );
+        }
+        let (app, process) = self.identities(row)?;
+        let key = app.key.to_string();
         let mut detail = panel()
             .child(super::detail_heading(
                 process.name,

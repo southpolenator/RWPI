@@ -654,14 +654,20 @@ impl RootView {
             this.show(Screen::MemoryPools, cx)
         })
         .detach();
-        let applications = cx.new(|cx| ApplicationsView::new(window, cx));
+        let cpu = cx.new(CpuView::new);
+        let line_size = cpu.read(cx).last_level_line_size();
+        let applications = cx.new(|cx| ApplicationsView::new(window, line_size, cx));
         let root = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(root) = root.upgrade() {
                 let view = root.read(cx);
-                let applications = view.applications.read(cx);
-                applications.save_table_preferences();
-                save_window(window, view.screen.restore_id(applications.processes()), cx);
+                let applications = view.applications.clone();
+                let screen = view.screen;
+                let processes = applications.update(cx, |app, _| {
+                    app.retry_table_save();
+                    app.processes()
+                });
+                save_window(window, screen.restore_id(processes), cx);
             }
             true
         });
@@ -698,7 +704,7 @@ impl RootView {
             screen: Screen::Overview,
             last_screens: Vec::new(),
             overview,
-            cpu: cx.new(CpuView::new),
+            cpu,
             memory,
             pools: cx.new(|cx| PoolsView::new(window, cx)),
             drivers: cx.new(|cx| DriversView::new(window, cx)),
@@ -844,7 +850,8 @@ impl RootView {
         self.relaunching = true;
         // The elevated copy starts before this window is removed, and
         // removing it bypasses the normal close callback.
-        self.applications.read(cx).save_table_preferences();
+        self.applications
+            .update(cx, |app, _| app.retry_table_save());
         cx.notify();
         let (maximized, bounds) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (false, b),

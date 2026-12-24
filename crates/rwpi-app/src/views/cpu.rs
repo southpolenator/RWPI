@@ -136,6 +136,10 @@ impl Speeds {
 }
 
 impl CpuView {
+    pub(crate) fn last_level_line_size(&self) -> Option<u16> {
+        self.info.as_ref()?.last_level_line_size()
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let info = cpu_info()
             .inspect_err(|e| tracing::warn!("processor information unavailable: {e:#}"))

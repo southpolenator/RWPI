@@ -50,6 +50,7 @@ fn compare(a: &CpuUse, b: &CpuUse, column: Column) -> Ordering {
         Column::Threads => a.threads.cmp(&b.threads),
         Column::Handles => a.handles.cmp(&b.handles),
         Column::Switches => a.context_switches.total_cmp(&b.context_switches),
+        Column::HardFaults => a.hard_faults.total_cmp(&b.hard_faults),
         Column::Faults => a.page_faults.total_cmp(&b.page_faults),
         Column::Io => a.io().total_cmp(&b.io()),
         Column::CpuTime => a.cpu_time.cmp(&b.cpu_time),
@@ -102,6 +103,7 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
         col(Column::Handles, tr::handles(), COL_COUNT),
         col(Column::Switches, tr::switches_s(), COL_RATE).tip(tr::switches_tip()),
         col(Column::Faults, tr::faults_s(), COL_RATE).tip(tr::faults_tip()),
+        col(Column::HardFaults, tr::hard_faults_s(), 112.).tip(tr::faults_tip()),
         col(Column::Io, "I/O/s", COL_COUNT).tip(tr::io_tip()),
         col(Column::CpuTime, tr::cpu_time(), COL_TIME).tip(tr::processor_time_tip()),
     ]
@@ -212,6 +214,7 @@ fn cells(row: RowCells, usage: &CpuUse, height: f32) -> RowCells {
         .child(cell(format_count(u64::from(usage.handles))))
         .child(cell(format_rate(usage.context_switches)))
         .child(cell(format_rate(usage.page_faults)))
+        .child(cell(format_rate(usage.hard_faults)))
         .child(cell(format_rate(usage.io())))
         .child(cell(format_cpu_time(usage.cpu_time)))
         .child(bar_cell(parts(usage), px(height)))
