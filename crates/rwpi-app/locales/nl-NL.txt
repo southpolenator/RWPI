@@ -522,6 +522,7 @@ npu_speed_tip = NPU-statistieken, ~20 µs per meting.
 bluetooth_speed_tip = Bluetooth-tellers, ~0,2 ms per meting. Verbonden apparaten alleen bij gewijzigde verbindingen.
 power_speed_tip = Energietellers, batterijstatus en thermische zones, ~1 ms per meting.
 reset = Herstellen
+reset_column_layout = Kolombreedtes en volgorde herstellen
 theme = Thema
 colors = Kleuren
 theme_tip = "Als systeem" volgt de app-modus van Windows (Instellingen › Persoonlijke instellingen › Kleuren) en verandert mee.

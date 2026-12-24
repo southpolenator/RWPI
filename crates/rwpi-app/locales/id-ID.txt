@@ -522,6 +522,7 @@ npu_speed_tip = Statistik NPU sekitar 20 µs per pembacaan.
 bluetooth_speed_tip = Penghitung Bluetooth sekitar 0,2 ms per pembacaan. Perangkat yang terhubung hanya diperiksa jika koneksi berubah.
 power_speed_tip = Penghitung energi, status baterai, dan zona termal sekitar 1 ms per pembacaan.
 reset = Atur ulang
+reset_column_layout = Atur ulang lebar dan urutan kolom
 theme = Tema
 colors = Warna
 theme_tip = “Ikuti sistem” mengikuti mode aplikasi Windows (Pengaturan › Personalisasi › Warna) dan berubah bersamanya.

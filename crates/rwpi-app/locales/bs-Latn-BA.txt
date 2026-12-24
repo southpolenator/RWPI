@@ -522,6 +522,7 @@ npu_speed_tip = Statistika NPU-a, oko 20 µs po očitanju.
 bluetooth_speed_tip = Brojači Bluetootha, oko 0,2 ms po očitanju. Povezani uređaji samo pri promjeni veza.
 power_speed_tip = Brojači energije, stanje baterije i termalne zone, oko 1 ms po očitanju.
 reset = Vrati početno
+reset_column_layout = Vrati početne širine i redoslijed kolona
 theme = Tema
 colors = Boje
 theme_tip = „Kao sistem” prati promjene načina prikaza aplikacija u sistemu Windows (Postavke › Personalizacija › Boje).

@@ -522,6 +522,7 @@ npu_speed_tip = NPU 통계는 읽을 때마다 약 20µs 걸립니다.
 bluetooth_speed_tip = Bluetooth 카운터는 읽을 때마다 약 0.2ms 걸립니다. 연결된 장치는 연결이 변경될 때만 확인합니다.
 power_speed_tip = 에너지 카운터, 배터리 상태 및 열 영역은 읽을 때마다 약 1ms 걸립니다.
 reset = 초기화
+reset_column_layout = 열 너비 및 순서 초기화
 theme = 테마
 colors = 색
 theme_tip = ‘시스템 설정 사용’을 선택하면 Windows 앱 모드(설정 › 개인 설정 › 색)에 맞춰 자동으로 바뀝니다.

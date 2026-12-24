@@ -522,6 +522,7 @@ npu_speed_tip = NPU-statisztikák, ~20 µs olvasásonként.
 bluetooth_speed_tip = Bluetooth-számlálók, ~0,2 ms olvasásonként. A csatlakoztatott eszközök listája csak a kapcsolatok változásakor.
 power_speed_tip = Energiaszámlálók, akkumulátorállapot és hőzónák, ~1 ms olvasásonként.
 reset = Alaphelyzet
+reset_column_layout = Oszlopszélességek és sorrend visszaállítása
 theme = Téma
 colors = Színek
 theme_tip = A „Rendszer szerint” beállítás a Windows alkalmazásmódját követi (Gépház › Személyre szabás › Színek), és vele együtt vált.

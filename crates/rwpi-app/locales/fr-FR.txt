@@ -522,6 +522,7 @@ npu_speed_tip = Statistiques du NPU, ≈20 µs par relevé.
 bluetooth_speed_tip = Compteurs Bluetooth, ≈0,2 ms par relevé. Liste des appareils actualisée à chaque changement de connexion.
 power_speed_tip = Compteurs d’énergie, état de la batterie et zones thermiques, ≈1 ms par relevé.
 reset = Réinitialiser
+reset_column_layout = Réinitialiser la largeur et l’ordre des colonnes
 theme = Thème
 colors = Couleurs
 theme_tip = « Selon le système » suit le mode des applications Windows (Paramètres › Personnalisation › Couleurs) et ses changements.

@@ -88,6 +88,10 @@ impl TablePreferences {
         }
     }
 
+    pub(super) fn reset_layout(&mut self, processes: bool, page: Page, period: bool) {
+        *self.edit_layout(processes, page, period) = Layout::default();
+    }
+
     pub(super) fn order(&self, processes: bool, page: Page, columns: &[ColumnSpec]) -> Sort {
         let available = |column| columns.iter().any(|spec| spec.column == column);
         // Period, hardware and elevation can all change which metrics are
@@ -252,6 +256,26 @@ mod tests {
             Column::Name
         );
         assert!(!restored.changed);
+    }
+
+    #[test]
+    fn reset_removes_only_the_selected_layout_on_save() {
+        let other = "process_tree = on\n\
+                     applications.summary = Cpu desc\n\
+                     applications.summary.period = Name Npu:84 Cpu\n\
+                     applications.cpu.live = Name Cpu:96\n\
+                     processes.summary.live = Name Pid:75 Gpu\n";
+        let mut saved = TablePreferences::parse(&format!(
+            "{other}applications.summary.live = Kind Name:240 Gpu:120 Cpu\n"
+        ));
+        saved.reset_layout(false, Page::Summary, false);
+        assert!(saved.changed);
+        assert_eq!(saved.format(), other);
+        let restored = TablePreferences::parse(&saved.format());
+        assert_eq!(
+            restored.layout(false, Page::Summary, false),
+            &Layout::default()
+        );
     }
 
     #[test]

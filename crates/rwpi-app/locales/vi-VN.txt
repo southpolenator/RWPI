@@ -522,6 +522,7 @@ npu_speed_tip = Thống kê NPU mất khoảng 20 µs mỗi lần đọc.
 bluetooth_speed_tip = Bộ đếm Bluetooth mất khoảng 0,2 ms mỗi lần đọc. Chỉ kiểm tra thiết bị đang kết nối khi kết nối thay đổi.
 power_speed_tip = Bộ đếm năng lượng, trạng thái pin và vùng nhiệt mất khoảng 1 ms mỗi lần đọc.
 reset = Đặt lại
+reset_column_layout = Đặt lại độ rộng và thứ tự cột
 theme = Chủ đề
 colors = Màu
 theme_tip = “Theo hệ thống” tự chuyển theo chế độ ứng dụng của Windows (Cài đặt › Cá nhân hóa › Màu).

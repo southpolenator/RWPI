@@ -522,6 +522,7 @@ npu_speed_tip = NPU-tilastot, ~20 µs lukukertaa kohti.
 bluetooth_speed_tip = Bluetooth-laskurit, ~0,2 ms lukukertaa kohti. Yhdistetyt laitteet vain yhteyksien muuttuessa.
 power_speed_tip = Energialaskurit, akun tila ja lämpövyöhykkeet, ~1 ms lukukertaa kohti.
 reset = Palauta
+reset_column_layout = Palauta sarakkeiden leveydet ja järjestys
 theme = Teema
 colors = Värit
 theme_tip = "Järjestelmän mukaan" seuraa Windowsin sovellustilaa (Asetukset › Mukauttaminen › Värit) ja vaihtuu sen mukana.

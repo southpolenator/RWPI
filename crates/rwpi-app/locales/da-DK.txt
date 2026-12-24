@@ -522,6 +522,7 @@ npu_speed_tip = NPU-statistik, ~20 µs pr. aflæsning.
 bluetooth_speed_tip = Bluetooth-tællere, ~0,2 ms pr. aflæsning. Tilsluttede enheder kun ved ændrede forbindelser.
 power_speed_tip = Energitællere, batteritilstand og termiske zoner, ~1 ms pr. aflæsning.
 reset = Nulstil
+reset_column_layout = Nulstil kolonnebredder og rækkefølge
 theme = Tema
 colors = Farver
 theme_tip = "Som systemet" følger apptilstanden i Windows (Indstillinger › Personlig tilpasning › Farver) og skifter med den.

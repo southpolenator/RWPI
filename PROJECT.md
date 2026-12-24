@@ -479,9 +479,10 @@ catalog. Check long headings, tooltips and controls in the app too.
   `.period` entries per list and page. Each entry lists column keys in
   display order with optional widths in logical pixels, e.g.
   `Name Kind Cpu:96 Processes User`. Hidden columns retain their settings.
-  `applications/layout.rs` applies the saved order within the frozen and
-  scrolling sections, retaining
-  each column's original cell index for all rows including totals.
+  The header context menu resets widths and order by clearing just that
+  layout, preserving the page's shared sort. `applications/layout.rs` applies
+  the saved order within the frozen and scrolling sections, retaining each
+  column's original cell index for all rows including totals.
   A child's double chevron or P jumps to that instance in Processes. A jump to
   a process or its owner reveals the row and clears filters if it was hidden.
   `applications/processes.rs` sorts the page's processes across groups,

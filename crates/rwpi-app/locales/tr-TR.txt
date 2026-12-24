@@ -522,6 +522,7 @@ npu_speed_tip = NPU istatistikleri, okuma başına ~20 µs.
 bluetooth_speed_tip = Bluetooth sayaçları, okuma başına ~0,2 ms. Bağlı cihazlar yalnızca bağlantılar değiştiğinde okunur.
 power_speed_tip = Enerji sayaçları, pil durumu ve termal bölgeler, okuma başına ~1 ms.
 reset = Sıfırla
+reset_column_layout = Sütun genişliklerini ve sırasını sıfırla
 theme = Tema
 colors = Renkler
 theme_tip = "Sistemle aynı" Windows uygulama modunu (Ayarlar › Kişiselleştirme › Renkler) izler ve onunla birlikte değişir.

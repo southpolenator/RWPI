@@ -522,6 +522,7 @@ npu_speed_tip = Statistici NPU, ~20 µs pe citire.
 bluetooth_speed_tip = Contoare Bluetooth, ~0,2 ms pe citire. Dispozitivele conectate doar la schimbarea conexiunilor.
 power_speed_tip = Contoare de energie, starea bateriei și zone termice, ~1 ms pe citire.
 reset = Resetați
+reset_column_layout = Resetați lățimea și ordinea coloanelor
 theme = Temă
 colors = Culori
 theme_tip = „Ca în sistem” urmează modul aplicațiilor din Windows (Setări › Personalizare › Culori) și modificările lui.

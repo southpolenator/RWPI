@@ -522,6 +522,7 @@ npu_speed_tip = NPU statistics, ~20 µs a reading.
 bluetooth_speed_tip = Bluetooth counters, ~0.2 ms a reading; which devices are connected only when the connections change.
 power_speed_tip = Energy counters, the battery's state and thermal zones, ~1 ms a reading.
 reset = Reset
+reset_column_layout = Reset column widths and order
 theme = Theme
 colors = Colors
 theme_tip = "As system" follows Windows' app mode (Settings › Personalization › Colors) and switches with it.

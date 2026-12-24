@@ -522,6 +522,7 @@ npu_speed_tip = NPU-Statistik, ca. 20 µs je Messung.
 bluetooth_speed_tip = Bluetooth-Zähler, ca. 0,2 ms je Messung. Verbundene Geräte nur bei Verbindungsänderungen.
 power_speed_tip = Energiezähler, Akkustatus und Temperaturzonen, ca. 1 ms je Messung.
 reset = Zurücksetzen
+reset_column_layout = Spaltenbreiten und Reihenfolge zurücksetzen
 theme = Design
 colors = Farben
 theme_tip = „Wie System“ folgt dem Windows-App-Modus (Einstellungen › Personalisierung › Farben) auch bei Änderungen.

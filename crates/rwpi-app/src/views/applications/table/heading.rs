@@ -4,7 +4,10 @@ use gpui::{
     div, prelude::*, px, rems, rgb, AnyElement, App, Div, Entity, Focusable, FontWeight,
     WeakEntity, Window,
 };
-use gpui_component::table::TableState;
+use gpui_component::{
+    menu::{ContextMenuExt, PopupMenuItem},
+    table::TableState,
+};
 
 use super::{drag, AppsTable, Column, Figure, TableCol};
 use crate::{
@@ -88,7 +91,29 @@ impl RenderOnce for Heading {
                 });
             })
         });
+        let view = delegate.view.clone();
         drag::source(header, &self.table, self.index, preview, cx)
+            .context_menu(move |menu, _, cx| {
+                let Some(entity) = view.upgrade() else {
+                    return menu;
+                };
+                let current = entity.read(cx);
+                let (processes, page, period) =
+                    (current.processes, current.page, current.since_clear());
+                let layout = current.preferences.layout(processes, page, period);
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new(tr::reset_column_layout())
+                        .disabled(*layout == Default::default())
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.preferences.reset_layout(processes, page, period);
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+            .occlude(true)
     }
 }
 

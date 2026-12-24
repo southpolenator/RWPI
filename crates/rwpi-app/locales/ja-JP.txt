@@ -522,6 +522,7 @@ npu_speed_tip = NPU 統計は 1 回約 20 マイクロ秒。
 bluetooth_speed_tip = Bluetooth カウンターは 1 回約 0.2 ミリ秒。接続デバイスは接続状態の変化時のみ取得します。
 power_speed_tip = エネルギーカウンター、バッテリー状態、サーマルゾーンは 1 回約 1 ミリ秒。
 reset = リセット
+reset_column_layout = 列の幅と順序をリセット
 theme = テーマ
 colors = 色
 theme_tip = 「システムに従う」は Windows のアプリモード（設定 › 個人用設定 › 色）に合わせて切り替わります。

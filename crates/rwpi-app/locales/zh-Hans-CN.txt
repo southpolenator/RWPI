@@ -522,6 +522,7 @@ npu_speed_tip = NPU 统计每次读取约需 20 微秒。
 bluetooth_speed_tip = 蓝牙计数器每次读取约需 0.2 毫秒。仅在连接变化时读取已连接设备列表。
 power_speed_tip = 能耗计数器、电池状态和温控区域每次读取约需 1 毫秒。
 reset = 重置
+reset_column_layout = 重置列宽和列顺序
 theme = 主题
 colors = 颜色
 theme_tip = “跟随系统”会随 Windows 应用模式（设置 › 个性化 › 颜色）自动切换。

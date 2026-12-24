@@ -522,6 +522,7 @@ npu_speed_tip = Statistiky NPU, ~20 µs na čtení.
 bluetooth_speed_tip = Čítače Bluetooth, ~0,2 ms na čtení. Seznam připojených zařízení jen při změně připojení.
 power_speed_tip = Čítače energie, stav baterie a teplotní zóny, ~1 ms na čtení.
 reset = Obnovit výchozí
+reset_column_layout = Obnovit výchozí šířky a pořadí sloupců
 theme = Motiv
 colors = Barvy
 theme_tip = Volba „Podle systému“ sleduje režim aplikací Windows (Nastavení › Přizpůsobení › Barvy) a mění se s ním.

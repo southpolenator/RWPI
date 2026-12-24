@@ -215,7 +215,8 @@ are calculated. Hover over **Type** for a guide to the category icons.
 
 RWPI remembers widths and order separately for each resource page in
 **Applications** and **Processes**, with separate layouts for **Last refresh**
-and **Since clear**.
+and **Since clear**. Right-click any heading and choose **Reset column
+widths and order** to restore just that layout. The sort order stays the same.
 
 By default, totals appear below the column labels, including in **Since clear**.
 The name column counts the applications or processes matching the current
