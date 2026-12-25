@@ -7,6 +7,67 @@
 //! or an adapter connects, disconnects or appears. Sockets and their owning
 //! processes come from `GetExtendedTcpTable` / `GetExtendedUdpTable`.
 
+/// A blocking reverse lookup. The caller schedules this off the UI thread.
+#[cfg(windows)]
+pub fn hostname(endpoint: std::net::SocketAddr) -> Option<String> {
+    use windows::Win32::Networking::WinSock::{
+        GetNameInfoW, WSACleanup, WSAStartup, AF_INET, AF_INET6, NI_NAMEREQD, SOCKADDR,
+        SOCKADDR_IN, SOCKADDR_IN6, WSADATA,
+    };
+
+    let mut v4 = SOCKADDR_IN::default();
+    let mut v6 = SOCKADDR_IN6::default();
+    let (address, length) = match endpoint {
+        std::net::SocketAddr::V4(addr) => {
+            v4.sin_family = AF_INET;
+            v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.ip().octets());
+            (
+                std::ptr::from_ref(&v4).cast::<SOCKADDR>(),
+                std::mem::size_of_val(&v4),
+            )
+        }
+        std::net::SocketAddr::V6(addr) => {
+            v6.sin6_family = AF_INET6;
+            v6.sin6_addr.u.Byte = addr.ip().octets();
+            v6.Anonymous.sin6_scope_id = addr.scope_id();
+            (
+                std::ptr::from_ref(&v6).cast::<SOCKADDR>(),
+                std::mem::size_of_val(&v6),
+            )
+        }
+    };
+    let mut name = [0u16; 1025];
+    // SAFETY: Both address buffers live through the call. Family and length
+    // describe the initialized buffer, and the binding passes the output slice's
+    // capacity. Each successful Winsock startup is balanced on this thread.
+    let status = unsafe {
+        if WSAStartup(0x0202, &mut WSADATA::default()) != 0 {
+            return None;
+        }
+        let status = GetNameInfoW(
+            address,
+            windows::Win32::Networking::WinSock::socklen_t(length as i32),
+            Some(&mut name),
+            None,
+            NI_NAMEREQD as i32,
+        );
+        let _ = WSACleanup();
+        status
+    };
+    if status != 0 {
+        return None;
+    }
+    let length = name.iter().position(|&c| c == 0)?;
+    String::from_utf16(&name[..length])
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(windows))]
+pub fn hostname(_: std::net::SocketAddr) -> Option<String> {
+    None
+}
+
 #[cfg(windows)]
 pub use imp::{sockets, NetworkCollector};
 #[cfg(not(windows))]

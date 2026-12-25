@@ -25,7 +25,7 @@ use crate::{
         choice,
         table::{self, ListColumn, ListTable},
         tooltip,
-        widgets::{figures, muted, Figure},
+        widgets::Figure,
     },
     theme,
 };
@@ -101,13 +101,13 @@ impl Col {
             Col::PagedInRam => tr::tag_resident_tip(),
             Col::Allocations => tr::allocations_not_freed_yet(),
             Col::Description => tr::tag_description_tip(),
-            Col::Tag => return None,
+            Col::Tag => tr::pools_tip(),
         })
     }
 
     fn width(self) -> f32 {
         match self {
-            Col::Tag => 80.,
+            Col::Tag => 138.,
             Col::Owner => 240.,
             Col::Description => DESCRIPTION_MIN,
             Col::PagedInRam => 120.,
@@ -217,6 +217,10 @@ impl ListColumn for Col {
         Col::label(self)
     }
 
+    fn text(self, row: &Row) -> String {
+        self.text(row)
+    }
+
     fn icon(self) -> &'static str {
         match self {
             Col::Tag => assets::TAG_ICON,
@@ -246,7 +250,7 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(self, r: &Row, id: usize) -> AnyElement {
+    fn cell(self, r: &Row, id: usize, _: &Context<TableState<ListTable<Self>>>) -> AnyElement {
         let cell = table::cell(self.text(r), self.right())
             .id(("pool-cell", id))
             .when(
@@ -316,41 +320,66 @@ fn filter(query: &str, show: Show) -> impl Fn(&Row) -> bool + 'static {
 
 /// The listed tags' sums, against the System view's Kernel & drivers figures
 /// (`ram`: a snapshot taken with the reading).
-fn summary(table: &PoolsTable, memory: &KernelMemory, ram: Option<&MemoryCounters>) -> Vec<Figure> {
+fn summary(
+    table: &PoolsTable,
+    memory: &KernelMemory,
+    ram: Option<&MemoryCounters>,
+) -> Vec<Figure<Col>> {
     let listed: Vec<&Row> = table.listed().collect();
     let sum = |f: fn(&Row) -> u64| listed.iter().map(|r| f(r)).sum::<u64>();
     let of = |bytes: Option<u64>, what: &str| bytes.map(|b| tr::of_what(what, format_bytes(b)));
     let all = table.all().len();
     let paged_in_ram = match &memory.pages {
         Some(_) => Figure::new(
+            Col::PagedInRam,
             tr::paged_pool_in_ram(),
             format_bytes(sum(|r| r.paged_resident.unwrap_or(0))),
         )
         .tip(tr::tags_resident_tip()),
-        None => Figure::new(tr::paged_pool_in_ram(), "–").tip(tr::tags_system_tip(
-            memory
-                .pages_missing
-                .as_deref()
-                .unwrap_or(tr::not_read_lower()),
-        )),
+        None => {
+            Figure::new(Col::PagedInRam, tr::paged_pool_in_ram(), "–").tip(tr::tags_system_tip(
+                memory
+                    .pages_missing
+                    .as_deref()
+                    .unwrap_or(tr::not_read_lower()),
+            ))
+        }
     };
     vec![
-        Figure::new(tr::tags(), listed.len().to_string())
+        Figure::new(Col::Tag, tr::tags(), listed.len().to_string())
             .of((listed.len() != all).then(|| tr::of_all(all))),
-        Figure::new(tr::non_paged_pool(), format_bytes(sum(|r| r.tag.nonpaged)))
-            .of(of(ram.map(|c| c.pool_nonpaged), ""))
-            .tip(tr::tags_nonpaged_tip()),
-        Figure::new(tr::paged_pool(), format_bytes(sum(|r| r.tag.paged)))
-            .of(of(Some(memory.paged_total), tr::committed_suffix()))
-            .tip(tr::tags_paged_tip()),
+        Figure::new(
+            Col::Total,
+            tr::allocated(),
+            format_bytes(sum(|r| r.tag.total())),
+        ),
+        Figure::new(
+            Col::NonPaged,
+            tr::non_paged_pool(),
+            format_bytes(sum(|r| r.tag.nonpaged)),
+        )
+        .of(of(ram.map(|c| c.pool_nonpaged), ""))
+        .tip(tr::tags_nonpaged_tip()),
+        Figure::new(
+            Col::Paged,
+            tr::paged_pool(),
+            format_bytes(sum(|r| r.tag.paged)),
+        )
+        .of(of(Some(memory.paged_total), tr::committed_suffix()))
+        .tip(tr::tags_paged_tip()),
         paged_in_ram.of(of(ram.map(|c| c.pool_paged_resident), "")),
-        Figure::new(tr::allocations(), sum(|r| r.tag.allocations()).to_string())
-            .tip(tr::tags_allocations_tip()),
+        Figure::new(
+            Col::Allocations,
+            tr::allocations(),
+            sum(|r| r.tag.allocations()).to_string(),
+        )
+        .tip(tr::tags_allocations_tip()),
     ]
 }
 
 pub struct PoolsView {
     feed: KernelFeed,
+    picker: table::Picker<Self>,
     table: Entity<TableState<PoolsTable>>,
     query_input: Entity<InputState>,
     query: String,
@@ -362,7 +391,7 @@ pub struct PoolsView {
 
 impl PoolsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let table = cx.new(|cx| table::state(TableState::new(new_table(), window, cx)));
+        let table = table::list(new_table(), window, cx);
         let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter()));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -374,6 +403,7 @@ impl PoolsView {
         let feed = KernelFeed::new(cx, |view: &mut Self, cx| view.update(cx));
         let mut view = Self {
             feed,
+            picker: table::Picker::new(window, cx, |view| &mut view.picker),
             table,
             query_input,
             query: String::new(),
@@ -397,6 +427,7 @@ impl PoolsView {
     }
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.language_changed(window, cx);
         self.query_input.update(cx, |input, cx| {
             input.set_placeholder(tr::filter(), window, cx);
         });
@@ -434,23 +465,18 @@ impl PoolsView {
         cx.notify();
     }
 
-    /// What the table shows, and the listed tags' sums against the System
-    /// view's figures.
-    fn header(&self, memory: &KernelMemory, cx: &App) -> Div {
-        let ram = self.feed.ram(cx);
-        let table = self.table.read(cx).delegate();
-        div()
-            .flex_none()
-            .px_4()
-            .pb_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(muted(tr::pools_tip()))
-            .child(figures(
-                "pools-summary",
-                summary(table, memory, ram.as_deref().map(|s| &s.counters)),
-            ))
+    pub fn refresh_button(&self, cx: &mut Context<Self>) -> Div {
+        self.feed
+            .refresh_button("pools-refresh", cx, |view: &mut Self| &mut view.feed)
+    }
+
+    fn show_column(&mut self, col: Col, visible: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            if table.delegate_mut().show_column(col, visible) {
+                table.refresh(cx);
+            }
+        });
+        cx.notify();
     }
 
     fn footer(&self, memory: &KernelMemory) -> Stateful<Div> {
@@ -533,7 +559,16 @@ impl Render for PoolsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show = self.show;
         let width = self.table_width;
+        let ram = self.feed.ram(cx);
         self.table.update(cx, |table, cx| {
+            if let Some(memory) = self.feed.kernel() {
+                let figures = summary(
+                    table.delegate(),
+                    memory,
+                    ram.as_deref().map(|s| &s.counters),
+                );
+                table.delegate_mut().set_totals(figures);
+            }
             if table.delegate_mut().set_width(width) {
                 table.refresh(cx);
             }
@@ -543,6 +578,7 @@ impl Render for PoolsView {
             .px_4()
             .py_3()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
@@ -578,10 +614,9 @@ impl Render for PoolsView {
                     )),
             )
             .child(div().flex_1())
-            .child(
-                self.feed
-                    .refresh_button("pools-refresh", cx, |view: &mut Self| &mut view.feed),
-            );
+            .when(self.feed.kernel().is_some(), |d| {
+                d.child(self.picker.button(width < px(700.), cx))
+            });
         let message = |text: String| {
             div()
                 .p_4()
@@ -590,43 +625,33 @@ impl Render for PoolsView {
                 .child(SharedString::from(text))
                 .into_any_element()
         };
-        let (body, footer, header) = match (self.feed.kernel(), self.feed.error()) {
+        let (body, footer) = match (self.feed.kernel(), self.feed.error()) {
             (Some(memory), _) => (
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .border_t_1()
-                    .border_color(rgb(theme::border()))
+                    .min_w(px(0.))
                     .relative()
                     .child(table::measure(cx.entity().downgrade(), |v: &mut Self| {
                         &mut v.table_width
                     }))
-                    .child(table::table(&self.table))
+                    .child(table::table(&self.table).header_row_height(table::TOTALS_HEIGHT))
                     .into_any_element(),
                 Some(self.footer(memory)),
-                Some(self.header(memory, cx)),
             ),
-            (None, Some(error)) => (message(tr::pools_error(error)), None, None),
-            (None, None) => (
-                message(tr::reading_pool_tags_and_drivers().into()),
-                None,
-                None,
-            ),
+            (None, Some(error)) => (message(tr::pools_error(error)), None),
+            (None, None) => (message(tr::reading_pool_tags_and_drivers().into()), None),
         };
-        let frame = div()
+        div()
             .size_full()
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::panel()))
-            .overflow_hidden()
             .child(controls)
-            .children(header)
-            .child(body)
-            .children(footer);
-        div().size_full().p_4().pt_0().child(frame)
+            .child(table::body(
+                body,
+                self.picker.panel(&self.table, None, Self::show_column, cx),
+            ))
+            .children(footer)
     }
 }
 
@@ -723,6 +748,25 @@ mod tests {
     }
 
     #[test]
+    fn visibility_survives_refresh_and_the_sort_always_has_a_visible_column() {
+        let mut table = table();
+        assert!(table.show_column(Col::Total, false));
+        assert_eq!(table.sort(), (Col::Tag, false));
+        let rows = Arc::new(rows(&memory()));
+        assert!(!table.set_rows(rows.clone(), columns(false)));
+        assert!(!table.columns().contains(&Col::Total));
+        assert!(table.set_rows(rows.clone(), columns(true)));
+        for col in columns(false) {
+            table.show_column(col, false);
+        }
+        assert_eq!(table.columns(), &[Col::PagedInRam]);
+        assert!(!table.show_column(Col::PagedInRam, false));
+        assert!(table.set_rows(rows, columns(false)));
+        assert_eq!(table.columns(), &[Col::Tag]);
+        assert_eq!(table.sort(), (Col::Tag, false));
+    }
+
+    #[test]
     fn header_clicks_sort_largest_first_then_reversed() {
         let mut table = table();
         let tag = table.columns().iter().position(|&c| c == Col::Tag).unwrap();
@@ -740,7 +784,7 @@ mod tests {
             pool_paged_resident: 4096,
             ..Default::default()
         };
-        let value = |figures: &[Figure], label: &str| {
+        let value = |figures: &[Figure<Col>], label: &str| {
             let f = figures.iter().find(|f| f.label == label).unwrap();
             (f.value.clone(), f.of.clone())
         };
@@ -752,6 +796,7 @@ mod tests {
             (format_bytes(35), Some(format!("of {}", format_bytes(2048))))
         );
         assert_eq!(value(&all, "Paged pool").0, format_bytes(106));
+        assert_eq!(value(&all, "Allocated").0, format_bytes(141));
         // Not elevated: no paged pool in RAM per tag, but Windows' figure.
         assert_eq!(
             value(&all, "Paged pool in RAM"),

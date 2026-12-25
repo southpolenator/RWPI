@@ -13,7 +13,7 @@ use rwpi_data::model::app_energy::AppsEnergy;
 use rwpi_data::model::attribution::Attribution;
 use rwpi_data::model::disk::AppsDisk;
 use rwpi_data::model::gpu::{AppsGpu, GpuAllocation};
-use rwpi_data::model::network::AppsNetwork;
+use rwpi_data::model::network::{AppsNetwork, OwnedSocket};
 use rwpi_data::model::npu::AppsNpu;
 use rwpi_data::model::power::EnergyEstimate;
 use rwpi_data::provider::apps::{self, Control, MemoryPeriod, Options, PowerPeriod, Reading};
@@ -61,6 +61,13 @@ fn apply_settings(options: &mut Options, settings: &Settings) {
     options.traces_always = settings.traces == Traces::Always;
 }
 
+/// Keep the process identities from the same pass, even if a newer CPU
+/// reading arrives before the view sees the sockets.
+pub struct Ports {
+    pub sockets: Vec<OwnedSocket>,
+    pub cpu: Arc<AppsCpu>,
+}
+
 pub struct AppsData {
     pub ancestry: Arc<rwpi_data::model::process_map::Ancestry>,
     pub process_icons: Arc<rwpi_data::collectors::icon::ProcessIcons>,
@@ -74,6 +81,7 @@ pub struct AppsData {
     memory: Option<Part<Attribution>>,
     pub memory_period: Option<Arc<MemoryPeriod>>,
     network: Option<Part<AppsNetwork>>,
+    pub ports: Option<Part<Result<Ports, String>>>,
     disk: Option<Part<AppsDisk>>,
     npu: Option<Part<AppsNpu>>,
     gpu: Option<Part<AppsGpu>>,
@@ -134,6 +142,7 @@ impl AppsData {
             memory: None,
             memory_period: None,
             network: None,
+            ports: None,
             disk: None,
             npu: None,
             gpu: None,
@@ -165,6 +174,13 @@ impl AppsData {
         }
         if let Some(cpu) = reading.cpu {
             self.cpu = Some(Part::new(cpu, taken, seq));
+        }
+        if let (Some(ports), Some(cpu)) = (reading.ports, &self.cpu) {
+            let snapshot = ports.map(|sockets| Ports {
+                sockets,
+                cpu: cpu.value.clone(),
+            });
+            self.ports = Some(Part::new(snapshot, taken, seq));
         }
         if let Some(period) = reading.period {
             self.period = Some(Part::new(period, taken, seq));

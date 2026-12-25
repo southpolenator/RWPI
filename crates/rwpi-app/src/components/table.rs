@@ -1,19 +1,109 @@
-//! One look for every table (Applications' pages, RAM › Pools and Drivers), on
+//! One look for Applications, Network › Ports, and RAM › Pools and Drivers, on
 //! gpui-component's `DataTable`: no borders or stripes, the first column frozen,
 //! header labels small and muted (the sorted one in the text colour, with ▾ or
-//! ▴), cells padding themselves, columns fixed by default, and one
+//! ▴), cells padding themselves, draggable dividers, and one
 //! column taking the width the others leave. Sorting is the view's: a click on
 //! a header sorts by it (amounts largest first, text A to Z), again reverses.
+
+mod picker;
+pub use picker::Picker;
 
 use std::sync::Arc;
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, AnyElement, App, Context, Div, Edges, Entity, IntoElement,
-    Pixels, SharedString, Stateful, WeakEntity, Window,
+    canvas, div, prelude::*, px, rgb, AnyElement, App, Context, Div, Edges, Entity, Focusable,
+    FontWeight, IntoElement, Pixels, SharedString, Stateful, WeakEntity, Window,
 };
-use gpui_component::table::{Column as TableColumn, DataTable, TableDelegate, TableState};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_component::table::{
+    Column as TableColumn, DataTable, TableDelegate, TableEvent, TableState,
+};
 
-use crate::{components::tooltip, i18n as tr, theme};
+use crate::{
+    components::{tooltip, widgets::Figure},
+    i18n as tr, theme,
+};
+
+pub fn refresh_stamp(
+    schedule: crate::provider::Schedule,
+    battery: bool,
+    narrow: bool,
+    updated_at: Option<rwpi_data::collectors::power::ClockTime>,
+) -> Div {
+    use crate::provider::Schedule;
+    let (schedule, full) = match schedule {
+        Schedule::Every(interval) if interval.as_secs() >= 60 => {
+            let minutes = interval.as_secs() / 60;
+            (tr::every_minutes(minutes), tr::refresh_minutes(minutes))
+        }
+        Schedule::Every(interval) => {
+            let seconds = interval.as_secs();
+            (tr::every_seconds(seconds), tr::refresh_seconds(seconds))
+        }
+        Schedule::Manual if battery => ("manual".into(), tr::battery_manual_refresh().into()),
+        Schedule::Manual => ("manual".into(), tr::manual_refresh().into()),
+    };
+    let chip = if battery && !narrow {
+        tr::on_battery_schedule(&schedule)
+    } else {
+        schedule
+    };
+    let updated = updated_at.map(|t| {
+        if narrow {
+            t.to_string()
+        } else {
+            tr::updated_at(t)
+        }
+    });
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(rgb(theme::text_muted()))
+        .child(
+            div()
+                .id("refresh-schedule")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .tooltip(tooltip::text(full))
+                .when(battery, |d| {
+                    d.child(div().size(px(6.)).rounded_sm().bg(rgb(theme::warning())))
+                })
+                .child(chip),
+        )
+        .children(updated)
+}
+
+pub fn frame() -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::panel()))
+        .overflow_hidden()
+}
+
+pub fn body(content: impl IntoElement, picker: Option<Div>) -> Div {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .border_t_1()
+        .border_color(rgb(theme::border()))
+        .child(content)
+        .children(picker)
+}
 
 /// A table state set up the shared way: the view selects and sorts.
 pub fn state<D: TableDelegate>(state: TableState<D>) -> TableState<D> {
@@ -87,6 +177,63 @@ pub fn header(
         // them. Keep the sort arrow visible and the full label available.
         .child(div().min_w(px(0.)).truncate().child(label.into()))
         .child(div().flex_none().child(arrow))
+}
+
+pub const TOTALS_HEIGHT: Pixels = px(40.);
+
+pub fn total_cell(cell: AnyElement) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::text()))
+        .line_height(px(18.))
+        .child(cell)
+}
+
+/// The same layout for list headings and the Applications drag preview.
+pub struct Heading {
+    pub index: usize,
+    pub label: &'static str,
+    pub right: bool,
+    pub sorted: Option<bool>,
+    pub width: Pixels,
+    pub inline: bool,
+}
+
+impl Heading {
+    pub fn content(&self, total: Option<AnyElement>, sortable: bool) -> Stateful<Div> {
+        // DataTable reserves 8 px for its sort icon. Include that space in
+        // the hover target while keeping the caption aligned with the cells.
+        let header = div()
+            .id(("heading", self.index))
+            .group("heading")
+            .w(self.width)
+            .h_full()
+            .flex_none()
+            .pr(px(8.))
+            .flex();
+        let caption = self::header(self.index, self.label, self.right, self.sorted)
+            .when(sortable, |d| {
+                d.group_hover("heading", |s| s.text_color(rgb(theme::text())))
+            });
+        let Some(total) = total else {
+            return header.child(caption);
+        };
+        // Extend the body's padded cell through DataTable's sort icon space.
+        let total = total_cell(total).mr(-px(8.)).min_w(px(0.));
+        if self.inline {
+            header
+                .items_center()
+                .child(caption.w_auto().flex_none().pr_0())
+                .child(total.flex_1().h_full())
+        } else {
+            header
+                .flex_col()
+                .justify_center()
+                .child(caption.h(px(16.)).line_height(px(16.)))
+                .child(total.h(px(18.)))
+        }
+    }
 }
 
 /// A sortable header: [`header`] with the pointer and hover of a button.
@@ -169,25 +316,41 @@ pub trait ListColumn: Copy + PartialEq + 'static {
     fn width(self) -> f32;
     /// Amounts: right-aligned, and sorted largest first on a first click.
     fn right(self) -> bool;
+    fn text(self, row: &Self::Row) -> String;
+    fn leading_width(self) -> f32 {
+        0.
+    }
     fn tooltip(self) -> Option<&'static str> {
         None
     }
     /// The order of two rows by this column, ascending.
     fn compare(self, a: &Self::Row, b: &Self::Row) -> std::cmp::Ordering;
     /// The cell of `row`; `id` is unique in the table (for tooltips).
-    fn cell(self, row: &Self::Row, id: usize) -> AnyElement;
+    fn cell(
+        self,
+        row: &Self::Row,
+        id: usize,
+        cx: &Context<TableState<ListTable<Self>>>,
+    ) -> AnyElement;
 }
 
 /// Whether a row is listed.
 type Keep<R> = Box<dyn Fn(&R) -> bool>;
 
-/// A table of rows the view hands over whole, filtered and sorted here: the
-/// RAM pages' lists.
+type DecorateRow<R> = Box<dyn Fn(Stateful<Div>, &R, &mut App) -> Stateful<Div>>;
+type RowMenu<R> = Box<dyn Fn(PopupMenu, &R, &App) -> PopupMenu>;
+
+/// A table of rows the view hands over whole, filtered and sorted here.
 pub struct ListTable<C: ListColumn> {
     all: Arc<Vec<C::Row>>,
     /// Indices into `all` of the listed rows, in the shown order.
     rows: Vec<usize>,
     columns: Vec<C>,
+    available: Vec<C>,
+    hidden: Vec<C>,
+    order: Vec<C>,
+    widths: Vec<(C, f32)>,
+    totals: Vec<Figure<C>>,
     /// The column sorted by, and whether descending.
     sort: (C, bool),
     /// The column taking the width the others leave, and its least width.
@@ -195,6 +358,9 @@ pub struct ListTable<C: ListColumn> {
     /// The table's width, as laid out.
     width: f32,
     keep: Keep<C::Row>,
+    decorate: Option<DecorateRow<C::Row>>,
+    menu: Option<RowMenu<C::Row>>,
+    menu_focus: Option<gpui::FocusHandle>,
     /// Message to show when the filter excludes every row.
     no_matches: fn() -> &'static str,
 }
@@ -205,22 +371,123 @@ impl<C: ListColumn> ListTable<C> {
             all: Arc::default(),
             rows: Vec::new(),
             columns: Vec::new(),
+            available: Vec::new(),
+            hidden: Vec::new(),
+            order: Vec::new(),
+            widths: Vec::new(),
+            totals: Vec::new(),
             sort,
             fill,
             width: 0.,
             keep: Box::new(|_| true),
+            decorate: None,
+            menu: None,
+            menu_focus: None,
             no_matches,
         }
     }
 
-    /// Lists `all` in `columns`; whether the columns changed, which needs the
-    /// table to lay them out again.
-    pub fn set_rows(&mut self, all: Arc<Vec<C::Row>>, columns: Vec<C>) -> bool {
-        self.all = all;
-        self.update_rows();
+    /// Attach selection and click handling to the current row, independent of sort order.
+    pub fn decorate_rows(
+        &mut self,
+        decorate: impl Fn(Stateful<Div>, &C::Row, &mut App) -> Stateful<Div> + 'static,
+    ) {
+        self.decorate = Some(Box::new(decorate));
+    }
+
+    pub fn menu_open(&self, window: &Window) -> bool {
+        self.menu_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window))
+    }
+
+    pub fn row_menu(&mut self, menu: impl Fn(PopupMenu, &C::Row, &App) -> PopupMenu + 'static) {
+        self.menu = Some(Box::new(menu));
+    }
+
+    pub fn set_totals(&mut self, totals: Vec<Figure<C>>) {
+        self.totals = totals;
+    }
+
+    pub fn show_column(&mut self, col: C, visible: bool) -> bool {
+        if self.hidden.contains(&col) != visible || (!visible && self.columns.len() == 1) {
+            return false;
+        }
+        if visible {
+            self.hidden.retain(|&c| c != col);
+        } else {
+            self.hidden.push(col);
+        }
+        self.sync_columns()
+    }
+
+    fn sync_columns(&mut self) -> bool {
+        let mut columns = self.available.clone();
+        if !self.order.is_empty() {
+            columns.sort_by_key(|c| self.order.iter().position(|v| v == c).unwrap_or(usize::MAX));
+        }
+        columns.retain(|c| !self.hidden.contains(c));
+        // A reading with fewer privileges can remove all chosen columns.
+        if columns.is_empty() {
+            if let Some(&first) = self.available.first() {
+                self.hidden.retain(|&c| c != first);
+                columns.push(first);
+            }
+        }
+        if !columns.contains(&self.sort.0) {
+            if let Some(&first) = columns.first() {
+                self.sort = (first, first.right());
+                self.update_rows();
+            }
+        }
         let changed = columns != self.columns;
         self.columns = columns;
         changed
+    }
+
+    /// Keep visibility, order and widths across samples, including when
+    /// Windows starts or stops reporting a privileged column.
+    pub fn set_rows(&mut self, all: Arc<Vec<C::Row>>, available: Vec<C>) -> bool {
+        self.all = all;
+        self.update_rows();
+        if self.available == available {
+            return false;
+        }
+        self.available = available;
+        self.sync_columns()
+    }
+
+    fn resize(&mut self, widths: &[Pixels]) {
+        for (&col, &width) in self.columns.iter().zip(widths) {
+            let width = f32::from(width);
+            if (self.width_of(col) - width).abs() >= 1. {
+                self.widths.retain(|&(c, _)| c != col);
+                self.widths.push((col, width));
+                // Only the dragged column changes. The filling column
+                // then takes what its neighbours leave.
+                break;
+            }
+        }
+    }
+
+    fn reorder(&mut self, from: usize, to: usize) {
+        if from == 0 || to == 0 || from >= self.columns.len() || to >= self.columns.len() {
+            return;
+        }
+        let col = self.columns.remove(from);
+        self.columns.insert(to, col);
+        // Preserve the positions of hidden columns when moving a visible one.
+        let mut order = self.available.clone();
+        order.sort_by_key(|c| self.order.iter().position(|v| v == c).unwrap_or(usize::MAX));
+        let mut visible = self.columns.iter();
+        for slot in &mut order {
+            if !self.hidden.contains(slot) {
+                if let Some(&col) = visible.next() {
+                    *slot = col;
+                }
+            }
+        }
+        self.order = order;
     }
 
     /// Lists only the rows `keep` keeps.
@@ -237,6 +504,17 @@ impl<C: ListColumn> ListTable<C> {
         changed
     }
 
+    /// Refresh a column that does not affect filtering. Only re-sort if needed.
+    pub fn update_items(&mut self, column: C, update: impl FnMut(&mut C::Row))
+    where
+        C::Row: Clone,
+    {
+        Arc::make_mut(&mut self.all).iter_mut().for_each(update);
+        if self.sort.0 == column {
+            self.update_rows();
+        }
+    }
+
     pub fn all(&self) -> &[C::Row] {
         &self.all
     }
@@ -246,7 +524,6 @@ impl<C: ListColumn> ListTable<C> {
         self.rows.iter().map(|&i| &self.all[i])
     }
 
-    #[cfg(test)]
     pub fn columns(&self) -> &[C] {
         &self.columns
     }
@@ -284,20 +561,69 @@ impl<C: ListColumn> ListTable<C> {
         self.rows = rows;
     }
 
+    // The identifying column carries a row count, not a sum of the
+    // values in that column (especially important for port numbers).
+    fn header_value(&self, figure: &Figure<C>) -> String {
+        if self.available.first() == Some(&figure.column) {
+            let mut count = format!("{} · {}", figure.label, figure.value);
+            if let Some(of) = &figure.of {
+                count.push(' ');
+                count.push_str(of);
+            }
+            count
+        } else {
+            figure.value.clone()
+        }
+    }
+
+    fn preferred(&self, col: C) -> Option<f32> {
+        self.widths
+            .iter()
+            .find(|&&(c, _)| c == col)
+            .map(|&(_, w)| w)
+    }
+
     pub fn width_of(&self, col: C) -> f32 {
+        if let Some(width) = self.preferred(col) {
+            return width;
+        }
         match self.fill {
             Some((fill, min)) if fill == col => {
                 let others: f32 = self
                     .columns
                     .iter()
                     .filter(|&&c| c != fill)
-                    .map(|c| c.width())
+                    .map(|&c| self.preferred(c).unwrap_or_else(|| c.width()))
                     .sum();
                 fill_width(self.width, others, min)
             }
             _ => col.width(),
         }
     }
+}
+
+pub fn list<C: ListColumn, V: 'static>(
+    delegate: ListTable<C>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<TableState<ListTable<C>>> {
+    let table = cx.new(|cx| {
+        state(TableState::new(delegate, window, cx))
+            .col_resizable(true)
+            .col_movable(true)
+    });
+    cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+        table.update(cx, |table, cx| {
+            match event {
+                TableEvent::ColumnWidthsChanged(widths) => table.delegate_mut().resize(widths),
+                TableEvent::MoveColumn(from, to) => table.delegate_mut().reorder(*from, *to),
+                _ => return,
+            }
+            table.refresh(cx);
+        });
+    })
+    .detach();
+    table
 }
 
 impl<C: ListColumn> TableDelegate for ListTable<C> {
@@ -318,25 +644,136 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
             col.right(),
             col_ix == 0,
         )
+        .resizable(true)
+        .movable(col_ix != 0)
+        .min_width(px(48.))
+        .max_width(px(1600.))
+    }
+
+    fn fit_column(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let col = *self.columns.get(index)?;
+        let measure = |text: String, size: f32| {
+            let run = window.text_style().to_run(text.len());
+            window
+                .text_system()
+                .shape_line(text.into(), window.rem_size() * size, &[run], None)
+                .width
+        };
+        let header = measure(format!("{} ▾", col.label()), 0.75) + px(8.);
+        let total = self
+            .totals
+            .iter()
+            .find(|v| v.column == col)
+            .map(|v| measure(self.header_value(v), 0.875) + px(4.))
+            .unwrap_or_default();
+        let width = self
+            .listed()
+            .map(|r| measure(col.text(r), 0.875) + px(col.leading_width()))
+            .fold(header.max(total), Pixels::max);
+        Some(width + window.rem_size() + px(2.))
     }
 
     fn render_th(
         &mut self,
         col_ix: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let col = self.columns[col_ix];
         let sorted = (self.sort.0 == col).then_some(self.sort.1);
-        sortable(header(col_ix, col.label(), col.right(), sorted))
+        let mut help = tooltip::Header::new(col.label(), col.tooltip(), col.icon());
+        let total = self.totals.iter().find(|f| f.column == col).map(|f| {
+            let mut detail = f.detail();
+            // Keep system comparisons available without the elevated columns.
+            if col_ix == 0 {
+                for missing in self
+                    .totals
+                    .iter()
+                    .filter(|v| !self.available.contains(&v.column))
+                {
+                    detail.push_str("\n\n");
+                    detail.push_str(&missing.detail());
+                }
+            }
+            help.total = Some(detail.into());
+            cell(self.header_value(f), col.right()).into_any_element()
+        });
+        let width = self.width_of(col);
+        let heading = Heading {
+            index: col_ix,
+            label: col.label(),
+            right: col.right(),
+            sorted,
+            width: px(width),
+            inline: col_ix == 0 && !col.right() && width >= 220.,
+        };
+        let table = cx.weak_entity();
+        let defaults = self.widths.is_empty() && self.order.is_empty();
+        sortable(heading.content(total, true))
+            .w_auto()
             .flex_1()
             .mr(-px(8.))
-            .pr(px(8.))
-            .tooltip(tooltip::Header::new(col.label(), col.tooltip(), col.icon()).builder())
+            // Removing the builder also clears an already visible or pending tip.
+            .when(!self.menu_open(window), |d| d.tooltip(help.builder()))
             .on_click(cx.listener(move |table, _, _, cx| {
                 table.delegate_mut().sort_clicked(col_ix);
-                table.refresh(cx);
+                cx.notify();
             }))
+            .context_menu(move |menu, _, cx| {
+                let _ = table.update(cx, |table, cx| {
+                    table.delegate_mut().menu_focus = Some(menu.focus_handle(cx));
+                    cx.notify();
+                });
+                let table = table.clone();
+                menu.item(
+                    PopupMenuItem::new(tr::reset_column_layout())
+                        .disabled(defaults)
+                        .on_click(move |_, _, cx| {
+                            let _ = table.update(cx, |table, cx| {
+                                let list = table.delegate_mut();
+                                list.widths.clear();
+                                list.order.clear();
+                                list.sync_columns();
+                                table.refresh(cx);
+                            });
+                        }),
+                )
+            })
+            .occlude(true)
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        match (&self.menu, self.rows.get(row_ix)) {
+            (Some(build), Some(&i)) => {
+                self.menu_focus = Some(menu.focus_handle(cx));
+                build(menu, &self.all[i], cx)
+            }
+            _ => menu,
+        }
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let row = div().id(("row", row_ix));
+        match (&self.decorate, self.rows.get(row_ix)) {
+            (Some(decorate), Some(&i)) => decorate(row, &self.all[i], cx),
+            _ => row,
+        }
     }
 
     fn render_td(
@@ -344,10 +781,10 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         match (self.rows.get(row_ix), self.columns.get(col_ix)) {
-            (Some(&i), Some(&col)) => col.cell(&self.all[i], row_ix * 32 + col_ix),
+            (Some(&i), Some(&col)) => col.cell(&self.all[i], row_ix * 32 + col_ix, cx),
             _ => div().into_any_element(),
         }
     }

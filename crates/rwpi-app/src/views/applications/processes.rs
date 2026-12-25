@@ -478,6 +478,9 @@ impl ApplicationsView {
             .child(executable(process.path))
             .child(hosted_services(process.services))
             .child(div().flex().flex_col().children(figures));
+        if self.page == Page::Network && !self.since_clear() {
+            detail = detail.child(super::network::socket_table(self));
+        }
         if self.page == Page::Cpu && !self.since_clear() {
             let TableRow::Process { process: i, .. } = row else {
                 return None;

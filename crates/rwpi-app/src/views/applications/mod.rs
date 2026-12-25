@@ -9,6 +9,8 @@
 //! the figures cover. In a narrow page the options become menus.
 
 mod actions;
+use super::ports::PortsView;
+pub(crate) use actions::file_item;
 mod cpu;
 mod disk;
 mod disk_period;
@@ -944,7 +946,7 @@ enum Period {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Selection {
+pub(crate) enum Selection {
     App(String),
     Process(ProcessId),
 }
@@ -961,6 +963,7 @@ struct ListState {
 }
 
 pub struct ApplicationsView {
+    pub(crate) sockets: Entity<PortsView>,
     charts: Option<Entity<history::Charts>>,
     memory: Option<MemoryData>,
     memory_period: Option<Arc<rwpi_data::provider::apps::MemoryPeriod>>,
@@ -1167,6 +1170,7 @@ impl ApplicationsView {
             }
         });
         Self {
+            sockets: cx.new(|cx| PortsView::new(true, window, cx)),
             charts: None,
             memory: None,
             memory_period: None,
@@ -1241,6 +1245,8 @@ impl ApplicationsView {
     }
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sockets
+            .update(cx, |view, cx| view.language_changed(window, cx));
         self.picker.language_changed(window, cx);
         self.gpu_engines = gpu_engines(&DataProvider::global(cx).gpu.read(cx).gpus());
         for (list, processes) in [
@@ -1339,10 +1345,20 @@ impl ApplicationsView {
         self.update_demands(cx);
     }
 
+    pub fn reveal_owner(&mut self, owner: Selection, cx: &mut Context<Self>) {
+        self.preferences
+            .update(|p| p.activate(sorting::Id::Builtin(Page::Network)));
+        self.period = Period::LastRefresh;
+        self.go_to(owner, cx);
+    }
+
     /// Shows `page`, or with `None` hides the view.
     pub fn show(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
         self.focus_table = page.is_some() && !self.picker.open;
         self.shown = page;
+        if page != Some(Page::Network) {
+            self.sockets.update(cx, |view, cx| view.set_owner(None, cx));
+        }
         match page {
             Some(page) => {
                 self.preferences.update(|p| p.resolve(self.present, page));
@@ -1553,71 +1569,32 @@ impl ApplicationsView {
     fn refresh_stamp(&self, fit: Fit, cx: &mut Context<Self>) -> Div {
         let settings = cx.global::<Settings>();
         let battery = self.power == PowerSource::Battery;
-        let (schedule, full) = match settings.applications_schedule(self.power) {
-            Schedule::Every(interval) if interval.as_secs() >= 60 => {
-                let minutes = interval.as_secs() / 60;
-                (tr::every_minutes(minutes), tr::refresh_minutes(minutes))
-            }
-            Schedule::Every(interval) => {
-                let seconds = interval.as_secs();
-                (tr::every_seconds(seconds), tr::refresh_seconds(seconds))
-            }
-            Schedule::Manual if battery => ("manual".into(), tr::battery_manual_refresh().into()),
-            Schedule::Manual => ("manual".into(), tr::manual_refresh().into()),
-        };
-        let chip = match (battery, fit) {
-            (true, Fit::Narrow) | (false, _) => schedule,
-            (true, _) => tr::on_battery_schedule(&schedule),
-        };
-        let updated = self.updated_at.map(|t| match fit {
-            Fit::Narrow => t.to_string(),
-            _ => tr::updated_at(t),
-        });
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .text_color(rgb(theme::text_muted()))
-            .child(
-                div()
-                    .id("refresh-schedule")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .tooltip(tooltip::text(full))
-                    .when(battery, |d| {
-                        d.child(div().size(px(6.)).rounded_sm().bg(rgb(theme::warning())))
-                    })
-                    .child(chip),
-            )
-            .children(updated)
-            .child(
-                Button::new("refresh")
-                    .outline()
-                    .small()
-                    .icon(Icon::empty().path(REFRESH_ICON))
-                    // Spins the icon until the refresh's data arrives: an
-                    // animation only while work runs, none at rest.
-                    .loading(self.refreshing)
-                    .loading_icon(Icon::empty().path(REFRESH_ICON))
-                    .tooltip(if self.refreshing {
-                        tr::refreshing()
-                    } else {
-                        tr::refresh_now()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.refreshing {
-                            this.refresh(cx);
-                        }
-                    })),
-            )
+        crate::components::table::refresh_stamp(
+            settings.applications_schedule(self.power),
+            battery,
+            fit == Fit::Narrow,
+            self.updated_at,
+        )
+        .child(
+            Button::new("refresh")
+                .outline()
+                .small()
+                .icon(Icon::empty().path(REFRESH_ICON))
+                // Spins the icon until the refresh's data arrives: an
+                // animation only while work runs, none at rest.
+                .loading(self.refreshing)
+                .loading_icon(Icon::empty().path(REFRESH_ICON))
+                .tooltip(if self.refreshing {
+                    tr::refreshing()
+                } else {
+                    tr::refresh_now()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.refreshing {
+                        this.refresh(cx);
+                    }
+                })),
+        )
     }
 
     /// What the figures cover, notices and legends, under the table: in full,
@@ -1925,14 +1902,10 @@ impl ApplicationsView {
         let tip = tooltip::text(text);
         move |window, cx| {
             // A tooltip requested before the click can open over the menu.
-            if table.upgrade().is_some_and(|table| {
-                table
-                    .read(cx)
-                    .delegate()
-                    .menu_focus
-                    .as_ref()
-                    .is_some_and(|f| f.is_focused(window))
-            }) {
+            if table
+                .upgrade()
+                .is_some_and(|table| table.read(cx).delegate().menu_open(window))
+            {
                 return cx.new(|_| gpui::EmptyView).into();
             }
             tip(window, cx)
@@ -2183,16 +2156,7 @@ impl Render for ApplicationsView {
             .child(tabs)
             .child(self.controls(fit, cx));
         // The page: one framed panel of header, table and footer.
-        let frame = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::panel()))
-            .overflow_hidden()
-            .child(header);
+        let frame = crate::components::table::frame().child(header);
         let root = div()
             .relative()
             .size_full()
@@ -2356,6 +2320,16 @@ impl Render for ApplicationsView {
                 (Page::Power, _) => energy::detail(self, &key),
             })
         };
+
+        let owner = self.list.selected.clone().filter(|_| {
+            self.shown == Some(Page::Network)
+                && !self.picker.open
+                && !since_clear
+                && detail.is_some()
+                && focus.is_some()
+        });
+        self.sockets
+            .update(cx, |view, cx| view.set_owner(owner, cx));
 
         let target = focus
             .filter(|_| !self.picker.open)
@@ -2663,7 +2637,7 @@ impl AppIdentity<'_> {
 
 // GPUI caches each source and physical size separately, including misses.
 #[derive(IntoElement)]
-struct AppIcon {
+pub(super) struct AppIcon {
     path: Option<String>,
     process: ProcessIcon,
     kind: AppKind,
@@ -2671,7 +2645,7 @@ struct AppIcon {
 }
 
 impl AppIcon {
-    fn new(kind: AppKind, path: Option<&str>) -> Self {
+    pub(super) fn new(kind: AppKind, path: Option<&str>) -> Self {
         Self {
             path: path.map(str::to_owned),
             process: ProcessIcon::default(),

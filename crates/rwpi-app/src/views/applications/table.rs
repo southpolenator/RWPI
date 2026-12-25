@@ -20,7 +20,7 @@ use rwpi_data::model::apps::AppKind;
 use super::{actions, ApplicationsView, Column, Selection, Sort, EXITED_OPACITY};
 use crate::{components::table, i18n as tr, theme};
 
-pub(super) const TOTALS_HEIGHT: Pixels = px(40.);
+pub(super) use table::TOTALS_HEIGHT;
 
 /// GPUI elements belong to one frame. Both the header and drag preview
 /// draw from the same formatted values on each refresh.
@@ -168,7 +168,7 @@ pub(super) struct TableCol {
 pub(super) struct AppsTable {
     view: WeakEntity<ApplicationsView>,
     rows: usize,
-    pub(super) menu_focus: Option<FocusHandle>,
+    menu_focus: Option<FocusHandle>,
     show_totals: bool,
     /// Rebuilt once per header, in the page's original column order.
     totals: Vec<Option<Figure>>,
@@ -184,6 +184,12 @@ pub(super) struct AppsTable {
 }
 
 impl AppsTable {
+    pub(super) fn menu_open(&self, window: &Window) -> bool {
+        self.menu_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window))
+    }
+
     pub(super) fn new(view: WeakEntity<ApplicationsView>, sort: Sort) -> Self {
         Self {
             view,
@@ -265,7 +271,7 @@ impl AppsTable {
             .get_mut(source)
             .and_then(Option::take);
         let total = total.map(|cell| {
-            let mut element = heading::total_cell(cell.element(column.right))
+            let mut element = table::total_cell(cell.element(column.right))
                 .whitespace_nowrap()
                 .into_any_element();
             element.layout_as_root(space, window, cx).width

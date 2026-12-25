@@ -6,17 +6,14 @@
 
 use crate::i18n as tr;
 use std::cmp::Ordering;
-use std::net::SocketAddr;
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight};
+use gpui::{prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ProcessCpu};
 use rwpi_data::model::apps::AppKind;
 use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::cpu_period::format_period;
 use rwpi_data::model::memory::format_bytes;
-use rwpi_data::model::network::{
-    format_throughput, AppsNetwork, ProcessNetwork, Socket, TcpState, Throughput,
-};
+use rwpi_data::model::network::{format_throughput, AppsNetwork, ProcessNetwork, Throughput};
 use rwpi_data::model::process_map::ProcessId;
 
 use super::Note;
@@ -26,18 +23,13 @@ use super::{
     Part, ProcessIdentity, RowCells, Rows, TableRow, TableSource, DETAIL_PROCESSES,
 };
 use crate::{
-    components::{
-        tooltip,
-        widgets::{heading, kv, muted},
-    },
+    components::widgets::{heading, kv, muted},
     theme,
 };
 
 const COL_RATE: f32 = 96.;
 pub(super) const COL_LOOPBACK: f32 = 108.;
 const COL_COUNT: f32 = 80.;
-/// Sockets listed in the detail panel.
-const DETAIL_SOCKETS: usize = 30;
 
 /// As in the Network view.
 const RECEIVED_COLOR: u32 = theme::SERIES[0];
@@ -307,75 +299,6 @@ pub(super) fn row(
     })
 }
 
-/// "1.2.3.4:443", "[2001:db8::1]:443"; a zero address as "*".
-fn endpoint(address: SocketAddr) -> String {
-    if address.ip().is_unspecified() {
-        format!("*:{}", address.port())
-    } else {
-        address.to_string()
-    }
-}
-
-/// A socket in the detail panel: what it is connected to or listens on, its
-/// state and the process owning it.
-struct SocketRow<'a> {
-    socket: Socket,
-    process: &'a ProcessCpu,
-}
-
-impl SocketRow<'_> {
-    /// Established connections first, then others, listeners and UDP last.
-    fn rank(&self) -> (u8, String) {
-        let rank = match self.socket {
-            Socket::Tcp {
-                state: TcpState::Established,
-                ..
-            } => 0,
-            Socket::Tcp {
-                state: TcpState::Listen,
-                ..
-            } => 2,
-            Socket::Tcp { .. } => 1,
-            Socket::Udp { .. } => 3,
-        };
-        (rank, self.label())
-    }
-
-    fn label(&self) -> String {
-        match self.socket {
-            Socket::Tcp {
-                remote,
-                state: TcpState::Listen,
-                local,
-            } if remote.ip().is_unspecified() => format!("TCP {}", endpoint(local)),
-            Socket::Tcp { remote, .. } => endpoint(remote),
-            Socket::Udp { local } => format!("UDP {}", endpoint(local)),
-        }
-    }
-
-    fn state(&self) -> &'static str {
-        match self.socket {
-            Socket::Tcp { state, .. } => tr::tcp_state(state),
-            Socket::Udp { .. } => tr::open(),
-        }
-    }
-
-    fn tooltip(&self) -> String {
-        let local = self.socket.local();
-        let what = match self.socket {
-            Socket::Tcp { remote, state, .. } if state != TcpState::Listen => format!(
-                "TCP {} → {} · {}",
-                endpoint(local),
-                endpoint(remote),
-                tr::tcp_state(state)
-            ),
-            Socket::Tcp { .. } => tr::tcp_listening_on(endpoint(local)),
-            Socket::Udp { .. } => tr::udp_on(endpoint(local)),
-        };
-        format!("{what}\n{} · PID {}", self.process.name, self.process.pid)
-    }
-}
-
 /// A process's row in the detail panel: its traffic and sockets where traffic is
 /// measured, else its sockets by kind.
 fn process_figures(n: &ProcessNetwork) -> [String; 3] {
@@ -388,6 +311,18 @@ fn process_figures(n: &ProcessNetwork) -> [String; 3] {
         ],
         None => [c.connections, c.listening, c.udp].map(|count| format_count(count.into())),
     }
+}
+
+pub(super) fn socket_table(view: &ApplicationsView) -> Div {
+    gpui::div()
+        .w_full()
+        .min_w(px(0.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(heading(tr::connections_and_ports()))
+        .child(gpui::div().h(px(374.)).w_full().child(view.sockets.clone()))
 }
 
 pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
@@ -411,37 +346,6 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
         .take(DETAIL_PROCESSES)
         .map(|(p, n)| small_row(process_label(&(*p).into()), process_figures(n)))
         .collect();
-
-    let mut sockets: Vec<SocketRow> = processes
-        .iter()
-        .flat_map(|(p, _)| {
-            network
-                .processes
-                .get(&instance(p))
-                .into_iter()
-                .flat_map(|pn| pn.sockets.iter())
-                .map(move |&socket| SocketRow { socket, process: p })
-        })
-        .collect();
-    sockets.sort_by_key(SocketRow::rank);
-    let more_sockets = sockets.len().saturating_sub(DETAIL_SOCKETS);
-    let socket_rows = sockets
-        .iter()
-        .take(DETAIL_SOCKETS)
-        .enumerate()
-        .map(|(i, s)| {
-            div()
-                .id(("socket", i))
-                .tooltip(tooltip::text(s.tooltip()))
-                .child(small_row(
-                    s.label(),
-                    [
-                        s.state().to_owned(),
-                        s.process.pid.to_string(),
-                        String::new(),
-                    ],
-                ))
-        });
 
     let figures = match n.throughput {
         Some(t) => big_numbers()
@@ -504,6 +408,7 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
                 format_count(c.listening.into()),
             ))
             .child(kv(tr::udp_endpoints(), format_count(c.udp.into())))
+            .child(socket_table(view))
             .child(heading(tr::processes()))
             .child(small_header(
                 tr::process(),
@@ -517,19 +422,6 @@ pub(super) fn detail(view: &ApplicationsView, key: &str) -> Option<Div> {
             .when(more_processes > 0, |d| {
                 d.child(muted(tr::more_processes(more_processes)))
             })
-            .child(heading(tr::connections_and_ports()))
-            .child(small_header(
-                tr::remote_end_or_local_port(),
-                [tr::state(), "PID", ""],
-            ))
-            .children(socket_rows)
-            .when(sockets.is_empty(), |d| {
-                d.child(muted(tr::no_open_sockets()))
-            })
-            .when(more_sockets > 0, |d| {
-                d.child(muted(tr::more_sockets(more_sockets)))
-            })
-            .child(muted(tr::remote_addresses_note()))
             .when(app.kind == AppKind::Kernel, |d| {
                 d.child(muted(tr::smb_note()))
             }),

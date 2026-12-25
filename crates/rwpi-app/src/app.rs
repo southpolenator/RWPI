@@ -47,6 +47,7 @@ use crate::{
         npu::NpuView,
         overview::{Open, OverviewView, Target},
         pools::PoolsView,
+        ports::{Navigate, PortsView},
         power::PowerView,
         service_update::ServiceUpdatePrompt,
         settings::{Dismissed, SettingsDialog},
@@ -315,12 +316,12 @@ impl Area {
         match self {
             Area::Overview
             | Area::Cpu
-            | Area::Network
             | Area::Disk
             | Area::Gpu
             | Area::Npu
             | Area::Bluetooth
             | Area::Power => &[],
+            Area::Network => &[Screen::Network, Screen::Ports],
             Area::Memory => &[Screen::Memory, Screen::MemoryPools, Screen::MemoryDrivers],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
@@ -372,6 +373,7 @@ enum Screen {
     MemoryPools,
     MemoryDrivers,
     Network,
+    Ports,
     Disk,
     Gpu,
     Npu,
@@ -393,7 +395,7 @@ impl Screen {
             Screen::Overview => Area::Overview,
             Screen::Cpu => Area::Cpu,
             Screen::Memory | Screen::MemoryPools | Screen::MemoryDrivers => Area::Memory,
-            Screen::Network => Area::Network,
+            Screen::Network | Screen::Ports => Area::Network,
             Screen::Disk => Area::Disk,
             Screen::Gpu => Area::Gpu,
             Screen::Npu => Area::Npu,
@@ -427,6 +429,7 @@ impl Screen {
             | Screen::MemoryPools
             | Screen::MemoryDrivers
             | Screen::Network
+            | Screen::Ports
             | Screen::Disk
             | Screen::Gpu
             | Screen::Npu
@@ -448,13 +451,14 @@ impl Screen {
         }
     }
 
-    const ALL: [Screen; 19] = [
+    const ALL: [Screen; 20] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
         Screen::MemoryPools,
         Screen::MemoryDrivers,
         Screen::Network,
+        Screen::Ports,
         Screen::Disk,
         Screen::Gpu,
         Screen::Npu,
@@ -479,6 +483,7 @@ impl Screen {
             Screen::MemoryPools => "memory-pools",
             Screen::MemoryDrivers => "memory-drivers",
             Screen::Network => "network",
+            Screen::Ports => "network-ports",
             Screen::Disk => "disk",
             Screen::Gpu => "gpu",
             Screen::Npu => "npu",
@@ -502,6 +507,8 @@ impl Screen {
             Screen::Memory => Some(tr::system()),
             Screen::MemoryPools => Some(tr::pools()),
             Screen::MemoryDrivers => Some(tr::drivers()),
+            Screen::Network => Some(tr::adapters()),
+            Screen::Ports => Some(tr::ports()),
             _ => None,
         }
     }
@@ -543,6 +550,7 @@ struct RootView {
     pools: Entity<PoolsView>,
     drivers: Entity<DriversView>,
     network: Entity<NetworkView>,
+    ports: Entity<PortsView>,
     disk: Entity<DiskView>,
     gpu: Entity<GpuView>,
     npu: Entity<NpuView>,
@@ -620,6 +628,8 @@ impl RootView {
                         .update(cx, |view, cx| view.language_changed(window, cx));
                     this.pools
                         .update(cx, |view, cx| view.language_changed(window, cx));
+                    this.ports
+                        .update(cx, |view, cx| view.language_changed(window, cx));
                     this.drivers
                         .update(cx, |view, cx| view.language_changed(window, cx));
                     cx.refresh_windows();
@@ -657,6 +667,47 @@ impl RootView {
         let cpu = cx.new(CpuView::new);
         let line_size = cpu.read(cx).last_level_line_size();
         let applications = cx.new(|cx| ApplicationsView::new(window, line_size, cx));
+        let ports = cx.new(|cx| PortsView::new(false, window, cx));
+        let pools = cx.new(|cx| PoolsView::new(window, cx));
+        let drivers = cx.new(|cx| DriversView::new(window, cx));
+        // The table's refresh controls sit beside the area's tabs.
+        cx.observe(&ports, |this, _, cx| {
+            if this.screen == Screen::Ports {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&pools, |this, _, cx| {
+            if this.screen == Screen::MemoryPools {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&drivers, |this, _, cx| {
+            if this.screen == Screen::MemoryDrivers {
+                cx.notify();
+            }
+        })
+        .detach();
+        for source in [ports.clone(), applications.read(cx).sockets.clone()] {
+            cx.subscribe_in(
+                &source,
+                window,
+                |this, _, event: &Navigate, window, cx| match event {
+                    Navigate::Owner(owner) => {
+                        this.applications
+                            .update(cx, |view, cx| view.reveal_owner(owner.clone(), cx));
+                        this.show(Screen::ApplicationsNetwork, cx);
+                    }
+                    Navigate::Expand(owner) => {
+                        this.show(Screen::Ports, cx);
+                        this.ports
+                            .update(cx, |view, cx| view.expand(owner.clone(), window, cx));
+                    }
+                },
+            )
+            .detach();
+        }
         let root = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(root) = root.upgrade() {
@@ -706,9 +757,10 @@ impl RootView {
             overview,
             cpu,
             memory,
-            pools: cx.new(|cx| PoolsView::new(window, cx)),
-            drivers: cx.new(|cx| DriversView::new(window, cx)),
+            pools,
+            drivers,
             network: cx.new(NetworkView::new),
+            ports,
             disk: cx.new(DiskView::new),
             gpu: cx.new(GpuView::new),
             npu: cx.new(NpuView::new),
@@ -753,6 +805,8 @@ impl RootView {
         self.network.update(cx, |view, cx| {
             view.set_active(screen == Screen::Network, cx)
         });
+        self.ports
+            .update(cx, |view, cx| view.set_active(screen == Screen::Ports, cx));
         self.disk
             .update(cx, |view, cx| view.set_active(screen == Screen::Disk, cx));
         self.gpu
@@ -780,6 +834,7 @@ impl RootView {
             Screen::MemoryPools => self.pools.clone().into_any_element(),
             Screen::MemoryDrivers => self.drivers.clone().into_any_element(),
             Screen::Network => self.network.clone().into_any_element(),
+            Screen::Ports => self.ports.clone().into_any_element(),
             Screen::Disk => self.disk.clone().into_any_element(),
             Screen::Gpu => self.gpu.clone().into_any_element(),
             Screen::Npu => self.npu.clone().into_any_element(),
@@ -797,7 +852,7 @@ impl RootView {
     }
 
     /// The active view, under its area's page tabs when the area has several
-    /// pages and leaves the tabs to `RootView` (RAM).
+    /// pages and leaves the tabs to `RootView` (RAM and Network).
     fn active_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.active_view();
         let screens: Vec<Screen> = self
@@ -826,6 +881,27 @@ impl RootView {
                     this.show(screen, cx);
                 }
             }));
+        let refresh = match self.screen {
+            Screen::MemoryPools => Some(self.pools.update(cx, |v, cx| v.refresh_button(cx))),
+            Screen::MemoryDrivers => Some(self.drivers.update(cx, |v, cx| v.refresh_button(cx))),
+            Screen::Ports => Some(self.ports.update(cx, |v, cx| v.refresh_button(cx))),
+            _ => None,
+        };
+        if let Some(refresh) = refresh {
+            let bar = div()
+                .flex_none()
+                .px_4()
+                .pt_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w(px(0.)).child(tabs))
+                .child(refresh);
+            let frame = crate::components::table::frame()
+                .child(bar)
+                .child(div().flex_1().min_h(px(0.)).child(view));
+            return div().size_full().p_4().child(frame).into_any_element();
+        }
         div()
             .size_full()
             .flex()
@@ -1119,6 +1195,7 @@ impl RootView {
                 Screen::MemoryPools => self.pools.read(cx).min_size(cx),
                 Screen::MemoryDrivers => self.drivers.read(cx).min_size(cx),
                 Screen::Network => self.network.read(cx).min_size(cx),
+                Screen::Ports => self.ports.read(cx).min_size(cx),
                 Screen::Disk => self.disk.read(cx).min_size(cx),
                 Screen::Gpu => self.gpu.read(cx).min_size(cx),
                 Screen::Npu => self.npu.read(cx).min_size(cx),
@@ -1297,6 +1374,16 @@ mod tests {
                 (screen, screen.applications_page().is_some())
             );
         }
+    }
+
+    #[test]
+    fn network_opens_adapters_and_restores_ports() {
+        assert_eq!(Area::Network.screens(), &[Screen::Network, Screen::Ports]);
+        assert_eq!(Area::Network.default_screen(), Screen::Network);
+        assert_eq!(Screen::from_id("network"), Some(Screen::Network));
+        assert_eq!(Screen::from_id(Screen::Ports.id()), Some(Screen::Ports));
+        assert_eq!(Screen::Ports.area(), Area::Network);
+        assert_eq!(Screen::Ports.page_label(), Some("Ports"));
     }
 
     #[test]

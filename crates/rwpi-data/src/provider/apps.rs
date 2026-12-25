@@ -75,10 +75,12 @@ pub enum AppPart {
     Cache = 9,
     /// Energy and period process list without requesting other I/O traces.
     PowerPeriod = 10,
+    /// Local sockets and their owners, without requesting a traffic trace.
+    Ports = 11,
 }
 
 /// Number of [`AppPart`]s: the worker's sources.
-pub const PARTS: usize = 11;
+pub const PARTS: usize = 12;
 
 /// The period's process identities (including exits) and observed Wh.
 pub struct PowerPeriod {
@@ -163,6 +165,9 @@ pub struct Reading {
     #[serde(skip)]
     pub memory_period: Option<Arc<MemoryPeriod>>,
     pub network: Option<AppsNetwork>,
+    /// Keep sockets without a running owner, too. Local to the UI.
+    #[serde(skip)]
+    pub ports: Option<Result<Vec<crate::model::network::OwnedSocket>, String>>,
     pub disk: Option<AppsDisk>,
     pub npu: Option<AppsNpu>,
     pub gpu: Option<AppsGpu>,
@@ -281,6 +286,7 @@ fn collect(
     let wants_power_period = pass.due.contains(AppPart::PowerPeriod as usize);
     let power_demanded = pass.demanded.contains(AppPart::PowerPeriod as usize);
     let wants_network = pass.due.contains(AppPart::Network as usize);
+    let wants_ports = pass.due.contains(AppPart::Ports as usize);
     let wants_disk = pass.due.contains(AppPart::Disk as usize);
     let wants_npu = pass.due.contains(AppPart::Npu as usize);
     let wants_gpu = pass.due.contains(AppPart::Gpu as usize);
@@ -330,6 +336,7 @@ fn collect(
         || wants_period
         || wants_power_period
         || wants_network
+        || wants_ports
         || wants_disk
         || wants_gpu
         || wants_npu
@@ -374,9 +381,20 @@ fn collect(
         pass.invalidated.insert(AppPart::Period as usize);
     }
     // Grouped by the CPU sample just taken: the same processes, the same moment.
-    let network = match (&cpu, wants_network) {
-        (Some(cpu), true) => Some(collectors.network.sample(cpu, privileged)?),
-        _ => None,
+    let (network, ports) = match &cpu {
+        Some(cpu) if wants_ports || wants_network => match crate::collectors::network::sockets() {
+            Ok(sockets) => {
+                let network = wants_network.then(|| {
+                    collectors
+                        .network
+                        .sample_with_sockets(cpu, privileged, &sockets)
+                });
+                (network, Some(Ok(sockets)))
+            }
+            Err(error) if wants_ports => (None, Some(Err(format!("{error:#}")))),
+            Err(error) => return Err(error),
+        },
+        _ => (None, None),
     };
     // Resolved by the processes of that CPU sample.
     let disk = match (&cpu, wants_disk) {
@@ -530,6 +548,7 @@ fn collect(
         memory_period: memory.as_ref().map(|_| collectors.memory_period.clone()),
         memory,
         network,
+        ports,
         disk,
         npu,
         gpu,
@@ -567,6 +586,59 @@ mod tests {
     use super::*;
     use crate::provider::{channel, worker::Schedule};
     use crate::service::source::privileged_for_tests;
+
+    #[test]
+    fn ports_keep_listeners_connections_and_udp_without_a_traffic_sample() {
+        use crate::model::network::{Socket, TcpState};
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_address = udp.local_addr().unwrap();
+        let (tx, rx) = channel::channel();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let worker = spawn(control, tx, || privileged_for_tests().unwrap());
+        let demand = worker.demand(AppPart::Ports as usize, Schedule::Manual);
+        let read = || {
+            let reading = rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("ports reading");
+            assert!(reading.network.is_none());
+            let pid = std::process::id();
+            assert!(reading
+                .cpu
+                .unwrap()
+                .processes
+                .iter()
+                .any(|p| p.pid == pid && p.exit.is_none()));
+            reading
+                .ports
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.pid == pid)
+                .map(|s| s.socket)
+                .collect::<Vec<_>>()
+        };
+        let sockets = read();
+        let listening = |s: &Socket| matches!(s, Socket::Tcp { local, state: TcpState::Listen, .. } if *local == address);
+        assert!(sockets.iter().any(listening));
+        assert!(sockets.contains(&Socket::Tcp {
+            local: address,
+            remote: peer,
+            state: TcpState::Established
+        }));
+        assert!(sockets.contains(&Socket::Udp { local: udp_address }));
+        drop(listener);
+        drop(client);
+        demand.refresh();
+        let sockets = read();
+        assert!(!sockets.iter().any(listening));
+        assert!(sockets.contains(&Socket::Udp { local: udp_address }));
+    }
 
     #[test]
     #[ignore = "requires administrator rights and a Windows energy estimate"]

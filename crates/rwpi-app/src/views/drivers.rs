@@ -33,7 +33,7 @@ use crate::{
         choice,
         table::{self, ListColumn, ListTable},
         tooltip,
-        widgets::{figures, muted, Figure},
+        widgets::Figure,
     },
     theme,
 };
@@ -103,6 +103,7 @@ impl Col {
 
     fn tooltip(self) -> Option<&'static str> {
         Some(match self {
+            Col::Name => tr::drivers_tip(),
             Col::InRam => tr::driver_ram_tip(),
             Col::Image => tr::driver_image_tip(),
             Col::NonPaged => tr::driver_nonpaged_tip(),
@@ -210,6 +211,10 @@ impl ListColumn for Col {
         Col::label(self)
     }
 
+    fn text(self, row: &Row) -> String {
+        self.text(row)
+    }
+
     fn icon(self) -> &'static str {
         match self {
             Col::Name => assets::KIND_KERNEL_ICON,
@@ -244,7 +249,7 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(self, r: &Row, id: usize) -> AnyElement {
+    fn cell(self, r: &Row, id: usize, _: &Context<TableState<ListTable<Self>>>) -> AnyElement {
         let cell = table::cell(self.text(r), self.right())
             .id(("driver-cell", id))
             .when(
@@ -274,7 +279,7 @@ fn summary(
     table: &DriversTable,
     memory: &KernelMemory,
     ram: Option<&MemoryCounters>,
-) -> Vec<Figure> {
+) -> Vec<Figure<Col>> {
     let listed: Vec<&Row> = table.listed().collect();
     let sum = |f: fn(&Row) -> u64| listed.iter().map(|r| f(r)).sum::<u64>();
     let of = |bytes: Option<u64>| bytes.map(|b| tr::of(format_bytes(b)));
@@ -283,31 +288,38 @@ fn summary(
     let needs = || tr::system_total_tip(memory.pages_missing.as_deref().unwrap_or(tr::not_read()));
     let images = if elevated {
         Figure::new(
+            Col::Image,
             tr::images_in_ram(),
             format_bytes(sum(|r| r.image_resident.unwrap_or(0))),
         )
         .tip(tr::images_total_tip())
     } else {
-        Figure::new(tr::images_in_ram(), "–").tip(needs())
+        Figure::new(Col::Image, tr::images_in_ram(), "–").tip(needs())
     };
     let paged_in_ram = if elevated {
         Figure::new(
+            Col::PagedInRam,
             tr::paged_pool_in_ram(),
             format_bytes(sum(|r| r.paged_resident.unwrap_or(0))),
         )
         .tip(tr::resident_total_tip())
     } else {
-        Figure::new(tr::paged_pool_in_ram(), "–").tip(needs())
+        Figure::new(Col::PagedInRam, tr::paged_pool_in_ram(), "–").tip(needs())
     };
     vec![
-        Figure::new(tr::drivers(), listed.len().to_string())
+        Figure::new(Col::Name, tr::drivers(), listed.len().to_string())
             .of((listed.len() != all).then(|| tr::of_all(all))),
-        Figure::new(tr::in_ram(), format_bytes(sum(|r| r.in_ram))).tip(tr::driver_ram_total_tip()),
+        Figure::new(Col::InRam, tr::in_ram(), format_bytes(sum(|r| r.in_ram)))
+            .tip(tr::driver_ram_total_tip()),
         images.of(of(ram.map(|c| c.driver_resident + c.system_code_resident))),
-        Figure::new(tr::non_paged_pool(), format_bytes(sum(|r| r.nonpaged)))
-            .of(of(ram.map(|c| c.pool_nonpaged)))
-            .tip(tr::driver_nonpaged_total_tip()),
-        Figure::new(tr::paged_pool(), format_bytes(sum(|r| r.paged)))
+        Figure::new(
+            Col::NonPaged,
+            tr::non_paged_pool(),
+            format_bytes(sum(|r| r.nonpaged)),
+        )
+        .of(of(ram.map(|c| c.pool_nonpaged)))
+        .tip(tr::driver_nonpaged_total_tip()),
+        Figure::new(Col::Paged, tr::paged_pool(), format_bytes(sum(|r| r.paged)))
             .tip(tr::driver_paged_total_tip()),
         paged_in_ram.of(of(ram.map(|c| c.pool_paged_resident))),
     ]
@@ -375,6 +387,7 @@ fn rows(memory: &KernelMemory) -> (Vec<Row>, Unattributed) {
 
 pub struct DriversView {
     feed: KernelFeed,
+    picker: table::Picker<Self>,
     table: Entity<TableState<DriversTable>>,
     query_input: Entity<InputState>,
     query: String,
@@ -388,7 +401,7 @@ pub struct DriversView {
 
 impl DriversView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let table = cx.new(|cx| table::state(TableState::new(new_table(), window, cx)));
+        let table = table::list(new_table(), window, cx);
         let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::filter()));
         cx.subscribe(&query_input, |view, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -400,6 +413,7 @@ impl DriversView {
         let feed = KernelFeed::new(cx, |view: &mut Self, cx| view.update(cx));
         let mut view = Self {
             feed,
+            picker: table::Picker::new(window, cx, |view| &mut view.picker),
             table,
             query_input,
             query: String::new(),
@@ -424,6 +438,7 @@ impl DriversView {
     }
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.language_changed(window, cx);
         self.query_input.update(cx, |input, cx| {
             input.set_placeholder(tr::filter(), window, cx);
         });
@@ -464,24 +479,18 @@ impl DriversView {
         cx.notify();
     }
 
-    /// What the figures are, under the table.
-    /// What the table shows, and the listed drivers' sums against the System
-    /// view's figures.
-    fn header(&self, memory: &KernelMemory, cx: &App) -> Div {
-        let ram = self.feed.ram(cx);
-        let table = self.table.read(cx).delegate();
-        div()
-            .flex_none()
-            .px_4()
-            .pb_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(muted(tr::drivers_tip()))
-            .child(figures(
-                "drivers-summary",
-                summary(table, memory, ram.as_deref().map(|s| &s.counters)),
-            ))
+    pub fn refresh_button(&self, cx: &mut Context<Self>) -> Div {
+        self.feed
+            .refresh_button("drivers-refresh", cx, |view: &mut Self| &mut view.feed)
+    }
+
+    fn show_column(&mut self, col: Col, visible: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            if table.delegate_mut().show_column(col, visible) {
+                table.refresh(cx);
+            }
+        });
+        cx.notify();
     }
 
     fn footer(&self, memory: &KernelMemory) -> Stateful<Div> {
@@ -534,7 +543,16 @@ impl Render for DriversView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show = self.show;
         let width = self.table_width;
+        let ram = self.feed.ram(cx);
         self.table.update(cx, |table, cx| {
+            if let Some(memory) = self.feed.kernel() {
+                let figures = summary(
+                    table.delegate(),
+                    memory,
+                    ram.as_deref().map(|s| &s.counters),
+                );
+                table.delegate_mut().set_totals(figures);
+            }
             if table.delegate_mut().set_width(width) {
                 table.refresh(cx);
             }
@@ -544,6 +562,7 @@ impl Render for DriversView {
             .px_4()
             .py_3()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
@@ -578,10 +597,9 @@ impl Render for DriversView {
                     )),
             )
             .child(div().flex_1())
-            .child(
-                self.feed
-                    .refresh_button("drivers-refresh", cx, |view: &mut Self| &mut view.feed),
-            );
+            .when(self.feed.kernel().is_some(), |d| {
+                d.child(self.picker.button(width < px(700.), cx))
+            });
         let message = |text: String| {
             div()
                 .p_4()
@@ -590,43 +608,33 @@ impl Render for DriversView {
                 .child(SharedString::from(text))
                 .into_any_element()
         };
-        let (body, footer, header) = match (self.feed.kernel(), self.feed.error()) {
+        let (body, footer) = match (self.feed.kernel(), self.feed.error()) {
             (Some(memory), _) => (
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .border_t_1()
-                    .border_color(rgb(theme::border()))
+                    .min_w(px(0.))
                     .relative()
                     .child(table::measure(cx.entity().downgrade(), |v: &mut Self| {
                         &mut v.table_width
                     }))
-                    .child(table::table(&self.table))
+                    .child(table::table(&self.table).header_row_height(table::TOTALS_HEIGHT))
                     .into_any_element(),
                 Some(self.footer(memory)),
-                Some(self.header(memory, cx)),
             ),
-            (None, Some(error)) => (message(tr::drivers_error(error)), None, None),
-            (None, None) => (
-                message(tr::reading_drivers_and_pool_tags().into()),
-                None,
-                None,
-            ),
+            (None, Some(error)) => (message(tr::drivers_error(error)), None),
+            (None, None) => (message(tr::reading_drivers_and_pool_tags().into()), None),
         };
-        let frame = div()
+        div()
             .size_full()
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::panel()))
-            .overflow_hidden()
             .child(controls)
-            .children(header)
-            .child(body)
-            .children(footer);
-        div().size_full().p_4().pt_0().child(frame)
+            .child(table::body(
+                body,
+                self.picker.panel(&self.table, None, Self::show_column, cx),
+            ))
+            .children(footer)
     }
 }
 

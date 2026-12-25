@@ -158,7 +158,7 @@ fn file_label(action: FileAction) -> &'static str {
     }
 }
 
-pub(super) fn file_item(action: FileAction, path: Option<&str>) -> PopupMenuItem {
+pub(crate) fn file_item(action: FileAction, path: Option<&str>) -> PopupMenuItem {
     let item = PopupMenuItem::new(file_label(action));
     let Some(path) = path.filter(|p| local_path(p)).map(str::to_owned) else {
         return item.disabled(true);

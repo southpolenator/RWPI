@@ -118,7 +118,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network, disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network (Network › Adapters), ports (Network › Ports), disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
@@ -263,14 +263,14 @@ catalog. Check long headings, tooltips and controls in the app too.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers.
-  The app returns to the last active page. It opens Overview if the saved
+  Network has Adapters and Ports. The app returns to the last active page. It opens Overview if the saved
   screen ID is missing, unknown or unavailable on this machine. Applications
   has eight views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU, NPU
   and Power (Windows' energy estimate by component, elevated; on every machine: it is software); the other areas
   are single pages. Applications' pages are tabs at the top of the page
-  (gpui-component's `TabBar`; those that do not fit go into its menu). RAM's
-  pages are the same tabs, drawn by `RootView` above the page
+  (gpui-component's `TabBar`; those that do not fit go into its menu). The RAM and
+  Network pages use the same tabs, drawn by `RootView` above the page
   (`RootView::active_page`, `Screen::page_label`); the System view's Kernel &
   drivers box links to Pools and Drivers (`OpenPools`, `OpenDrivers`). Summary, CPU,
   Memory, Network, Disk, GPU, NPU and Power share one "Period" switch (Last refresh /
@@ -418,7 +418,9 @@ catalog. Check long headings, tooltips and controls in the app too.
 - Icons are SVGs in `crates/rwpi-app/assets/`, compiled in by `assets.rs` (GPUI
   `AssetSource`). Tooltips use `components::tooltip::text` for plain text
   and `components::tooltip::Header` for table headings. Every heading tooltip
-  pairs its title with an icon. Map new columns in `TableCol::icon` or
+  pairs its title with an icon. Both table delegates omit the tooltip
+  builder while a table context menu has focus so GPUI clears pending
+  and visible heading tooltips. Map new columns in `TableCol::icon` or
   `ListColumn::icon` and register new SVGs in `assets.rs` with `icons!`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
@@ -459,8 +461,14 @@ catalog. Check long headings, tooltips and controls in the app too.
   (the sorted one in the text colour with ▾ or ▴), one column taking the width
   the others leave by default. A click on a header sorts by it (amounts largest first,
   text A to Z), again reverses. Applications has its own delegate
-  (`views/applications/table.rs`: expandable rows, bars); the RAM pages'
-  lists are a `ListTable` with a `ListColumn` per page.
+  (`views/applications/table.rs` with expandable rows and bars). Ports, Pools
+  and Drivers use `ListTable` with a `ListColumn` per page. All share
+  `table::frame`, `table::Heading` and the 40 px totals header.
+  The area's tabs and refresh controls share the first line. The full list
+  pages use `table::Picker` for column search and visibility. Widths, order
+  and visibility belong to the live list and survive new readings during
+  the session. The first visible column stays fixed. The compact socket
+  table keeps its menu and single-line header.
 - **Applications and Processes** use one `ApplicationsView`. The default
   Applications / Processes control sits before the resource tabs and becomes
   a menu in narrow windows. Settings › Applications › Navigation › Processes can
@@ -980,9 +988,11 @@ reading is `Privileged::kernel_memory`: made where the privileged calls run
 (the RWPI service, else the UI's process) by one `KernelCollector` per
 `Host`, so what it read from driver files serves every UI, and a UI started
 later gets its first reading in ~35 ms instead of ~1.3 s.
-Above each table, a summary sums the listed rows against the System view's
-Kernel & drivers figures (`widgets::figures`; the pages take a RAM snapshot
-with each reading, `KernelFeed::ram`). Pools: tags; non-paged pool of
+Each column header shows its filtered total. Its tooltip compares that
+total with the System view's Kernel & drivers figures. The pages take
+a RAM snapshot with each reading (`KernelFeed::ram`). Comparisons for
+unavailable elevated columns appear on the first heading. Pools: tags;
+total allocated bytes; non-paged pool of
 Windows' non-paged pool (measured 940 of 961 MB); paged pool allocated of
 paged pool committed; paged pool in RAM (large allocations, elevated) of the
 resident paged pool (345 MB of 1.5 GB); allocations. Drivers: drivers; in
@@ -1192,8 +1202,8 @@ on the sampler thread; `cpu_info` ~0.1 ms, once; a sample ~0.4–2.5 ms (typical
 
 ### Network data sources
 
-The Network view (single page, toolbar tab "Network") needs no elevation; the
-Applications › Network page lists sockets unelevated and traffic only elevated.
+Both Network pages work without elevation. Applications › Network lists
+sockets unelevated and traffic only elevated.
 
 | Data | Source |
 |------|--------|
@@ -1212,7 +1222,7 @@ virtual adapter (VPN, Hyper-V switch, Tailscale) also passes a physical one, so
 adding it would count it twice. The busiest link is the highest share of its
 link speed (the busier direction) any physical adapter used.
 
-The page has three boxes. **Throughput**: received and sent, the busiest link and
+**Network › Adapters** has three boxes. **Throughput**: received and sent, the busiest link and
 the adapter count, and a chart of the total, received and sent stacked, in bits
 per second. Its scale is 1, 2 or 4 × 10ⁿ bits per second above the highest stack
 in view, at least 100 Kbps (`network::chart_scale`), so the quarter lines fall on
@@ -1225,6 +1235,45 @@ history is kept as for CPU and RAM (an hour, `NetworkHistory`; a point is ~90
 bytes plus 24 per adapter). Settings › Refresh › Update speed (per view; as the
 System view's).
 
+[**Network › Ports**](docs/network-ports.md) requests `AppPart::Ports` from
+the Apps worker while visible, on Network's schedule and on manual refresh.
+One enumeration serves both Ports and `AppPart::Network` when due together.
+Ports alone requests no traffic trace. `AppsData` pairs raw `OwnedSocket`
+rows with the same pass's CPU sample, so a later CPU sample cannot replace
+the process identities. The view matches running processes only, keeps
+unmatched sockets and uses process creation time in the selection key.
+The full view starts with TCP listeners on all addresses. The compact table
+in the Network detail panel starts with all states for its selected owner.
+Both use `views/ports.rs` and the existing `ListTable`. Each socket retains
+its raw endpoints. Address and port columns sort independently. The view
+captures the app key and process instance when opening the context menu.
+Jumping to an owner activates the built-in Network page on Last refresh.
+Expanding the detail table filters Ports by the same app key or process
+instance. A new process with a reused PID cannot inherit that filter.
+
+`ports/menus.rs` measures the padded toolbar separately from the table
+so opening the Columns panel only changes the table's available width.
+The full view uses the most detailed layout that fits with a minimum
+width for the search field. It caches the measured button widths across
+resizes and refreshes. Changes to filters, language, text size, display
+scale or lookup progress trigger new measurements.
+
+`ports/names.rs` shares four background lookup slots per view between
+individual requests, one-time batches and optional automatic resolution
+of visible rows. A batch snapshots the filtered list in viewport-first
+order and counts distinct uncached addresses, including calls already in
+flight. Cancellation drops queued batch work. Completion updates are
+coalesced over 80 ms and re-sort only when sorting on hostname. Loopback
+uses `localhost` locally. Other lookups use the Windows collector's
+`GetNameInfoW` with `NI_NAMEREQD`.
+The cache uses the address including the IPv6 zone, ignoring the port, with
+a five-minute lifetime for successes and one minute for misses. Each view
+keeps at most 1,024 entries. Only the explicit browser action sends a
+public IP to IPinfo. It excludes special-use ranges conservatively using
+the IANA [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry)
+and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry) registries.
+The saved screen IDs are `network` (Adapters) and `network-ports` (Ports).
+
 **Applications › Network** lists the applications of the CPU sample taken in the
 same pass: the network sample is grouped by it (sockets and traffic carry PIDs,
 which `network::instance_of_pid` resolves to the running instance, or the latest
@@ -1233,8 +1282,7 @@ CPU sample; the trace session is started before that CPU sample, so the first
 traffic figures cover its moment, and the first sample after starting waits until
 the session has run 200 ms. Columns: total, received and sent per second
 (elevated), TCP connections, listening ports, UDP endpoints; the detail panel adds
-processes and up to 30 sockets (remote end, or local port; state; PID). Remote
-ends are shown as addresses: names would take a DNS lookup each. Unelevated, the
+processes and a scrollable table of all matching sockets. Unelevated, the
 page shows sockets only, with the "Restart as administrator" link; Summary shows a
 Network column only where traffic is measured (it demands the network part only
 when elevated). Traffic of PIDs not in the CPU sample (processes that started and
@@ -3176,7 +3224,7 @@ machine-wide service, which survives removal of the per-user package.
 
 RWPI includes workspace setup, console logging, toolbar navigation and live
 views for Overview (devices and System), CPU, RAM (System, Pools, Drivers),
-Network, Disk, GPU, NPU, Bluetooth and Power.
+Network (Adapters, Ports), Disk, GPU, NPU, Bluetooth and Power.
 Applications and Processes share the Summary, CPU, Memory, Network, Disk,
 GPU, NPU and Power pages. The optional RWPI service (`rwpi-service`, installed
 from Settings) handles calls that require administrator rights for an

@@ -23,7 +23,7 @@ mod imp {
 
     use crate::model::app_cpu::AppsCpu;
     use crate::model::network::{
-        apps_network, instance_of_pid, AppsNetwork, NetworkPeriod, Traffic,
+        apps_network, instance_of_pid, AppsNetwork, NetworkPeriod, OwnedSocket, Traffic,
     };
     use crate::model::process_map::ProcessId;
 
@@ -115,7 +115,16 @@ mod imp {
             privileged: &mut dyn Privileged,
         ) -> anyhow::Result<AppsNetwork> {
             self.prepare(privileged);
-            let sockets = sockets()?;
+            Ok(self.sample_with_sockets(cpu, privileged, &sockets()?))
+        }
+
+        /// The Apps worker shares one enumeration with Network › Ports.
+        pub(crate) fn sample_with_sockets(
+            &mut self,
+            cpu: &AppsCpu,
+            privileged: &mut dyn Privileged,
+            sockets: &[OwnedSocket],
+        ) -> AppsNetwork {
             if self.trace.counting() {
                 let ran = self.trace.since().elapsed();
                 if ran < MIN_RATE_SPAN {
@@ -127,12 +136,12 @@ mod imp {
             let drained = self.drain(&processes, privileged);
             let network = apps_network(
                 instance_of_pid(&processes),
-                &sockets,
+                sockets,
                 drained.as_ref().map(|(traffic, _)| traffic),
                 drained.as_ref().map_or(Duration::ZERO, |(_, span)| *span),
             );
             self.processes = processes;
-            Ok(network)
+            network
         }
 
         /// The traffic over the period up to now, resolved by `span`, the CPU
@@ -356,6 +365,15 @@ mod stub {
             _privileged: &mut dyn Privileged,
         ) -> Option<NetworkPeriod> {
             None
+        }
+
+        pub(crate) fn sample_with_sockets(
+            &mut self,
+            _cpu: &AppsCpu,
+            _privileged: &mut dyn Privileged,
+            _sockets: &[crate::model::network::OwnedSocket],
+        ) -> AppsNetwork {
+            AppsNetwork::default()
         }
 
         pub fn reset_period(&mut self, _privileged: &mut dyn Privileged) {}

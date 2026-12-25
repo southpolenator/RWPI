@@ -1,9 +1,6 @@
 //! Choose a localized caption using the live width, including during a drag.
 
-use gpui::{
-    div, prelude::*, px, rems, rgb, AnyElement, App, Div, Entity, Focusable, FontWeight,
-    WeakEntity, Window,
-};
+use gpui::{div, prelude::*, px, rems, App, Div, Entity, Focusable, WeakEntity, Window};
 use gpui_component::{
     menu::{ContextMenuExt, PopupMenuItem},
     table::TableState,
@@ -13,7 +10,7 @@ use super::{drag, AppsTable, Column, Figure, TableCol};
 use crate::{
     assets,
     components::{table, tooltip},
-    i18n as tr, theme,
+    i18n as tr,
 };
 use rwpi_data::model::apps::AppKind;
 
@@ -21,15 +18,6 @@ use rwpi_data::model::apps::AppKind;
 pub(super) struct Heading {
     pub table: Entity<TableState<AppsTable>>,
     pub index: usize,
-}
-
-pub(super) fn total_cell(cell: AnyElement) -> Div {
-    div()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::text()))
-        .line_height(px(18.))
-        .child(cell)
 }
 
 impl RenderOnce for Heading {
@@ -82,7 +70,9 @@ impl RenderOnce for Heading {
         let total = delegate.totals.get(col.source).and_then(Option::as_ref);
         let header = preview
             .content(total, col.sort.is_some())
-            .tooltip(col.help(captions[0], period, total).builder());
+            .when(!delegate.menu_open(window), |d| {
+                d.tooltip(col.help(captions[0], period, total).builder())
+            });
         let header = header.when_some(col.sort, |d, column| {
             table::sortable(d).on_click(move |_, window, cx| {
                 let _ = view.update(cx, |view, cx| {
@@ -92,8 +82,13 @@ impl RenderOnce for Heading {
             })
         });
         let view = delegate.view.clone();
+        let table = self.table.downgrade();
         drag::source(header, &self.table, self.index, preview, cx)
             .context_menu(move |menu, _, cx| {
+                let _ = table.update(cx, |table, cx| {
+                    table.delegate_mut().menu_focus = Some(menu.focus_handle(cx));
+                    cx.notify();
+                });
                 let Some(entity) = view.upgrade() else {
                     return menu;
                 };
@@ -138,39 +133,15 @@ pub(super) struct Preview {
 
 impl Preview {
     fn content(&self, total: Option<&Figure>, sortable: bool) -> gpui::Stateful<Div> {
-        // DataTable reserves 8 px for its sort icon. Include that space in
-        // the hover target while keeping the caption aligned with the cells.
-        let header = div()
-            .id(("heading", self.index))
-            .group("heading")
-            .w(self.width)
-            .h_full()
-            .flex_none()
-            .pr(px(8.))
-            .flex();
-        let caption = table::header(self.index, self.label, self.right, self.sorted)
-            .when(sortable, |d| {
-                d.group_hover("heading", |s| s.text_color(rgb(theme::text())))
-            });
-        let Some(total) = total else {
-            return header.child(caption);
-        };
-        // Extend the body's padded cell through DataTable's sort icon space.
-        let total = total_cell(total.clone().element(self.right))
-            .mr(-px(8.))
-            .min_w(px(0.));
-        if self.inline {
-            header
-                .items_center()
-                .child(caption.w_auto().flex_none().pr_0())
-                .child(total.flex_1().h_full())
-        } else {
-            header
-                .flex_col()
-                .justify_center()
-                .child(caption.h(px(16.)).line_height(px(16.)))
-                .child(total.h(px(18.)))
+        table::Heading {
+            index: self.index,
+            label: self.label,
+            right: self.right,
+            sorted: self.sorted,
+            width: self.width,
+            inline: self.inline,
         }
+        .content(total.map(|t| t.clone().element(self.right)), sortable)
     }
 }
 
@@ -290,7 +261,7 @@ impl TableCol {
         };
         let mut help = tooltip::Header::new(title, Some(explanation), self.icon());
         if let Some(Figure::Text { tip, .. }) = total {
-            help.total = *tip;
+            help.total = tip.map(Into::into);
         }
         help
     }
@@ -365,7 +336,7 @@ mod tests {
         assert_eq!(help.title, "RAM freed if closed");
         assert_eq!(help.explanation, Some("Per entry"));
         assert_eq!(help.icon, assets::MEMORY_ICON);
-        assert_eq!(help.total, Some("Split shared pages fairly"));
+        assert_eq!(help.total.as_deref(), Some("Split shared pages fairly"));
         assert_eq!(col.help("RAM freed if closed", false, None).total, None);
         assert_eq!(
             col.help("RAM freed if closed", false, Some(&cell("–")))

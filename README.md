@@ -212,6 +212,7 @@ Headings shorten as space runs out. Hover anywhere in a heading, including
 its total, for an icon alongside the full label and an explanation where
 available. In Summary, the RAM and GPU tips also explain how their totals
 are calculated. Hover over **Type** for a guide to the category icons.
+Heading tooltips stay hidden while the table's context menu is open.
 
 Use **+** beside the tabs to create a table. Right-click a tab to duplicate
 it or pick **Columns**. You can also open **Columns** beside the period
@@ -310,6 +311,29 @@ If RWPI cannot check the counters or start recording, the warning explains
 the problem and the column shows a dash. Core type and access pattern
 affect the counts. See the [experiment](PROJECT.md#cache-miss-experiment)
 for why these counts cannot tell you RAM bandwidth or page faults.
+
+To find what is using a local port, open [**Network › Ports**](docs/network-ports.md)
+and type the port number. TCP listeners on all addresses appear by default.
+Choose **All** under **Show** (in **Filter** on smaller windows) to
+include TCP connections and UDP endpoints.
+Sort each address or port separately and filter by protocol, IP version,
+local address scope or state. In narrow windows these filters move into
+the **Filter** menu. Right-click a row to jump to its application
+or process. Both Network detail panels include a socket table with a
+**Ports ↗** button to expand it. **Resolve hostnames** looks up all remote
+addresses in the filtered list once, including rows off screen. You can
+cancel the batch. Automatic lookups for visible rows are off by default
+and can be enabled in **Columns**. The IPinfo action opens the chosen
+public remote address in your browser. Viewing sockets requires no
+administrator rights or service.
+
+**Network › Ports**, **RAM › Pools** and **RAM › Drivers** use the same
+table controls. Click a heading to sort, drag a divider to resize or
+double-click it to fit the contents. Drag a heading to reorder the
+scrolling columns. **Columns** opens a searchable panel on the right.
+These layouts last for the current session. Totals follow the active
+filters. On the RAM pages, hover over a heading to compare its total
+with the system reading.
 
 With the RWPI service or administrator rights, **Summary** and **Network**
 show non-loopback traffic for both applications and processes. On **Network**,

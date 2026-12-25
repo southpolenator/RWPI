@@ -2,10 +2,7 @@
 
 use gpui::{div, prelude::*, px, rgb, Div, FontWeight, SharedString};
 
-use crate::{components::tooltip, i18n as tr, theme};
-
-/// Width of a [`figures`] entry, as the RAM view's category boxes.
-const FIGURE_WIDTH: f32 = 300.;
+use crate::{i18n as tr, theme};
 
 pub fn panel() -> Div {
     div()
@@ -53,19 +50,20 @@ pub fn swatch(color: u32) -> Div {
         .bg(rgb(color))
 }
 
-/// One figure of a summary: a label, its value and, muted after it, what it
-/// compares with ("of 961 MB").
+/// A column total with its comparison and explanation for the heading tooltip.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Figure {
+pub struct Figure<C> {
+    pub column: C,
     pub label: &'static str,
     pub value: String,
     pub of: Option<String>,
     pub tip: Option<String>,
 }
 
-impl Figure {
-    pub fn new(label: &'static str, value: impl Into<String>) -> Self {
+impl<C> Figure<C> {
+    pub fn new(column: C, label: &'static str, value: impl Into<String>) -> Self {
         Self {
+            column,
             label,
             value: value.into(),
             of: None,
@@ -78,43 +76,21 @@ impl Figure {
         self
     }
 
+    pub fn detail(&self) -> String {
+        let mut detail = format!("{}  {}", self.label, self.value);
+        if let Some(of) = &self.of {
+            detail.push(' ');
+            detail.push_str(of);
+        }
+        if let Some(tip) = &self.tip {
+            detail.push('\n');
+            detail.push_str(tip);
+        }
+        detail
+    }
+
     pub fn tip(mut self, tip: impl Into<String>) -> Self {
         self.tip = Some(tip.into());
         self
     }
-}
-
-/// Figures in rows, with the label on the leading side.
-pub fn figures(id: &'static str, items: Vec<Figure>) -> Div {
-    div()
-        .flex()
-        .when(tr::rtl(), |d| d.flex_row_reverse())
-        .flex_wrap()
-        .gap_x_10()
-        .gap_y_1()
-        .children(items.into_iter().enumerate().map(|(i, f)| {
-            div()
-                .id((id, i))
-                .w(px(FIGURE_WIDTH))
-                .flex()
-                .when(tr::rtl(), |d| d.flex_row_reverse())
-                .justify_between()
-                .gap_3()
-                .text_sm()
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_color(rgb(theme::text_muted()))
-                        .child(f.label),
-                )
-                .child(
-                    div().flex_none().flex().gap_1().child(f.value).children(
-                        f.of.map(|of| div().text_color(rgb(theme::text_muted())).child(of)),
-                    ),
-                )
-                .when_some(f.tip, |d, tip| d.tooltip(tooltip::text(tip)))
-        }))
 }

@@ -11,6 +11,7 @@ pub mod network;
 pub mod npu;
 pub mod overview;
 pub mod pools;
+pub mod ports;
 pub mod power;
 mod resource;
 pub mod service_update;

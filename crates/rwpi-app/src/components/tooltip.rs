@@ -34,12 +34,12 @@ impl Render for TextTooltip {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Header {
     pub title: &'static str,
     pub explanation: Option<&'static str>,
     pub icon: &'static str,
-    pub total: Option<&'static str>,
+    pub total: Option<SharedString>,
     pub legend: Option<fn() -> Div>,
 }
 
@@ -55,7 +55,7 @@ impl Header {
     }
 
     pub fn builder(self) -> impl Fn(&mut Window, &mut App) -> AnyView {
-        move |_, cx| cx.new(|_| self).into()
+        move |_, cx| cx.new(|_| self.clone()).into()
     }
 }
 
@@ -65,12 +65,12 @@ impl Render for Header {
         // The tooltip is measured at minimum content size. Give long
         // paragraphs a definite width so their wrapped height is included.
         let inner = width - px(2.) - window.rem_size() * 1.5;
-        let body = |text: &'static str| {
+        let body = |text: SharedString| {
             let long = text.lines().any(|line| line_width(line, window) > inner);
             div()
                 .whitespace_normal()
                 .when(long, |d| d.w(inner))
-                .child(wrapped(text.into(), inner, window))
+                .child(wrapped(text, inner, window))
         };
         panel()
             .max_w(width)
@@ -101,9 +101,9 @@ impl Render for Header {
                             .child(self.title),
                     ),
             )
-            .children(self.explanation.map(body))
+            .children(self.explanation.map(|s| body(s.into())))
             .when_some(self.legend, |d, legend| d.child(legend()))
-            .when_some(self.total, |d, text| {
+            .when_some(self.total.clone(), |d, text| {
                 d.child(
                     div()
                         .mt_1()
