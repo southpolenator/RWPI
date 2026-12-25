@@ -30,16 +30,13 @@ mod tests {
     }
 
     fn start(test: &str, access: Access) -> String {
+        start_with_history(test, access, Arc::new(HistoryKeeper::new()))
+    }
+
+    fn start_with_history(test: &str, access: Access, history: Arc<HistoryKeeper>) -> String {
         let name = pipe_name(test);
         let listener = Listener::create(&name).expect("create the pipe");
-        std::thread::spawn(move || {
-            serve(
-                listener,
-                access,
-                Host::new(),
-                Arc::new(HistoryKeeper::new()),
-            )
-        });
+        std::thread::spawn(move || serve(listener, access, Host::new(), history));
         name
     }
 
@@ -189,7 +186,12 @@ mod tests {
 
     #[test]
     fn the_service_keeps_chart_history_at_the_speeds_set() {
-        let name = start("history", Access::User(current_user().expect("user")));
+        let keeper = Arc::new(HistoryKeeper::new());
+        let name = start_with_history(
+            "history",
+            Access::User(current_user().expect("user")),
+            keeper.clone(),
+        );
         let mut client = ServiceClient::connect(&name, None)
             .expect("connect")
             .expect("the service is listening");
@@ -204,7 +206,17 @@ mod tests {
             battery: BackgroundSpeed::High,
             ..Background::OFF
         };
-        client.set_background(high).expect("switch on");
+        if crate::collectors::elevation::is_elevated() {
+            client.set_background(high).expect("switch on");
+        } else {
+            let denied = client.set_background(high).expect_err("requires elevation");
+            assert!(denied.is::<super::client::CallFailed>());
+            assert_eq!(
+                client.background().expect("still connected"),
+                Background::OFF
+            );
+            keeper.set(high).expect("switch on");
+        }
         assert_eq!(client.background().expect("settings"), high);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let history = loop {
@@ -216,6 +228,13 @@ mod tests {
         };
         assert!(history.cpu.len() >= 2, "sampled every second");
         assert!(history.cpu[0].age > history.cpu[1].age, "oldest first");
+        if !crate::collectors::elevation::is_elevated() {
+            client
+                .set_background(Background::OFF)
+                .expect_err("cannot clear history");
+            assert_eq!(client.background().expect("settings"), high);
+            assert!(client.chart_history().expect("history preserved").cpu.len() >= 2);
+        }
         let frame = crate::collectors::process_history::ProcessHistoryCollector::default()
             .sample(std::time::Duration::from_secs(1))
             .unwrap();
@@ -249,8 +268,8 @@ mod tests {
             .is_empty());
         let apps = client.process_history(&[id], Some(key), window).unwrap();
         assert!(apps.len() >= 2 && apps[0].usage.private >= points[0].usage.private);
-        client
-            .set_background(Background {
+        keeper
+            .set(Background {
                 processes: false,
                 ..high
             })
@@ -260,8 +279,8 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!client.chart_history().unwrap().cpu.is_empty());
-        client
-            .set_background(Background {
+        keeper
+            .set(Background {
                 processes: true,
                 process_battery: BackgroundSpeed::High,
                 ..Background::OFF
@@ -280,7 +299,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        client.set_background(Background::OFF).expect("switch off");
+        keeper.set(Background::OFF).expect("switch off");
         assert!(client.chart_history().expect("history").cpu.is_empty());
     }
 

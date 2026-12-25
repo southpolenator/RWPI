@@ -11,6 +11,8 @@
 //! rwpi-service stop                   stop the service (administrator)
 //! rwpi-service command-lines on|off  let clients that are not elevated have other
 //!                                     users' command lines, or not (administrator)
+//! rwpi-service background AC BAT ENABLED WINDOW PROCESS_AC PROCESS_BAT
+//!                                     change recording (seconds, ENABLED 0|1, administrator)
 //! rwpi-service uninstall              remove the service (administrator)
 //! ```
 //!
@@ -26,7 +28,7 @@ use rwpi_data::collectors::pipe::{Listener, PIPE_NAME};
 use rwpi_data::collectors::power;
 use rwpi_data::collectors::privileged::Host;
 use rwpi_data::collectors::service_control;
-use rwpi_data::service::history::HistoryKeeper;
+use rwpi_data::service::history::{Background, HistoryKeeper};
 use rwpi_data::service::protocol;
 use rwpi_data::service::server::{serve, Access};
 use std::sync::Arc;
@@ -66,6 +68,17 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         Some("stop") => {
             log_to_stderr();
             require_elevation().and_then(|()| service_control::stop())
+        }
+        Some("background") => {
+            log_to_stderr();
+            require_elevation()?;
+            let background = Background::from_command_args(&args[1..])?;
+            let service_control::Status::Running { pid } = service_control::status()? else {
+                anyhow::bail!("the RWPI service is not running");
+            };
+            rwpi_data::service::client::ServiceClient::connect(PIPE_NAME, Some(pid))?
+                .context("the RWPI service did not answer")?
+                .set_background(background)
         }
         Some("command-lines") => {
             log_to_stderr();

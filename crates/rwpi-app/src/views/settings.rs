@@ -322,6 +322,8 @@ pub struct SettingsDialog {
     /// How often the running service samples the charts in the background;
     /// `None` until read (or without a running service).
     background: Option<Background>,
+    /// A recording change is waiting for elevation or the service.
+    background_busy: bool,
     /// Why the background speeds could not be set.
     background_error: Option<anyhow::Error>,
     /// The running service refused this user: it serves administrators only.
@@ -387,6 +389,7 @@ impl SettingsDialog {
             scan_options,
             service: None,
             background: None,
+            background_busy: false,
             background_error: None,
             refused: false,
             command_lines_unelevated: false,
@@ -834,11 +837,24 @@ impl SettingsDialog {
         };
         group(
             tr::while_rwpi_is_closed(),
-            Some(badge(tr::service_badge(), theme::good())),
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(tr::service_badge(), theme::good()))
+                    .when(self.background.is_some(), |d| {
+                        d.child(badge("UAC", theme::warning()))
+                    }),
+            ),
             reset,
-            content.when_some(self.background_error.as_ref(), |d, e| {
-                d.child(muted(tr::cannot_set(e)))
-            }),
+            content
+                .when(self.background_busy, |d| {
+                    d.child(muted(format!("{}…", tr::changing())))
+                })
+                .when_some(self.background_error.as_ref(), |d, e| {
+                    d.child(muted(tr::cannot_set(e)))
+                }),
         )
     }
 
@@ -1106,13 +1122,39 @@ impl SettingsDialog {
         )
     }
 
-    /// Asks the running service, off the UI thread, for its background speeds.
     fn read_background(&mut self, cx: &mut Context<Self>) {
+        if !self.background_busy {
+            self.refresh_background(None, cx);
+        }
+    }
+
+    fn set_background(&mut self, background: Background, cx: &mut Context<Self>) {
+        if self.background_busy || self.background == Some(background) {
+            return;
+        }
+        self.background_busy = true;
+        self.background_error = None;
+        self.refresh_background(Some(background), cx);
+        cx.notify();
+    }
+
+    /// Keep writes serialized until the service reports its actual settings,
+    /// including when the user declined the UAC prompt.
+    fn refresh_background(&mut self, change: Option<Background>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let read = cx
-                .background_spawn(async { with_running_service(|s| s.background()) })
+            let (set, read) = cx
+                .background_spawn(async move {
+                    let set = change.map(write_background);
+                    (set, with_running_service(|s| s.background()))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Some(result) = set {
+                    this.background_busy = false;
+                    this.background_error = result.err();
+                } else if this.background_busy {
+                    return;
+                }
                 this.refused = matches!(&read, Err(e) if e.downcast_ref::<Refused>().is_some());
                 this.background = match read {
                     Ok(background) => background,
@@ -1122,27 +1164,6 @@ impl SettingsDialog {
                     }
                 };
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Sets the service's background speeds, off the UI thread.
-    fn set_background(&mut self, background: Background, cx: &mut Context<Self>) {
-        self.background = Some(background);
-        self.background_error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let set = cx
-                .background_spawn(
-                    async move { with_running_service(|s| s.set_background(background)) },
-                )
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(e) = set {
-                    this.background_error = Some(e);
-                }
-                this.read_background(cx);
             });
         })
         .detach();
@@ -1741,26 +1762,47 @@ pub(crate) enum ServiceAction {
     CommandLines(bool),
 }
 
+fn write_background(background: Background) -> anyhow::Result<()> {
+    if elevation::is_elevated() {
+        return with_running_service(|s| s.set_background(background))?
+            .ok_or_else(|| anyhow::anyhow!(tr::needs_the_rwpi_service_running()));
+    }
+    // The elevated helper only talks to a service Windows can identify.
+    // Developers using a console service can run the UI elevated directly.
+    match service_control::status()? {
+        Status::Running { .. } => {}
+        Status::NotInstalled => anyhow::bail!(tr::restart_as_administrator()),
+        _ => anyhow::bail!(tr::needs_the_rwpi_service_running()),
+    }
+    let mut args = vec!["background".into()];
+    args.extend(background.command_args());
+    run_elevated_service(args)?;
+    Ok(())
+}
+
+/// Runs a service command through UAC. A declined prompt returns false.
+fn run_elevated_service(mut args: Vec<String>) -> anyhow::Result<bool> {
+    let program = std::env::current_exe()?
+        .parent()
+        .map(|dir| dir.join(service_control::PROGRAM))
+        .filter(|program| program.exists())
+        .ok_or_else(|| anyhow::anyhow!(tr::service_missing(service_control::PROGRAM)))?;
+    // So that this window can come back to the front when it ends.
+    args.extend(["--return-focus".into(), std::process::id().to_string()]);
+    match elevation::run_elevated(&program, args)? {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(code) if code == u32::from(service_control::EXIT_OTHER_BUILD) => {
+            anyhow::bail!(tr::service_incompatible(service_control::PROGRAM))
+        }
+        Some(code) => anyhow::bail!(tr::service_exit(code, service_control::PROGRAM)),
+    }
+}
+
 impl ServiceAction {
     /// Does it, blocking; `Ok(None)` when the user declined the UAC prompt.
     pub(crate) fn run(self) -> anyhow::Result<Option<Label>> {
-        let elevated = |mut args: Vec<String>, done: Label| -> anyhow::Result<Option<Label>> {
-            let program = std::env::current_exe()?
-                .parent()
-                .map(|dir| dir.join(service_control::PROGRAM))
-                .filter(|program| program.exists())
-                .ok_or_else(|| anyhow::anyhow!(tr::service_missing(service_control::PROGRAM)))?;
-            // So that this window can come back to the front when it ends.
-            args.extend(["--return-focus".into(), std::process::id().to_string()]);
-            match elevation::run_elevated(&program, args)? {
-                None => Ok(None),
-                Some(0) => Ok(Some(done)),
-                Some(code) if code == u32::from(service_control::EXIT_OTHER_BUILD) => {
-                    anyhow::bail!(tr::service_incompatible(service_control::PROGRAM))
-                }
-                Some(code) => anyhow::bail!(tr::service_exit(code, service_control::PROGRAM)),
-            }
-        };
+        let elevated = |args, done: Label| Ok(run_elevated_service(args)?.then_some(done));
         match self {
             ServiceAction::Install => elevated(
                 vec!["install".into(), "--build".into(), protocol::BUILD.into()],

@@ -171,7 +171,7 @@ impl ServiceClient {
         }
     }
 
-    /// Sets how often the service samples the charts in the background (off
+    /// Elevated clients only. Sets how often the service samples the charts in the background (off
     /// at both speeds: it forgets their history).
     pub fn set_background(&mut self, background: Background) -> anyhow::Result<()> {
         match self.call(Call::SetBackground(background))? {
@@ -261,6 +261,13 @@ impl Privileged for ServiceClient {
     fn network_traffic(&mut self) -> anyhow::Result<HashMap<u32, Traffic>> {
         match self.call(Call::NetworkTraffic)? {
             Answer::Traffic(traffic) => Ok(traffic),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
+        match self.call(Call::FileIo)? {
+            Answer::Files(files) => Ok(files),
             other => Err(mismatch(other)),
         }
     }

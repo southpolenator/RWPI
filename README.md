@@ -53,8 +53,8 @@ to it, run both versions, or close it and start the requested version. If no
 RWPI window responds, a new one opens. To open another window directly,
 run `target\release\rwpi.exe --new-window`.
 
-When you close the window, RWPI remembers the active page, including RAM
-subpages and whether you were viewing Applications or Processes. For example,
+When you close the window, RWPI remembers the active page, including the RAM,
+Network and Disk subpages and the Applications or Processes grouping. For example,
 close RWPI on **Processes › CPU** and it reopens there. On first launch or
 if the saved page is unavailable, RWPI opens **Overview**.
 
@@ -332,8 +332,39 @@ and can be enabled in **Columns**. The IPinfo action opens the chosen
 public remote address in your browser. Viewing sockets requires no
 administrator rights or service.
 
-**Network › Ports**, **RAM › Pools** and **RAM › Drivers** use the same
-table controls. Click a heading to sort, drag a divider to resize or
+To see which files a process is reading or writing, open **Disk › File activity**
+with administrator rights or the matching RWPI service. Each row shows the
+read, write and total rates for one PID and path over the last refresh.
+These are requested bytes, including cached I/O, so the rates can differ
+from physical throughput on **Disks**. RWPI asks Windows for the names of
+already-open files when tracing starts. **Unknown** groups requests that
+still have no matching path for the same PID. For System, enter `pid:4` in
+the filter. You can also filter by file name, path, application, process name,
+PID or exact thread ID (`tid:1234`). Right-click to copy a path, open a local
+file's location or properties, or go to its live application or process.
+
+**Paging I/O** can include memory-mapped files. A value here alone cannot
+identify `pagefile.sys`. **Non-cached** counts requests that bypass the file
+cache. A request can count in both columns, but **Total** counts it once.
+**Ordinary** covers requests with neither flag. Hover over a category to see
+its reads and writes. **Flushes** counts flush requests during the selected
+period, including those with no associated read or write.
+
+Hover over the file name to see the latest request's thread ID and byte
+offset. A dash means the information was unavailable, for example the offset
+of a flush. Use the column picker to show **Last TID**, **Last offset** and
+**Ordinary**.
+
+Use **Period › Since clear** to keep quiet files in the table. It shows
+total bytes observed since you first opened the page or last clicked **Clear**.
+**Last refresh** shows rates. Both modes collect while this page is open,
+including rows hidden by filters. Leaving the page pauses collection and
+keeps the totals in this window. **Clear** resets file activity independently
+of Applications. Closing the window discards the list. A warning appears if
+the table reaches its limit of 16,384 rows and leaves out new entries.
+
+**Disk › File activity**, **Network › Ports**, **RAM › Pools** and
+**RAM › Drivers** use the same table controls. Click a heading to sort, drag a divider to resize or
 double-click it to fit the contents. Drag a heading to reorder the
 scrolling columns. **Columns** opens a searchable panel on the right.
 These layouts last for the current session. Totals follow the active
@@ -610,6 +641,21 @@ machine-wide setting alone.
 
 ### The RWPI service: elevated data without running the UI as administrator
 
+Install the optional service to monitor without a UAC prompt at each launch.
+Any local program running under an administrator account can then request
+system-wide monitoring data, including file activity and mapped file paths,
+even when running unelevated. If this access is too broad for your computer,
+leave the service uninstalled or remove it in **Settings › Service**. Run RWPI
+as administrator when you need those readings. The [service access review](docs/service-access.md)
+lists the data and controls available to each client.
+
+Changing machine-wide service settings requires elevation. An unelevated RWPI
+asks for UAC approval when you change **While RWPI is closed** recording
+settings or the **Command lines** privacy setting. The default **Administrator
+RWPI only** lets the service supply other users' command lines only to clients
+running with an elevated token. **Any RWPI** allows every admitted client to
+request them.
+
 To install or update the service, close RWPI and build both executables together.
 
 ```powershell
@@ -656,7 +702,9 @@ both executables, run this in an administrator PowerShell window.
 
 Leave it running and start the app from a second, unelevated PowerShell window
 in the repository root. The environment variable lets the UI find the console
-service.
+service. To change recording settings in this development mode, run the UI
+from an administrator terminal as well. The UAC helper only connects to
+an installed service whose process Windows can verify.
 
 ```powershell
 $env:RWPI_SERVICE_CONSOLE = '1'

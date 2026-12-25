@@ -31,7 +31,7 @@ use crate::collectors::working_set::ScanDetail;
 use crate::model::app_cpu::AppsCpu;
 use crate::model::app_energy::{split_energy, AppsEnergy, EnergyPeriod, EnergyProcess};
 use crate::model::attribution::Attribution;
-use crate::model::disk::{AppsDisk, DiskPeriod};
+use crate::model::disk::{AppsDisk, DiskPeriod, FileIo};
 use crate::model::gpu::{AppsGpu, GpuAllocation, GpuPeriod};
 use crate::model::network::{AppsNetwork, NetworkPeriod};
 use crate::model::npu::{AppsNpu, NpuPeriod};
@@ -77,10 +77,19 @@ pub enum AppPart {
     PowerPeriod = 10,
     /// Local sockets and their owners, without requesting a traffic trace.
     Ports = 11,
+    /// File requests per PID and path, independent of the physical disk trace.
+    Files = 12,
 }
 
 /// Number of [`AppPart`]s: the worker's sources.
-pub const PARTS: usize = 12;
+pub const PARTS: usize = 13;
+
+/// File requests in one refresh interval, or why they could not be counted.
+pub enum FileActivity {
+    NeedsAdmin,
+    Unavailable,
+    Sample(FileIo, Duration),
+}
 
 /// The period's process identities (including exits) and observed Wh.
 pub struct PowerPeriod {
@@ -140,6 +149,8 @@ pub struct Control {
     pub options: Options,
     /// Start the period afresh at the next CPU sample.
     pub reset_period: bool,
+    /// Independent of Applications. Old file samples may still be in flight at Clear.
+    pub file_generation: u64,
 }
 
 /// One pass: what was asked for at the time.
@@ -168,6 +179,10 @@ pub struct Reading {
     /// Keep sockets without a running owner, too. Local to the UI.
     #[serde(skip)]
     pub ports: Option<Result<Vec<crate::model::network::OwnedSocket>, String>>,
+    #[serde(skip)]
+    pub files: Option<FileActivity>,
+    #[serde(skip)]
+    pub file_generation: u64,
     pub disk: Option<AppsDisk>,
     pub npu: Option<AppsNpu>,
     pub gpu: Option<AppsGpu>,
@@ -196,6 +211,8 @@ struct Collectors {
     cpu: AppCpuCollector,
     network: AppNetworkCollector,
     disk: AppDiskCollector,
+    files: TraceUse,
+    file_generation: u64,
     npu: AppNpuCollector,
     gpu: AppGpuCollector,
     /// RAM each process holds for NPU work, read after each memory scan; `None`
@@ -242,6 +259,8 @@ pub fn spawn(
                 map: ProcessMap::new(),
                 network: AppNetworkCollector::new(),
                 disk: AppDiskCollector::new(),
+                files: TraceUse::new(Trace::Files),
+                file_generation: 0,
                 npu: AppNpuCollector::new(&npus),
                 gpu: AppGpuCollector::new(&gpus),
                 npu_memory,
@@ -261,6 +280,7 @@ pub fn spawn(
             collectors.cpu.pause(privileged);
             collectors.network.pause(privileged);
             collectors.disk.pause(privileged);
+            collectors.files.stop(privileged);
             collectors.npu.pause();
             collectors.gpu.pause();
             collectors.energy.pause(privileged);
@@ -276,10 +296,10 @@ fn collect(
     pass: &mut Pass,
     control: &Mutex<Control>,
 ) -> anyhow::Result<Reading> {
-    let (reset, options) = {
+    let (reset, options, file_generation) = {
         let mut control = control.lock().unwrap_or_else(PoisonError::into_inner);
         let reset = std::mem::take(&mut control.reset_period);
-        (reset, control.options.clone())
+        (reset, control.options.clone(), control.file_generation)
     };
     let wants_cpu = pass.due.contains(AppPart::Cpu as usize);
     let wants_period = pass.due.contains(AppPart::Period as usize);
@@ -287,12 +307,23 @@ fn collect(
     let power_demanded = pass.demanded.contains(AppPart::PowerPeriod as usize);
     let wants_network = pass.due.contains(AppPart::Network as usize);
     let wants_ports = pass.due.contains(AppPart::Ports as usize);
+    let wants_files = pass.due.contains(AppPart::Files as usize);
     let wants_disk = pass.due.contains(AppPart::Disk as usize);
     let wants_npu = pass.due.contains(AppPart::Npu as usize);
     let wants_gpu = pass.due.contains(AppPart::Gpu as usize);
     let period_demanded = pass.demanded.contains(AppPart::Period as usize);
     let privileged = collectors.privileged.as_mut();
     privileged.settle();
+    if wants_files {
+        if collectors.file_generation != file_generation {
+            // Rejoin at a fresh trace boundary. No other client's totals change.
+            collectors.files.stop(privileged);
+            collectors.file_generation = file_generation;
+        }
+        collectors.files.start(privileged);
+    } else if !pass.demanded.contains(AppPart::Files as usize) {
+        collectors.files.stop(privileged);
+    }
     let cache = pass.demanded.contains(AppPart::Cache as usize);
     let wants_scan = pass.due.contains(AppPart::Memory as usize)
         || (cache && pass.due.contains(AppPart::Cache as usize))
@@ -337,6 +368,7 @@ fn collect(
         || wants_power_period
         || wants_network
         || wants_ports
+        || wants_files
         || wants_disk
         || wants_gpu
         || wants_npu
@@ -396,6 +428,37 @@ fn collect(
         },
         _ => (None, None),
     };
+    let files = wants_files.then(|| {
+        if !privileged.elevated() {
+            return FileActivity::NeedsAdmin;
+        }
+        let trace = &mut collectors.files;
+        // Give the first buffer time to fill before calculating rates.
+        if trace.counting() {
+            let wait = Duration::from_millis(200).saturating_sub(trace.since().elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        let Some((io, span)) = trace.take(privileged, |p| p.file_io()) else {
+            trace.stop(privileged);
+            return FileActivity::Unavailable;
+        };
+        #[cfg(windows)]
+        let io = {
+            // Resolve drive letters in the interactive session, off the UI thread.
+            let to_dos = crate::collectors::identity::nt_to_dos_paths();
+            let mut resolved = FileIo::default();
+            resolved.truncated = io.truncated;
+            for (pid, files) in io.processes {
+                for (path, stats) in files {
+                    resolved.record(pid, &to_dos(&path).unwrap_or(path), stats);
+                }
+            }
+            resolved
+        };
+        FileActivity::Sample(io, span)
+    });
     // Resolved by the processes of that CPU sample.
     let disk = match (&cpu, wants_disk) {
         (Some(cpu), true) => collectors.disk.sample(cpu, privileged),
@@ -549,6 +612,8 @@ fn collect(
         memory,
         network,
         ports,
+        files,
+        file_generation,
         disk,
         npu,
         gpu,
@@ -586,6 +651,65 @@ mod tests {
     use super::*;
     use crate::provider::{channel, worker::Schedule};
     use crate::service::source::privileged_for_tests;
+
+    #[test]
+    fn files_follow_demand_and_report_access_or_the_test_file() {
+        let (tx, rx) = channel::channel();
+        let client = privileged_for_tests().unwrap();
+        let elevated = client.elevated();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let worker = spawn(control.clone(), tx, move || client);
+        let demand = worker.demand(AppPart::Files as usize, Schedule::Manual);
+        let read = || {
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("file activity")
+        };
+        let first = read();
+        assert!(first.cpu.is_some() && first.disk.is_none());
+        assert_eq!(first.file_generation, 0);
+        match first.files.unwrap() {
+            FileActivity::NeedsAdmin => assert!(!elevated),
+            FileActivity::Unavailable => panic!("file trace failed"),
+            FileActivity::Sample(..) => {
+                let pid = std::process::id();
+                let name = format!("rwpi-file-activity-{pid}.tmp");
+                let path = std::env::temp_dir().join(&name);
+                use std::io::Write;
+                let mut file = std::fs::File::create_new(&path).unwrap();
+                file.write_all(&[42; 4096]).unwrap();
+                file.sync_all().unwrap();
+                drop(file);
+                std::fs::remove_file(&path).unwrap();
+                let mut observed = crate::model::disk::FileStats::default();
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    demand.refresh();
+                    if let Some(FileActivity::Sample(io, _)) = read().files {
+                        if let Some(files) = io.processes.get(&pid) {
+                            for (path, stats) in files {
+                                if path.ends_with(&name) {
+                                    observed.add(*stats);
+                                }
+                            }
+                            if observed.bytes.written >= 4096 && observed.flushes != 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(observed.bytes.written >= 4096, "missing write to {name}");
+                assert!(observed.flushes > 0, "missing flush of {name}");
+            }
+        }
+        control.lock().unwrap().file_generation += 1;
+        demand.refresh();
+        let after_clear = read();
+        assert_eq!(after_clear.file_generation, 1);
+        assert!(!after_clear.reset);
+        drop(demand);
+        worker.request(AppPart::Cpu as usize);
+        assert!(read().files.is_none());
+    }
 
     #[test]
     fn ports_keep_listeners_connections_and_udp_without_a_traffic_sample() {

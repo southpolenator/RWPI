@@ -140,6 +140,8 @@ pub enum Trace {
     Network,
     /// Physical disk bytes read and written per process.
     Disk,
+    /// File requests by path, only while File activity is visible.
+    Files,
     /// Last-level cache misses, only while requested on Memory.
     Cache,
     /// Windows' energy estimates per application and component.
@@ -267,6 +269,9 @@ pub trait Privileged: Send {
 
     /// Physical disk bytes each PID read and wrote since the last call.
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>>;
+
+    /// File requests since the last call, including cached I/O.
+    fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo>;
 
     fn cache_misses(&mut self) -> anyhow::Result<CacheCounts>;
 
@@ -416,6 +421,17 @@ impl Batch for HashMap<u32, Traffic> {
     fn merge(&mut self, other: &Self) {
         for (&pid, &traffic) in other {
             self.entry(pid).or_default().add(traffic);
+        }
+    }
+}
+
+impl Batch for crate::model::disk::FileIo {
+    fn merge(&mut self, other: &Self) {
+        self.truncated |= other.truncated;
+        for (&pid, files) in &other.processes {
+            for (path, &stats) in files {
+                self.record(pid, path, stats);
+            }
         }
     }
 }
@@ -613,7 +629,7 @@ mod imp {
     };
     use crate::collectors::elevation;
     use crate::collectors::etw::{
-        pmc::CacheEvents, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents,
+        pmc::CacheEvents, DiskEvents, EnergyEvents, FileEvents, NetworkEvents, ProcessEvents,
     };
     use crate::collectors::identity;
     use crate::collectors::kernel::KernelCollector;
@@ -642,6 +658,7 @@ mod imp {
         processes: Fan<ProcessEvents, Vec<ProcessEvent>>,
         network: Fan<NetworkEvents, HashMap<u32, Traffic>>,
         disk: Fan<DiskEvents, HashMap<u32, DiskBytes>>,
+        files: Fan<FileEvents, crate::model::disk::FileIo>,
         cache: Fan<CacheEvents, CacheCounts>,
         energy: Fan<EnergyEvents, Vec<EnergyEvent>>,
     }
@@ -733,6 +750,7 @@ mod imp {
             traces.processes.leave(self.id);
             traces.network.leave(self.id);
             traces.disk.leave(self.id);
+            traces.files.leave(self.id);
             traces.cache.leave(self.id);
             traces.energy.leave(self.id);
             drop(traces);
@@ -831,6 +849,7 @@ mod imp {
                     Trace::Processes => traces.processes.leave(id),
                     Trace::Network => traces.network.leave(id),
                     Trace::Disk => traces.disk.leave(id),
+                    Trace::Files => traces.files.leave(id),
                     Trace::Cache => traces.cache.leave(id),
                     Trace::Energy => traces.energy.leave(id),
                 }
@@ -846,6 +865,11 @@ mod imp {
                     traces
                         .network
                         .join(id, NetworkEvents::start, cut_network_traffic, "network")
+                }
+                Trace::Files => {
+                    traces
+                        .files
+                        .join(id, FileEvents::start, |e| e.take(true).into(), "file")
                 }
                 Trace::Disk => traces.disk.join(id, DiskEvents::start, cut_disk_io, "disk"),
                 Trace::Cache => match traces
@@ -890,6 +914,12 @@ mod imp {
 
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
             Ok(lock(&self.shared.traces).disk.take(self.id, take_disk_io))
+        }
+
+        fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
+            Ok(lock(&self.shared.traces)
+                .files
+                .take(self.id, |e| e.take(false).into()))
         }
 
         fn cache_misses(&mut self) -> anyhow::Result<CacheCounts> {
@@ -1400,6 +1430,9 @@ mod imp {
         }
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
             Ok(HashMap::new())
+        }
+        fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
+            Ok(Default::default())
         }
         fn cache_misses(&mut self) -> anyhow::Result<super::CacheCounts> {
             Ok(Default::default())

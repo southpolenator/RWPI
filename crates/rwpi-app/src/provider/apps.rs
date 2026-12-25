@@ -17,7 +17,7 @@ use rwpi_data::model::network::{AppsNetwork, OwnedSocket};
 use rwpi_data::model::npu::AppsNpu;
 use rwpi_data::model::power::EnergyEstimate;
 use rwpi_data::provider::apps::{self, Control, MemoryPeriod, Options, PowerPeriod, Reading};
-pub use rwpi_data::provider::apps::{AppPart, PeriodData};
+pub use rwpi_data::provider::apps::{AppPart, FileActivity, PeriodData};
 use rwpi_data::provider::worker::Worker;
 use rwpi_data::service::source::{Origin, Source, SourceHandle};
 
@@ -68,6 +68,15 @@ pub struct Ports {
     pub cpu: Arc<AppsCpu>,
 }
 
+/// Deliver every file interval, even when several readings share a UI notification.
+pub struct FileSample {
+    pub activity: FileActivity,
+    pub cpu: Arc<AppsCpu>,
+    pub generation: u64,
+}
+
+impl gpui::EventEmitter<FileSample> for AppsData {}
+
 pub struct AppsData {
     pub ancestry: Arc<rwpi_data::model::process_map::Ancestry>,
     pub process_icons: Arc<rwpi_data::collectors::icon::ProcessIcons>,
@@ -103,7 +112,7 @@ impl AppsData {
         let (tx, rx) = channel::channel();
         let control = Arc::new(Mutex::new(Control {
             options,
-            reset_period: false,
+            ..Default::default()
         }));
         let source = SourceHandle::new();
         let handle = source.clone();
@@ -121,7 +130,7 @@ impl AppsData {
             while let Some(readings) = rx.recv().await {
                 let updated = this.update(cx, |this, cx| {
                     for reading in readings {
-                        this.receive(reading);
+                        this.receive(reading, cx);
                     }
                     cx.notify();
                 });
@@ -160,7 +169,7 @@ impl AppsData {
         self.control.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn receive(&mut self, reading: Reading) {
+    fn receive(&mut self, reading: Reading, cx: &mut Context<Self>) {
         self.ancestry = reading.ancestry;
         self.process_icons = reading.process_icons;
         self.accounts = reading.accounts;
@@ -181,6 +190,13 @@ impl AppsData {
                 cpu: cpu.value.clone(),
             });
             self.ports = Some(Part::new(snapshot, taken, seq));
+        }
+        if let (Some(files), Some(cpu)) = (reading.files, &self.cpu) {
+            cx.emit(FileSample {
+                activity: files,
+                cpu: cpu.value.clone(),
+                generation: reading.file_generation,
+            });
         }
         if let Some(period) = reading.period {
             self.period = Some(Part::new(period, taken, seq));
@@ -242,6 +258,12 @@ impl AppsData {
         self.source.reconnect();
         // A pass, soon, whatever is shown.
         self.worker.request(AppPart::Cpu as usize);
+    }
+
+    pub fn clear_files(&self) -> u64 {
+        let mut control = self.control();
+        control.file_generation += 1;
+        control.file_generation
     }
 
     /// Starts the period afresh: the next CPU sample, at once, is its first

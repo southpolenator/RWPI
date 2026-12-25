@@ -4,6 +4,7 @@ pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
 pub mod drivers;
+pub mod files;
 pub mod gpu;
 pub mod kernel_feed;
 pub mod memory;

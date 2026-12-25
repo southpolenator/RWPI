@@ -7,11 +7,7 @@ use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight};
-use gpui_component::{
-    button::{Button, ButtonVariants as _},
-    Sizable as _,
-};
+use gpui::{prelude::*, px, Context, Div, FontWeight};
 use rwpi_data::model::app_cpu::format_share;
 use rwpi_data::model::cpu::format_count;
 use rwpi_data::model::cpu_period::{
@@ -148,38 +144,13 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
     ]
 }
 
-/// "Period: Last refresh / Since clear", and Clear while adding up; the same on
-/// every page that shows use over time.
-/// The Period switch and, over a period, Clear. Always buttons, at every
-/// width: it changes what every figure means.
 pub(super) fn controls(period: Period, cx: &mut Context<ApplicationsView>) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(super::choice(
-            "period",
-            tr::period(),
-            &[
-                (Period::LastRefresh, tr::last_refresh()),
-                (Period::SinceClear, tr::since_clear()),
-            ],
-            period,
-            super::Fit::Wide,
-            cx,
-            |this, period, cx| this.set_period(period, cx),
-        ))
-        .when(period == Period::SinceClear, |d| {
-            d.child(
-                Button::new("clear")
-                    .small()
-                    .ghost()
-                    .label(tr::clear())
-                    .tooltip(tr::clear_tip())
-                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
-            )
-        })
+    crate::components::choice::period(
+        period,
+        cx,
+        ApplicationsView::set_period,
+        ApplicationsView::clear,
+    )
 }
 
 /// When the period started, how long it is and what it saw; with `network`,

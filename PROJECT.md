@@ -26,7 +26,7 @@ crates/
       bluetooth.rs        Bluetooth radios, connected devices, their traffic per kind of link (BluetoothUsage, BluetoothHistory), Class of Device names
       cpu.rs              CpuInfo (sockets, cores, caches), MaxSpeed, CpuSample, CpuHistory; format_mhz/uptime/count
       cpu_period.rs       per-application CPU use over a period (since the app started, or a clear)
-      disk.rs             physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod)
+      disk.rs             physical disks, volumes, activity (DiskSample, DiskHistory), per-process disk I/O (AppsDisk, DiskPeriod), requests by path (FileIo)
       drivers.rs          loaded kernel drivers (Driver, DriverList), their reported paths as drive paths
       kernel.rs           the kernel's memory: pool tags (PoolTag), their owners (Owner), physical pages (KernelPages), rows per tag and per driver
       gpu.rs              GPUs and engines, their use (GpuUsage, GpuHistory), per-process GPU use per engine (AppsGpu, GpuPeriod)
@@ -64,7 +64,7 @@ crates/
       cpu.rs              CpuCollector (PDH), cpu_info (see "CPU data sources")
       pdh.rs              shared PDH query helpers
       exits.rs            ExitTracker – final counters of processes that exit between samples
-      etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process, Windows' energy estimates (E3)
+      etw.rs              real-time trace sessions (elevated): process start/exit events, bytes sent/received per process, disk I/O per process, file requests by path, Windows' energy estimates (E3)
       network.rs          NetworkCollector – adapters, counters, IP configuration; sockets() (see "Network data sources")
       disk.rs             DiskCollector – PDH PhysicalDisk counters, disk descriptions, volumes (see "Disk data sources")
       drivers.rs          loaded kernel drivers (SystemModuleInformation) with their files' version resources (see "Kernel memory")
@@ -118,7 +118,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network (Network › Adapters), ports (Network › Ports), disk, gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network (Network › Adapters), ports (Network › Ports), disk (Disk › Disks), files (Disk › File activity), gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
@@ -263,7 +263,7 @@ catalog. Check long headings, tooltips and controls in the app too.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers.
-  Network has Adapters and Ports. The app returns to the last active page. It opens Overview if the saved
+  Network has Adapters and Ports. Disk has Disks and File activity. The app returns to the last active page. It opens Overview if the saved
   screen ID is missing, unknown or unavailable on this machine. Applications
   has eight views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU, NPU
@@ -463,8 +463,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   (the sorted one in the text colour with ▾ or ▴), one column taking the width
   the others leave by default. A click on a header sorts by it (amounts largest first,
   text A to Z), again reverses. Applications has its own delegate
-  (`views/applications/table.rs` with expandable rows and bars). Ports, Pools
-  and Drivers use `ListTable` with a `ListColumn` per page. All share
+  (`views/applications/table.rs` with expandable rows and bars). File activity, Ports,
+  Pools and Drivers use `ListTable` with a `ListColumn` per page. All share
   `table::frame`, `table::Heading` and the 40 px totals header.
   The area's tabs and refresh controls share the first line. The full list
   pages use `table::Picker` for column search and visibility. Widths, order
@@ -524,8 +524,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   Process details show the local creation time, image path and hosted
   services from the displayed sample. The path and services travel with
   `ProcessCpu`, `ProcessTotals` and `ProcessAttribution` so a helper or
-  retained exit keeps its own identity. Service protocol 22 carries these
-  fields in memory scans and distinguishes failed service enumeration
+  retained exit keeps its own identity. Service protocol 22 introduced these
+  fields in memory scans and distinguished failed service enumeration
   from a successful empty list. Copy uses the original path without display
   wrapping. Open file location uses the same local path check and background
   shell action as the context menu. A missing selection shows Exited only
@@ -1381,8 +1381,9 @@ continuously while counting, separately from the refresh.
 
 ### Disk data sources
 
-The Disk view (single page, toolbar tab "Disk") needs no elevation; Applications ›
-Disk shows file I/O unelevated and physical disk I/O elevated.
+Disk › Disks needs no elevation. Disk › File activity requires administrator
+rights or the RWPI service. Applications › Disk shows file I/O unelevated
+and physical disk I/O elevated.
 
 | Data | Source |
 |------|--------|
@@ -1399,13 +1400,49 @@ volume came or went); free space is read with every full sample. Measured,
 release build, one NVMe disk: a reading of the activity ~0.2 ms, a full sample
 ~0.6 ms, the first one ~200 ms (the rate span) with the descriptions.
 
-The page has three boxes, as the Network view: **Throughput** (read and write of
+**Disk › Disks** has three boxes, as the Network view: **Throughput** (read and write of
 all disks stacked, the scale a power of two of at least 64 KB/s,
 `disk::chart_scale`; the busiest disk's active time), **Disks (active time)** (a
 tile per disk charting its active time 0–100 %, tagged SSD or HDD), and **Disk
 details** (type and bus, capacity, current figures, and each volume's space as a
 bar). The history is kept as for the other views (`DiskHistory`). Settings ›
 Refresh › Update speed (per view).
+
+**Disk › File activity** (`disk-files`) requests `AppPart::Files` at the Disk
+refresh interval. The original charts keep the screen ID `disk`. Only this
+page requests `Trace::Files` (service protocol 25), independent of the
+physical disk counters and their Always setting. The service and the elevated app use the same
+`Microsoft-Windows-Kernel-File` consumer in `etw/imp/files.rs`. Open and Close
+(12 and 14) track names by FileObject. Name events (10 and 11) maintain the
+FileKey fallback. At startup the collector also requests the filename keyword
+from KernelRundownGuid in the same session. [FileRundown events](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-name)
+(opcode 36) can supply names for already-open files. Live tracing continues
+when rundown is unavailable. Only paths with observed activity reach the UI.
+Up to 16,384 pending PID and key pairs per batch can acquire a late name
+before the next drain. Key deletion settles pending requests as unknown.
+Unresolved requests share one unnamed row per PID. The collector keeps
+kernel identifiers local and collects no stacks.
+
+Read and Write (15 and 16) contribute requested bytes by PID and path.
+Each contributes once to the total. IRP_PAGING_IO and IRP_NOCACHE can overlap,
+and Ordinary means neither. Flush (21) adds a count without bytes. The latest
+request by performance-counter timestamp supplies the issuing TID and byte
+offset when available. Aggregates survive merging for subscribers, drive-letter
+conversion and the selected period. Each batch retains up to 16,384 rows and
+flags truncation for the UI. The worker resolves drive letters locally. The
+table matches owners against live processes in the same CPU sample, sorts
+by combined rate by default and sums only filtered rows.
+
+The shared `choice::period` control switches this table between interval rates
+and accumulated bytes. Each window keeps a separate `FileHistory` for up to
+16,384 process-instance and path pairs, including rows outside the filter.
+An unresolved PID stays separate from known instances. `AppsData` emits each
+file sample so coalesced UI notifications cannot skip intervals. Clear changes
+the file generation, drops the window's history and rejoins the file trace.
+Late readings of the previous generation are ignored. File events use raw
+performance-counter timestamps to match the shared trace's cut. Switching
+pages withdraws demand without clearing totals. No file period is recorded
+in the service's background history.
 
 **Applications › Disk** lists the applications of the CPU sample. File I/O
 (read and write per second, from the CPU sample) is always shown; physical disk
@@ -2783,8 +2820,10 @@ process, so it would only fit an on-demand per-application view.
 What needs administrator rights is a handful of Windows calls the
 per-application data depends on. The RWPI service, a Windows service running as
 LocalSystem, makes them for UIs that run without those rights. Monitoring
-needs no UAC prompt once the service is installed. End task handles its own
-elevation separately.
+needs no UAC prompt once the service is installed. This includes file activity
+and mapped file names for all admitted clients. On machines where that is
+too broad, leave the service uninstalled and elevate RWPI on demand.
+Service configuration changes and End task handle elevation separately.
 
 **What runs where.** The service only wraps those calls; everything computed
 from them stays in the UI, which reads all other data itself (cheaper: a
@@ -2792,14 +2831,14 @@ transfer always comes on top of the reading, see the measurements below).
 
 - **`Privileged`** (`collectors/privileged.rs`) is the boundary: open process
   handles and read how processes ended through them (`ExitTracker`); start and
-  stop the process, network, cache and disk traces and take what they counted since the
-  last call; take a GPU allocation snapshot; describe threads (names, start
+  stop the process, network, cache, disk and file traces and take what they
+  counted since the last call; take a GPU allocation snapshot; describe threads (names, start
   modules, drivers); read process accounts and command lines; scan every process's memory and
   attribute it. `Host` implements it in a process; each `HostClient` has its own
   handles and its own share of each trace (`Fan`: a trace session shared by its
   subscribers, each taking what was counted since its own last call), so several
   UIs never take each other's data. A client joining a session others keep
-  running counts from then on: network and disk events stamped before it
+  running counts from then on: network, disk and file events stamped before it
   joined go only to the clients already there (`Counted`, `etw::Split`),
   whenever they arrive, since a flush only asks Windows to hand the buffers
   over (found by `period_counts_traffic_while_paused_only_when_always`
@@ -2907,8 +2946,12 @@ collectors for the archived types.
   returns only command lines supplied by the caller for the same PID and
   creation time. A process first seen during the scan has no command line
   in the reply.
-- *Read only, metadata only*: no call changes another process or the
-  system, and no answer carries memory contents (the scan reads shared pages'
+- *Scope*: see the [service access review](docs/service-access.md) for each
+  request and its risks. Admitted clients can read `Settings`. Since protocol 24 the server
+  requires an elevated client for `SetBackground`. The server checks
+  `ClientIdentity::elevated` before changing recording or writing the registry.
+  Denial leaves the connection usable and existing history intact.
+  No call changes another process and no answer carries memory contents (the scan reads shared pages'
   contents to tell sections apart; only sizes, counts, names and paths leave
   the service) or a kernel address: thread details take process and thread
   IDs only, the service finding the start addresses itself (a client sending
@@ -2994,7 +3037,11 @@ readings, so 15 s apart needs no fresh 200 ms span. A UI fetches the history onc
 less than a transfer). Readings travel with their age (instants do not cross
 processes). The speeds are the service's (`HKLM\SOFTWARE\RWPI\BackgroundSeconds`,
 `BackgroundSecondsOnBattery`: the interval in seconds, 0 off; written by the
-service, so changing them asks for no UAC). Measured, release build (60
+service). An elevated UI sends changes directly. Otherwise Settings runs
+`rwpi-service background` through UAC with the six recording values. The helper
+checks elevation and validates the arguments, then sends the request to the
+running service after verifying its PID. Settings reads back the current values
+even if the user cancels. Measured, release build (60
 readings): 2.63 ms of CPU per reading of all
 eight charts (CPU 0.32, RAM 0.94, network 0.32, disk 0.41, GPU 0.12, NPU 0.02,
 Bluetooth 0.21 with no device connected, power 0.30), so ~0.53 ms/s at normal
@@ -3235,7 +3282,7 @@ machine-wide service, which survives removal of the per-user package.
 
 RWPI includes workspace setup, console logging, toolbar navigation and live
 views for Overview (devices and System), CPU, RAM (System, Pools, Drivers),
-Network (Adapters, Ports), Disk, GPU, NPU, Bluetooth and Power.
+Network (Adapters, Ports), Disk (Disks, File activity), GPU, NPU, Bluetooth and Power.
 Applications and Processes share the Summary, CPU, Memory, Network, Disk,
 GPU, NPU and Power pages. The optional RWPI service (`rwpi-service`, installed
 from Settings) handles calls that require administrator rights for an

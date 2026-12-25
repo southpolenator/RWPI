@@ -5,6 +5,7 @@
 //!   not missed ([`ProcessEvents`]);
 //! - bytes read from and written to physical disks per issuing process, from
 //!   `Microsoft-Windows-Kernel-Disk` ([`DiskEvents`]);
+//! - file requests by path from `Microsoft-Windows-Kernel-File` ([`FileEvents`]);
 //! - bytes sent and received per process from `Microsoft-Windows-Kernel-Network`
 //!   ([`NetworkEvents`]);
 //! - hardware cache misses at context switches ([`pmc`]);
@@ -113,12 +114,16 @@ pub(crate) fn unbuffered_write_and_read(bytes: usize) {
 #[cfg(windows)]
 pub use imp::pmc;
 #[cfg(windows)]
-pub(crate) use imp::{gpu_allocations, DiskEvents, EnergyEvents, NetworkEvents, ProcessEvents};
+pub(crate) use imp::{
+    gpu_allocations, DiskEvents, EnergyEvents, FileEvents, NetworkEvents, ProcessEvents,
+};
 
 #[cfg(windows)]
 mod imp {
+    mod files;
     #[cfg(test)]
     mod history;
+    pub(crate) use files::FileEvents;
     pub mod pmc;
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::mem::size_of;
@@ -174,8 +179,8 @@ mod imp {
     impl<T: Default> Split<T> {
         /// Adds an event stamped `stamp` with `add`.
         fn add(&self, stamp: i64, add: impl FnOnce(&mut T)) {
-            let after = stamp >= self.cut.load(Ordering::Relaxed);
             let mut parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+            let after = stamp >= self.cut.load(Ordering::Relaxed);
             add(&mut parts[usize::from(after)]);
         }
 
@@ -237,6 +242,8 @@ mod imp {
 
     /// Handles the events of a session on its consumer thread.
     trait Consumer: Send + Sync + 'static {
+        // ProcessTrace otherwise converts performance-counter stamps to FILETIME.
+        const RAW_TIMESTAMPS: bool = false;
         fn on_event(&self, record: &EVENT_RECORD);
     }
 
@@ -398,7 +405,7 @@ mod imp {
                 return;
             }
             let name = p.name();
-            let Some(("Processes" | "Network" | "Disk" | "Energy" | "Gpu", owner)) =
+            let Some(("Processes" | "Network" | "Disk" | "Files" | "Energy" | "Gpu", owner)) =
                 session_owner(&name)
             else {
                 return;
@@ -500,8 +507,13 @@ mod imp {
                     Context: context.cast_mut().cast(),
                     ..Default::default()
                 };
-                logfile.Anonymous1.ProcessTraceMode =
-                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                let mode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                logfile.Anonymous1.ProcessTraceMode = if C::RAW_TIMESTAMPS {
+                    mode
+                        | windows::Win32::System::Diagnostics::Etw::PROCESS_TRACE_MODE_RAW_TIMESTAMP
+                } else {
+                    mode
+                };
                 logfile.Anonymous2.EventRecordCallback = Some(on_event::<C>);
                 // SAFETY: `logfile` is valid and its name outlives the call.
                 let trace = unsafe { OpenTraceW(&mut logfile) };

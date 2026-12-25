@@ -143,7 +143,7 @@ pub(super) fn copy_path(path: &str, cx: &mut gpui::App) {
     cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
 }
 
-pub(super) fn copy_path_item(path: Option<&str>) -> PopupMenuItem {
+pub(crate) fn copy_path_item(path: Option<&str>) -> PopupMenuItem {
     let item = PopupMenuItem::new(tr::copy_path());
     let Some(path) = path.map(str::to_owned) else {
         return item.disabled(true);

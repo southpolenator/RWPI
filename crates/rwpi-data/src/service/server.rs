@@ -257,6 +257,7 @@ fn answer(
         Call::ProcessEvents => Answer::Events(privileged.process_events()?),
         Call::NetworkTraffic => Answer::Traffic(privileged.network_traffic()?),
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
+        Call::FileIo => Answer::Files(privileged.file_io()?),
         Call::CacheMisses => Answer::CacheMisses(privileged.cache_misses()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
@@ -289,6 +290,10 @@ fn answer(
             Answer::ProcessHistory(history.process_history(&ids, application.as_deref(), window))
         }
         Call::SetBackground(background) => {
+            anyhow::ensure!(
+                client.elevated,
+                "changing service settings requires elevation"
+            );
             history.set(background)?;
             tracing::info!("background speeds {background:?}");
             Answer::Done
@@ -323,6 +328,36 @@ mod tests {
         assert!(Access::Administrators.admits(&client(true, false)));
         assert!(Access::Administrators.admits(&client(true, true)));
         assert!(!Access::Administrators.admits(&client(false, false)));
+    }
+
+    #[test]
+    fn only_elevated_clients_can_change_recording_settings() {
+        use super::{answer, Answer, Call, HistoryKeeper, Host};
+        use crate::service::history::Background;
+
+        let history = HistoryKeeper::new();
+        let mut host = Host::new().client();
+        let mut call = |elevated, request| {
+            answer(
+                &mut host,
+                &history,
+                &client(true, elevated),
+                request,
+                &mut None,
+            )
+        };
+        let settings = Background {
+            process_window: crate::model::process_history::Window::Hour,
+            ..Background::OFF
+        };
+        assert!(matches!(
+            call(true, Call::SetBackground(settings)),
+            Ok(Answer::Done)
+        ));
+        assert!(call(false, Call::SetBackground(Background::OFF)).is_err());
+        assert!(
+            matches!(call(false, Call::Settings), Ok(Answer::Settings { background }) if background == settings)
+        );
     }
 
     /// Command lines go to elevated clients; to the others only when the

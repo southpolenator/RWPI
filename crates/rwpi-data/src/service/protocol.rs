@@ -29,7 +29,7 @@ use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 25;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -86,6 +86,7 @@ pub enum Call {
     ProcessEvents,
     NetworkTraffic,
     DiskIo,
+    FileIo,
     CacheMisses,
     EnergyEvents,
     GpuAllocations,
@@ -96,7 +97,7 @@ pub enum Call {
     /// The charts' history the service keeps (empty while it keeps none).
     ChartHistory,
     ProcessHistory(Vec<ProcessId>, Option<String>, Window),
-    /// Sets how often the service samples the charts in the background, on
+    /// Elevated clients only. Sets how often the service samples the charts in the background, on
     /// mains power and on battery (off at both: it forgets their history).
     SetBackground(Background),
     /// The service's own settings.
@@ -139,6 +140,7 @@ pub enum Answer {
     Events(Vec<ProcessEvent>),
     Traffic(HashMap<u32, Traffic>),
     Disk(HashMap<u32, DiskBytes>),
+    Files(crate::model::disk::FileIo),
     CacheMisses(crate::collectors::privileged::CacheCounts),
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
@@ -225,6 +227,60 @@ mod tests {
     }
 
     #[test]
+    fn file_activity_keeps_pids_paths_and_unknown_requests_separate() {
+        let mut counts = crate::model::disk::FileIo::default();
+        let path = r"C:\test\文.txt";
+        use crate::model::disk::{FileRequest, FileStats};
+        let read = FileStats {
+            bytes: DiskBytes {
+                read: 11,
+                written: 0,
+            },
+            ordinary: DiskBytes {
+                read: 11,
+                written: 0,
+            },
+            ..Default::default()
+        };
+        let write = FileStats {
+            bytes: DiskBytes {
+                read: 0,
+                written: 19,
+            },
+            paging: DiskBytes {
+                read: 0,
+                written: 19,
+            },
+            non_cached: DiskBytes {
+                read: 0,
+                written: 19,
+            },
+            flushes: 3,
+            last: Some(FileRequest {
+                stamp: 5,
+                tid: Some(23),
+                offset: Some(1 << 40),
+            }),
+            ..Default::default()
+        };
+        counts.record(12, path, read);
+        counts.record(12, path, write);
+        counts.record(12, "", read);
+        counts.record(34, path, write);
+        let bytes = encode(&Answer::Files(counts)).unwrap();
+        let Answer::Files(decoded) = decode::<Answer>(&bytes).unwrap() else {
+            panic!("file reply")
+        };
+        let mut both = read;
+        both.add(write);
+        assert_eq!(decoded.processes[&12][path], both);
+        assert_eq!(both.bytes.total(), 30);
+        assert_eq!(decoded.processes[&12][""], read);
+        assert_eq!(decoded.processes[&34][path], write);
+        assert!(!decoded.truncated);
+    }
+
+    #[test]
     fn cache_counts_survive_a_service_round_trip() {
         let mut counts = crate::collectors::privileged::CacheCounts::default();
         counts.record(12, 1234, 5678);
@@ -291,6 +347,8 @@ mod tests {
             Call::ProcessEnds(vec![id(5)]),
             Call::CloseProcesses(Vec::new()),
             Call::SetTrace(Trace::Network, true),
+            Call::SetTrace(Trace::Files, true),
+            Call::FileIo,
             Call::SetTrace(Trace::Cache, true),
             Call::CacheMisses,
             Call::NetworkTraffic,

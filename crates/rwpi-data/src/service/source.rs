@@ -365,6 +365,10 @@ impl Privileged for Source {
         self.call(|p| p.network_traffic())
     }
 
+    fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
+        self.call(|p| p.file_io())
+    }
+
     fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
         self.call(|p| p.disk_io())
     }
@@ -469,33 +473,29 @@ mod tests {
         use crate::collectors::pipe::current_user;
         use crate::service::history::{Background, BackgroundSpeed, HistoryKeeper};
         use crate::service::server::{serve, Access};
-        let serve_on = |name: String| {
+        let serve_on = |name: String, history: Arc<HistoryKeeper>| {
             let listener = Listener::create(&name).expect("create the pipe");
             let access = Access::User(current_user().expect("user"));
-            std::thread::spawn(move || {
-                serve(
-                    listener,
-                    access,
-                    Host::new(),
-                    Arc::new(HistoryKeeper::new()),
-                )
-            });
+            std::thread::spawn(move || serve(listener, access, Host::new(), history));
             name
         };
         let id = std::process::id();
-        let old = serve_on(format!(r"\\.\pipe\RWPI-test-source-old-{id}"));
-        let new = serve_on(format!(r"\\.\pipe\RWPI-test-source-new-{id}"));
+        let old = serve_on(
+            format!(r"\\.\pipe\RWPI-test-source-old-{id}"),
+            Arc::new(HistoryKeeper::new()),
+        );
+        let keeper = Arc::new(HistoryKeeper::new());
+        let new = serve_on(
+            format!(r"\\.\pipe\RWPI-test-source-new-{id}"),
+            keeper.clone(),
+        );
         // The new one is told apart by its background speeds.
         let high = Background {
             plugged: BackgroundSpeed::High,
             battery: BackgroundSpeed::High,
             ..Background::OFF
         };
-        ServiceClient::connect(&new, None)
-            .expect("connect")
-            .expect("served")
-            .set_background(high)
-            .expect("set");
+        keeper.set(high).expect("set");
         let target = Arc::new(Mutex::new(old));
         let handle = SourceHandle::new();
         let mut source = Source::start(Host::new().client(), &handle);
@@ -530,7 +530,7 @@ mod tests {
             high,
             "the new service"
         );
-        service.set_background(Background::OFF).expect("switch off");
+        keeper.set(Background::OFF).expect("switch off");
     }
 
     /// Starting up, the UI may start a stopped service; reconnecting (after

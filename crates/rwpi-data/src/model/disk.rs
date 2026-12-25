@@ -248,7 +248,75 @@ pub fn format_response(seconds: f64) -> String {
     }
 }
 
-/// Bytes a process read from and wrote to physical disks.
+/// Counters for a single path. Paging and non-cached are independent flags,
+/// so their byte counts can overlap. Ordinary requests have neither flag.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct FileStats {
+    pub bytes: DiskBytes,
+    pub paging: DiskBytes,
+    pub non_cached: DiskBytes,
+    pub ordinary: DiskBytes,
+    pub flushes: u64,
+    /// Latest request in event time, even if a name was resolved out of order.
+    pub last: Option<FileRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct FileRequest {
+    pub stamp: i64,
+    pub tid: Option<u32>,
+    /// Flush requests have no byte offset.
+    pub offset: Option<u64>,
+}
+
+impl FileStats {
+    pub fn add(&mut self, other: Self) {
+        self.bytes.add(other.bytes);
+        self.paging.add(other.paging);
+        self.non_cached.add(other.non_cached);
+        self.ordinary.add(other.ordinary);
+        self.flushes += other.flushes;
+        if other.last.map(|r| r.stamp) >= self.last.map(|r| r.stamp) {
+            self.last = other.last;
+        }
+    }
+}
+
+/// File I/O requests by issuing PID and path. An empty path collects the
+/// requests for which Windows hasn't reported a name.
+#[derive(Debug, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct FileIo {
+    pub processes: HashMap<u32, HashMap<String, FileStats>>,
+    pub truncated: bool,
+    rows: usize,
+}
+
+impl FileIo {
+    // A client may stop draining while other subscribers keep the trace alive.
+    pub const MAX_ROWS: usize = 16_384;
+
+    pub(crate) fn record(&mut self, pid: u32, path: &str, stats: FileStats) {
+        if let Some(total) = self
+            .processes
+            .get_mut(&pid)
+            .and_then(|files| files.get_mut(path))
+        {
+            total.add(stats);
+        } else if self.rows < Self::MAX_ROWS {
+            self.processes
+                .entry(pid)
+                .or_default()
+                .insert(path.to_owned(), stats);
+            self.rows += 1;
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+/// Bytes read and written in a disk or file I/O sample.
 #[derive(
     Debug,
     Clone,
@@ -418,6 +486,27 @@ mod tests {
         assert_eq!(format_response(0.0004), "0.4 ms");
         assert_eq!(format_response(0.012), "12 ms");
         assert_eq!(format_response(1.25), "1.2 s");
+    }
+
+    #[test]
+    fn file_row_limit_keeps_counting_existing_paths() {
+        let mut io = FileIo::default();
+        let read = FileStats {
+            bytes: DiskBytes {
+                read: 5,
+                written: 0,
+            },
+            ..Default::default()
+        };
+        for i in 0..FileIo::MAX_ROWS {
+            io.record(1, &i.to_string(), read);
+        }
+        assert!(!io.truncated);
+        io.record(2, "excess", read);
+        io.record(1, "0", read);
+        assert!(io.truncated);
+        assert!(!io.processes.contains_key(&2));
+        assert_eq!(io.processes[&1]["0"].bytes.read, 10);
     }
 
     #[test]

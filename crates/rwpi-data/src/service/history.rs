@@ -109,6 +109,52 @@ impl Background {
         battery: BackgroundSpeed::Off,
     };
 
+    fn window(seconds: u32) -> Option<Window> {
+        [Window::Five, Window::Fifteen, Window::Thirty, Window::Hour]
+            .into_iter()
+            .find(|w| w.span().as_secs() == u64::from(seconds))
+    }
+
+    /// Fixed arguments for the elevated service helper. All durations are seconds.
+    pub fn command_args(self) -> [String; 6] {
+        [
+            self.plugged.seconds().to_string(),
+            self.battery.seconds().to_string(),
+            u8::from(self.processes).to_string(),
+            self.process_window.span().as_secs().to_string(),
+            self.process_plugged.seconds().to_string(),
+            self.process_battery.seconds().to_string(),
+        ]
+    }
+
+    pub fn from_command_args(args: &[String]) -> anyhow::Result<Self> {
+        let [plugged, battery, processes, window, process_plugged, process_battery] = args else {
+            anyhow::bail!("background requires six arguments");
+        };
+        let speed = |s: &str| {
+            BackgroundSpeed::from_seconds(s.parse()?)
+                .ok_or_else(|| anyhow::anyhow!("invalid recording interval"))
+        };
+        let process_plugged = speed(process_plugged)?;
+        anyhow::ensure!(
+            process_plugged != BackgroundSpeed::Off,
+            "invalid plugged-in history interval"
+        );
+        Ok(Self {
+            plugged: speed(plugged)?,
+            battery: speed(battery)?,
+            processes: match processes.as_str() {
+                "0" => false,
+                "1" => true,
+                _ => anyhow::bail!("invalid process history switch"),
+            },
+            process_window: Self::window(window.parse()?)
+                .ok_or_else(|| anyhow::anyhow!("invalid process history window"))?,
+            process_plugged,
+            process_battery: speed(process_battery)?,
+        })
+    }
+
     fn process_interval(self, source: PowerSource) -> Option<Duration> {
         if !self.processes {
             return None;
@@ -138,16 +184,11 @@ impl Background {
                 .and_then(BackgroundSpeed::from_seconds)
                 .unwrap_or(default)
         };
-        let window = |seconds| {
-            [Window::Five, Window::Fifteen, Window::Thirty, Window::Hour]
-                .into_iter()
-                .find(|w| w.span().as_secs() == u64::from(seconds))
-        };
-        let enabled = setting(PROCESSES_VALUE).and_then(window);
+        let enabled = setting(PROCESSES_VALUE).and_then(Self::window);
         Self {
             processes: enabled.is_some(),
             process_window: enabled
-                .or_else(|| setting(PROCESS_WINDOW).and_then(window))
+                .or_else(|| setting(PROCESS_WINDOW).and_then(Self::window))
                 .unwrap_or(default.process_window),
             process_plugged: match speed(PROCESS_PLUGGED, default.process_plugged) {
                 BackgroundSpeed::Off => default.process_plugged,
@@ -823,6 +864,30 @@ fn collect(_c: &mut (), _pass: &mut Pass) -> anyhow::Result<Reading> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_helper_accepts_only_valid_settings() {
+        let custom = Background {
+            processes: true,
+            process_window: Window::Thirty,
+            process_plugged: BackgroundSpeed::Low,
+            process_battery: BackgroundSpeed::Off,
+            plugged: BackgroundSpeed::High,
+            battery: BackgroundSpeed::Normal,
+        };
+        for settings in [Background::default(), Background::OFF, custom] {
+            assert_eq!(
+                Background::from_command_args(&settings.command_args()).unwrap(),
+                settings
+            );
+        }
+        assert!(Background::from_command_args(&[]).is_err());
+        for (index, invalid) in ["2", "-1", "2", "60", "0", "30"].into_iter().enumerate() {
+            let mut args = custom.command_args();
+            args[index] = invalid.into();
+            assert!(Background::from_command_args(&args).is_err());
+        }
+    }
 
     #[test]
     fn late_exits_correct_only_their_interval_and_leave_memory_sampled() {

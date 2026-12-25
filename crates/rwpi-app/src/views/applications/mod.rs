@@ -10,7 +10,7 @@
 
 mod actions;
 use super::ports::PortsView;
-pub(crate) use actions::file_item;
+pub(crate) use actions::{copy_path_item, file_item};
 mod cpu;
 mod disk;
 mod disk_period;
@@ -81,7 +81,7 @@ use crate::{
         KIND_KERNEL_ICON, KIND_SERVICE_ICON, KIND_WINDOWS_ICON, REFRESH_ICON, SEARCH_ICON,
     },
     components::{
-        choice,
+        choice::{self, Period},
         scrollbar::{scroll_y, ScrollState},
         tooltip,
         widgets::{muted, swatch},
@@ -907,15 +907,6 @@ struct PeriodView {
     npu: Option<NpuPeriod>,
 }
 
-/// One choice shared by the Applications pages that show use over time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Period {
-    /// Since the refresh before: rates and shares now.
-    LastRefresh,
-    /// Since the app started, or since the user cleared.
-    SinceClear,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Selection {
     App(String),
@@ -1323,9 +1314,9 @@ impl ApplicationsView {
         self.update_demands(cx);
     }
 
-    pub fn reveal_owner(&mut self, owner: Selection, cx: &mut Context<Self>) {
+    pub fn reveal_owner(&mut self, owner: Selection, page: Page, cx: &mut Context<Self>) {
         self.preferences
-            .update(|p| p.activate(sorting::Id::Builtin(Page::Network)));
+            .update(|p| p.activate(sorting::Id::Builtin(page)));
         self.period = Period::LastRefresh;
         self.go_to(owner, cx);
     }

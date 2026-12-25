@@ -3,21 +3,66 @@
 //! that opens a menu of them; an on/off option as a switch. Every view's options
 //! use it, so they look alike (and change look together, with the theme).
 
-use crate::i18n as tr;
+use crate::{i18n as tr, theme};
 use std::rc::Rc;
 
-use gpui::{
-    prelude::FluentBuilder as _, rgb, AnyElement, Context, ElementId, IntoElement, SharedString,
-    Styled as _,
-};
-
-use crate::theme;
+use gpui::{div, prelude::*, rgb, AnyElement, Context, Div, ElementId, SharedString};
 use gpui_component::{
-    button::{Button, ButtonGroup},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     Selectable as _, Sizable as _,
 };
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Period {
+    #[default]
+    LastRefresh,
+    SinceClear,
+}
+
+/// Each view owns its own accumulation and clear boundary.
+pub fn period<V: 'static>(
+    current: Period,
+    cx: &mut Context<V>,
+    pick: fn(&mut V, Period, &mut Context<V>),
+    clear: fn(&mut V, &mut Context<V>),
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .when(tr::rtl(), |d| d.flex_row_reverse())
+                .items_center()
+                .gap_2()
+                .child(super::widgets::muted(tr::period()))
+                .child(buttons(
+                    "period",
+                    [
+                        (Period::LastRefresh, tr::last_refresh()),
+                        (Period::SinceClear, tr::since_clear()),
+                    ],
+                    current,
+                    cx,
+                    pick,
+                )),
+        )
+        .when(current == Period::SinceClear, |d| {
+            d.child(
+                Button::new("clear")
+                    .small()
+                    .ghost()
+                    .label(tr::clear())
+                    .tooltip(tr::clear_tip())
+                    .on_click(cx.listener(move |this, _, _, cx| clear(this, cx))),
+            )
+        })
+}
 
 /// Called with the option the user picked.
 type Pick<V, T> = Rc<dyn Fn(&mut V, T, &mut Context<V>)>;
