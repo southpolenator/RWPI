@@ -35,7 +35,9 @@ mod sorting;
 mod summary;
 mod summary_period;
 mod table;
+mod toolbar;
 mod tree;
+use toolbar::{ControlWidths, Fit};
 
 use crate::i18n as tr;
 use std::cmp::Ordering;
@@ -123,14 +125,6 @@ const DETAIL_TABLE_MIN: f32 = 300.;
 /// How long after the last move of a drag of the detail panel's edge its
 /// width is saved: once per drag, not on every move, wherever it is released.
 const DETAIL_SAVE_DELAY: Duration = Duration::from_millis(500);
-/// Page width below which the options become menus and the refresh time is
-/// shortened.
-const COMPACT_WIDTH: f32 = 1100.;
-/// Page width below which the name filter is narrower.
-const NARROW_WIDTH: f32 = 700.;
-/// Smallest page the view is laid out for: the header's controls on two
-/// lines, the frozen name column and a few rows.
-const MIN_WIDTH: f32 = 520.;
 const MIN_HEIGHT: f32 = 320.;
 
 /// A page of the Applications view.
@@ -187,29 +181,6 @@ impl Page {
             .into_iter()
             .filter(|p| p.available(present))
             .collect()
-    }
-}
-
-/// How much room the page has for its header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fit {
-    /// Options as button groups, the refresh time in full.
-    Wide,
-    /// Options as menus.
-    Compact,
-    /// Options as menus, a narrower name filter and a short refresh time.
-    Narrow,
-}
-
-impl Fit {
-    fn of(width: f32) -> Fit {
-        if width >= COMPACT_WIDTH {
-            Fit::Wide
-        } else if width >= NARROW_WIDTH {
-            Fit::Compact
-        } else {
-            Fit::Narrow
-        }
     }
 }
 
@@ -1052,6 +1023,9 @@ pub struct ApplicationsView {
     /// Width of the page and of the table, as last laid out.
     width: Pixels,
     table_width: Pixels,
+    controls_width: Pixels,
+    control_widths: ControlWidths,
+    controls_scroll: ScrollState,
     /// The page tabs' scroll range: they overflow when it is not empty.
     tabs_scroll: ScrollHandle,
     /// The footer shows its notes in full rather than a line each.
@@ -1229,6 +1203,9 @@ impl ApplicationsView {
             table,
             width: px(0.),
             table_width: px(0.),
+            controls_width: px(0.),
+            control_widths: ControlWidths::default(),
+            controls_scroll: ScrollState::default(),
             tabs_scroll: ScrollHandle::new(),
             footer_open: false,
             detail_scroll: ScrollState::default(),
@@ -1245,6 +1222,7 @@ impl ApplicationsView {
     }
 
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.control_widths = ControlWidths::default();
         self.sockets
             .update(cx, |view, cx| view.language_changed(window, cx));
         self.picker.language_changed(window, cx);
@@ -1705,84 +1683,6 @@ impl ApplicationsView {
             )
     }
 
-    /// The name filter and the page's options: the header's second line.
-    /// Filters on the left, the page's options on the right; they wrap only
-    /// when even the menus do not fit.
-    fn controls(&self, fit: Fit, cx: &mut Context<Self>) -> Div {
-        let compact = fit != Fit::Wide;
-        // Keep the switch next to Show, allowing long labels to wrap on narrow pages.
-        let filters = div()
-            .flex_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(
-                // Gives way to the options in a narrow page.
-                div().flex_1().min_w(px(120.)).max_w(px(260.)).child(
-                    Input::new(&self.list.input).small().cleanable(true).prefix(
-                        Icon::empty()
-                            .path(SEARCH_ICON)
-                            .text_color(rgb(theme::text_muted())),
-                    ),
-                ),
-            )
-            .child(choice(
-                "show",
-                tr::show(),
-                &[
-                    (None, tr::all()),
-                    (Some(AppKind::Application), tr::applications_short()),
-                    (Some(AppKind::Service), tr::services()),
-                    (Some(AppKind::Windows), "Windows"),
-                    (Some(AppKind::Kernel), tr::kernel()),
-                ],
-                self.list.filter,
-                compact,
-                cx,
-                |this, kind, cx| {
-                    this.list.filter = kind;
-                    cx.notify();
-                },
-            ))
-            .child(choice::labeled_switch(
-                "process-tree",
-                tr::process_tree(),
-                self.preferences.tree,
-                cx,
-                |this, tree, cx| {
-                    this.preferences.update(|p| p.set_tree(tree));
-                    this.focus_table = true;
-                    this.reveal_cursor = true;
-                    cx.notify();
-                },
-            ));
-        let options = div()
-            .flex_none()
-            .max_w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .when(self.page == Page::Summary, |d| {
-                d.child(summary::controls(self, compact, cx))
-            })
-            .when(self.page == Page::Memory, |d| {
-                d.children(memory::controls(self, compact, cx))
-            })
-            .child(period::controls(self, cx))
-            .child(self.columns_button(fit, cx));
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_x_4()
-            .gap_y_2()
-            .child(filters)
-            .child(options)
-    }
-
     /// The cells of the table's row `i`; the table asks for a row as it lays
     /// it out, so only rows in view are built.
     fn row_cells(&mut self, i: usize, cx: &mut Context<Self>) -> Option<RowCells> {
@@ -2005,7 +1905,7 @@ fn choice<T: Copy + PartialEq + 'static>(
     label: &'static str,
     options: &[(T, &'static str)],
     current: T,
-    compact: bool,
+    fit: Fit,
     cx: &mut Context<ApplicationsView>,
     pick: fn(&mut ApplicationsView, T, &mut Context<ApplicationsView>),
 ) -> Div {
@@ -2016,8 +1916,16 @@ fn choice<T: Copy + PartialEq + 'static>(
         .when(tr::rtl(), |d| d.flex_row_reverse())
         .items_center()
         .gap_2();
-    if compact {
-        control.child(choice::menu(id, label, options, current, cx, pick))
+    if fit != Fit::Wide {
+        control.child(choice::menu(
+            id,
+            label,
+            fit == Fit::Narrow,
+            options,
+            current,
+            cx,
+            pick,
+        ))
     } else {
         control
             .child(muted(label))
@@ -2027,7 +1935,7 @@ fn choice<T: Copy + PartialEq + 'static>(
 
 impl crate::views::MinSize for ApplicationsView {
     fn min_size(&self, _cx: &gpui::App) -> gpui::Size<gpui::Pixels> {
-        gpui::size(px(MIN_WIDTH), px(MIN_HEIGHT))
+        gpui::size(self.control_widths.page_minimum(), px(MIN_HEIGHT))
     }
 }
 
@@ -2135,7 +2043,9 @@ impl Render for ApplicationsView {
         if std::mem::take(&mut self.focus_table) {
             self.table.focus_handle(cx).focus(window, cx);
         }
-        let fit = Fit::of(f32::from(self.width));
+        let fit = self
+            .control_widths
+            .fit(self.controls_width, self.page, self.period);
         let view = cx.entity().downgrade();
         let tabs = self.tabs(fit, cx);
         let settings = cx.global::<Settings>();
@@ -3083,17 +2993,6 @@ mod tests {
             apps: vec![b, a],
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn options_become_menus_in_a_narrow_page() {
-        assert_eq!(Fit::of(1400.), Fit::Wide);
-        assert_eq!(Fit::of(COMPACT_WIDTH), Fit::Wide);
-        assert_eq!(Fit::of(COMPACT_WIDTH - 1.), Fit::Compact);
-        assert_eq!(Fit::of(NARROW_WIDTH), Fit::Compact);
-        assert_eq!(Fit::of(NARROW_WIDTH - 1.), Fit::Narrow);
-        // Before the first layout.
-        assert_eq!(Fit::of(0.), Fit::Narrow);
     }
 
     #[test]

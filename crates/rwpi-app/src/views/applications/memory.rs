@@ -208,8 +208,9 @@ pub(super) fn columns(
 
 /// "Shared pages" and "Bars" toggles.
 pub(super) fn controls(
-    view: &ApplicationsView,
-    compact: bool,
+    mode: SharedMode,
+    breakdown: Breakdown,
+    fit: super::Fit,
     cx: &mut Context<ApplicationsView>,
 ) -> [Div; 2] {
     [
@@ -220,8 +221,8 @@ pub(super) fn controls(
                 (SharedMode::Fair, tr::split_fairly()),
                 (SharedMode::Full, tr::charge_fully()),
             ],
-            view.mode,
-            compact,
+            mode,
+            fit,
             cx,
             |this, mode, cx| {
                 this.mode = mode;
@@ -235,8 +236,8 @@ pub(super) fn controls(
                 (Breakdown::Sharing, tr::by_sharing()),
                 (Breakdown::Content, tr::by_content()),
             ],
-            view.breakdown,
-            compact,
+            breakdown,
+            fit,
             cx,
             |this, breakdown, cx| {
                 this.breakdown = breakdown;

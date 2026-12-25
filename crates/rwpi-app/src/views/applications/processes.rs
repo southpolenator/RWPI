@@ -267,6 +267,7 @@ impl ApplicationsView {
             choice::menu(
                 "grouping",
                 tr::show(),
+                false,
                 options,
                 self.processes,
                 cx,

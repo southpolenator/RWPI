@@ -63,6 +63,7 @@ pub fn buttons<V: 'static, T: Copy + PartialEq + 'static>(
 pub fn menu<V: 'static, T: Copy + PartialEq + 'static>(
     id: &'static str,
     label: &'static str,
+    short: bool,
     options: impl IntoIterator<Item = (T, impl Into<SharedString>)>,
     current: T,
     cx: &mut Context<V>,
@@ -78,10 +79,17 @@ pub fn menu<V: 'static, T: Copy + PartialEq + 'static>(
         .map_or_else(SharedString::default, |(_, text)| text.clone());
     let pick: Pick<V, T> = Rc::new(pick);
     let view = cx.entity().downgrade();
+    let full = format!("{label}: {chosen}");
     Button::new(id)
         .small()
         .outline()
-        .label(format!("{label}: {chosen}"))
+        .map(|button| {
+            if short {
+                button.label(chosen).tooltip(full)
+            } else {
+                button.label(full)
+            }
+        })
         .dropdown_caret(true)
         .dropdown_menu(move |menu, _, _| {
             let menu = menu.scrollable(options.len() > 10);

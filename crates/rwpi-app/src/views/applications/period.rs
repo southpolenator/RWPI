@@ -152,8 +152,9 @@ pub(super) fn columns() -> Vec<ColumnSpec> {
 /// every page that shows use over time.
 /// The Period switch and, over a period, Clear. Always buttons, at every
 /// width: it changes what every figure means.
-pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsView>) -> Div {
+pub(super) fn controls(period: Period, cx: &mut Context<ApplicationsView>) -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap_2()
@@ -164,12 +165,12 @@ pub(super) fn controls(view: &ApplicationsView, cx: &mut Context<ApplicationsVie
                 (Period::LastRefresh, tr::last_refresh()),
                 (Period::SinceClear, tr::since_clear()),
             ],
-            view.period,
-            false,
+            period,
+            super::Fit::Wide,
             cx,
             |this, period, cx| this.set_period(period, cx),
         ))
-        .when(view.period == Period::SinceClear, |d| {
+        .when(period == Period::SinceClear, |d| {
             d.child(
                 Button::new("clear")
                     .small()

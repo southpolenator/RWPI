@@ -50,7 +50,7 @@ crates/
       process.rs          system process list (NtQuerySystemInformation)
       process_history.rs  application runs and process deltas including exits
       process_control.rs  process account cache and termination by the interactive user
-      token.rs            Windows token queries shared with service client identification
+      token.rs            Windows token queries and debug privilege for working-set scans and End task
       app_cpu.rs          AppCpuCollector – per-process and per-thread CPU, thread names / start modules
       app_network.rs      AppNetworkCollector – sockets and (elevated) traffic per process
       app_disk.rs         AppDiskCollector – (elevated) physical disk I/O per process
@@ -336,8 +336,10 @@ catalog. Check long headings, tooltips and controls in the app too.
   root: the toolbar's length less what its tab list and spacer got, plus the
   tabs' full length), so every toolbar look has its own without its sizes
   repeated. Across it, the toolbar adds its thickness. Each view implements
-  `views::MinSize`. Overview needs 652 × 320 logical px. Applications,
-  Processes, Pools and Drivers use 520 × 320. The resource views share
+  `views::MinSize`. Overview needs 652 × 320 logical px. Pools and Drivers
+  use 520 × 320. Applications and Processes need 320 px of height and the
+  width of their shortest single-row controls across all pages, measured
+  before the first visit. The resource views share
   `views::resource::Page`. Each leaves 320 px for the plot, plus its y-axis
   labels, an 8 px gap, the panel edges and 12 px page insets. That gives
   CPU 422 px, Power 430, RAM System, GPU and NPU 442, and Network, Disk
@@ -618,6 +620,12 @@ catalog. Check long headings, tooltips and controls in the app too.
   critical processes and, when unelevated, checks each token's user SID against
   the caller and requires a known unelevated token. It uses those same handles
   for termination. Exits and reused PIDs are skipped.
+  When an elevated OpenProcess gets access denied, a temporary thread retries
+  with SeDebugPrivilege on its own impersonation token. This works independently
+  of memory scans and leaves the UI's process token unchanged. The returned
+  handle goes through the same checks. For failures the UAC helper packs the
+  operation and target index into the high word of its exit code so the UI
+  can report the PID, failed call and Win32 error.
 - **Applications layout**:
   one framed panel. A header with the page tabs (a menu for those that do not
   fit, shown only then) and, at their end, a chip with the schedule (and "On
@@ -641,10 +649,13 @@ catalog. Check long headings, tooltips and controls in the app too.
   right; the explanations give way first when the line is too narrow), or
   every note in full with its chevron. Measured at 175 %, 900 px tall: the
   footer was ~5 lines and left ~4 table rows; now one line, ~19 rows. The
-  page measures its own width (`Fit`): from
-  1100 px the options are button groups, below that buttons opening a menu each
-  (`choice`), below 700 px the filter is narrower and the chip and refresh time
-  short (in full in the chip's tooltip).
+  controls stay on one line. `applications/toolbar.rs` measures their intrinsic
+  widths for the language and display scale, reserving the widest menu selections.
+  The search field shrinks first, Show becomes a menu, then the page options do.
+  The shortest layout shows menu values with full labels in tooltips, a Columns
+  icon, a narrower filter and a short refresh time. The window minimum includes
+  Clear and the wider of the Memory and Summary options. If the display cap
+  prevents that minimum, the controls scroll horizontally.
   The table (`AppsTable`, a `TableDelegate`) freezes the name and the optional
   Type column (initially 64 px) on the left. Until resized, the name fills
   the remaining space, normally at least 220 px. In narrow tables the frozen

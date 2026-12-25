@@ -167,6 +167,11 @@ The ≈ symbol in the History heading indicates that some CPU time was
 estimated from processor cycles. Hover over the heading for details.
 Brief memory peaks between readings can be missed.
 
+The filters and page controls stay on one row as you resize the window.
+**Show** and then the page options switch to menus. At the narrowest size,
+hover over a menu for its full label. The minimum window width leaves room
+for these controls, including **Clear** when you use **Since clear**.
+
 Turn on **Process tree** beside the filters to see which process started
 each helper. In **Applications**, expand an application to see its own
 processes as a tree. In **Processes**, the tree follows parent links across
@@ -419,7 +424,10 @@ A **shield** beside the name means ending the task requires administrator
 rights. Only your own unelevated processes qualify without elevation.
 Unknown ownership or elevation also requires administrator approval. RWPI
 asks through Windows once for the whole selection, even when the monitoring
-service is installed. Windows may still deny access to protected processes.
+service is installed. If Windows denies access, elevated RWPI retries with
+the debug privilege when available. Windows may still protect some processes.
+If one process fails the initial checks, RWPI leaves the whole selection
+running. The error identifies the PID and the failed Windows call.
 RWPI disables End task for itself, known critical processes and exited rows.
 
 Right-click an application or process and choose **Copy path** to copy its

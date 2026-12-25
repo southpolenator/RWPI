@@ -1,17 +1,54 @@
-//! Token queries shared by process control and service client identification.
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+//! Token queries and privileges shared by the Windows collectors.
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use anyhow::Context;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, LUID};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
-    GetTokenInformation, LookupAccountSidW, TokenElevation, TokenGroups, TokenUser, PSID,
-    SID_NAME_USE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_USER,
+    AdjustTokenPrivileges, GetTokenInformation, LookupAccountSidW, LookupPrivilegeValueW,
+    TokenElevation, TokenGroups, TokenUser, LUID_AND_ATTRIBUTES, PSID, SE_DEBUG_NAME,
+    SE_PRIVILEGE_ENABLED, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_USER,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
+}
+
+/// Working-set scans use multiple threads, so they need the process token.
+pub(super) fn enable_process_debug_privilege() -> bool {
+    let mut handle = HANDLE::default();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle and handle is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut handle) }
+        .is_err()
+    {
+        return false;
+    }
+    // SAFETY: OpenProcessToken transferred ownership on success.
+    enable_debug_privilege(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+pub(super) fn enable_debug_privilege(token: OwnedHandle) -> bool {
+    let mut luid = LUID::default();
+    // SAFETY: SE_DEBUG_NAME is NUL-terminated and luid is writable.
+    if unsafe { LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid) }.is_err() {
+        return false;
+    }
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: the token is open for adjustment and privileges holds one entry.
+    let adjusted =
+        unsafe { AdjustTokenPrivileges(raw(&token), false, Some(&privileges), 0, None, None) };
+    // AdjustTokenPrivileges can succeed with ERROR_NOT_ALL_ASSIGNED.
+    // SAFETY: GetLastError has no preconditions.
+    adjusted.is_ok() && unsafe { GetLastError() } == ERROR_SUCCESS
 }
 
 /// `sid` as a string ("S-1-5-21-…").

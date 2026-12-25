@@ -102,11 +102,7 @@ pub(super) fn units_label(values: Values) -> &'static str {
 }
 
 /// The "Values: Exact / Percent" switch.
-pub(super) fn controls(
-    view: &ApplicationsView,
-    compact: bool,
-    cx: &mut Context<ApplicationsView>,
-) -> Div {
+pub(super) fn controls(values: Values, fit: super::Fit, cx: &mut Context<ApplicationsView>) -> Div {
     super::choice(
         "values",
         tr::values(),
@@ -114,8 +110,8 @@ pub(super) fn controls(
             (Values::Exact, tr::exact()),
             (Values::Percent, tr::percent()),
         ],
-        view.values,
-        compact,
+        values,
+        fit,
         cx,
         |this, values, cx| {
             this.values = values;

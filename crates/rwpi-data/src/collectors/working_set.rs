@@ -57,13 +57,7 @@ mod imp {
     use crate::model::hash::FastHasher;
     use crate::model::process_map::{AppMap, ProcessId, ProcessMap};
     use anyhow::Context;
-    use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_BAD_LENGTH, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
-    };
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_DEBUG_NAME,
-        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    };
+    use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, HANDLE};
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Memory::{
         MemoryRegionInfo, QueryVirtualMemoryInformation, VirtualQueryEx, MEMORY_BASIC_INFORMATION,
@@ -74,8 +68,7 @@ mod imp {
     };
     use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
-        PROCESS_VM_READ,
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
     };
 
     use super::ScanDetail;
@@ -201,7 +194,7 @@ mod imp {
         pub fn new() -> anyhow::Result<Self> {
             // The kernel reports real share counts of pagefile-backed pages only to
             // callers that can enable SeDebugPrivilege (administrators).
-            let elevated = enable_debug_privilege();
+            let elevated = crate::collectors::token::enable_process_debug_privilege();
             if elevated {
                 tracing::info!("SeDebugPrivilege enabled; scanning all processes");
             } else {
@@ -1086,45 +1079,6 @@ mod imp {
         // key in the target process.
         let len = unsafe { GetMappedFileNameW(process, address as *const c_void, buf) } as usize;
         (len != 0).then(|| String::from_utf16_lossy(&buf[..len.min(buf.len())]))
-    }
-
-    /// Enables SeDebugPrivilege if the token has it (elevated administrators).
-    fn enable_debug_privilege() -> bool {
-        let mut token = HANDLE::default();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a valid out-pointer.
-        if unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut token,
-            )
-        }
-        .is_err()
-        {
-            return false;
-        }
-        let token = OwnedHandle(token);
-        let mut luid = LUID::default();
-        // SAFETY: SE_DEBUG_NAME is a static NUL-terminated string; `luid` is a valid
-        // out-pointer.
-        if unsafe { LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid) }.is_err() {
-            return false;
-        }
-        let privileges = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        // SAFETY: `token` is open with TOKEN_ADJUST_PRIVILEGES and `privileges` is a
-        // valid TOKEN_PRIVILEGES; no previous state is requested.
-        let adjusted =
-            unsafe { AdjustTokenPrivileges(token.0, false, Some(&privileges), 0, None, None) };
-        // AdjustTokenPrivileges succeeds even when the token lacks the privilege; that
-        // case is only reported through the last error.
-        // SAFETY: GetLastError has no preconditions.
-        adjusted.is_ok() && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
     }
 
     fn scan_identity(

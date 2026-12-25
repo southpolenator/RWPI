@@ -1232,7 +1232,10 @@ fn toolbar_areas(present: Present, separate: bool) -> Vec<(Area, Option<bool>)> 
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The minimum must already accommodate Applications before its first visit.
+        self.applications
+            .update(cx, |view, cx| view.measure_controls(window, cx));
         let service = match DataProvider::global(cx).apps.read(cx).origin() {
             Origin::Service {
                 pid,
