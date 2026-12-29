@@ -473,6 +473,12 @@ catalog. Check long headings, tooltips and controls in the app too.
   and visibility belong to the live list and survive new readings during
   the session. The first visible column stays fixed. The compact socket
   table keeps its menu and single-line header.
+  Each `ListColumn` defines a filter shared by row selection and cell rendering.
+  The searchable tables and column pickers use `components/table/highlight.rs`
+  to mark matches in the original text, mapping lowercase byte offsets back
+  to character boundaries. Applications and Processes show a short excerpt
+  for a match in a child, owner or path when the name itself does not match.
+  Numeric process queries highlight the exact PID.
 - **Applications and Processes** use one `ApplicationsView`. The default
   Applications / Processes control sits before the resource tabs and becomes
   a menu in narrow windows. Settings › Applications › Navigation › Processes can
@@ -1258,7 +1264,16 @@ unmatched sockets and uses process creation time in the selection key.
 The full view starts with TCP listeners on all addresses. The compact table
 in the Network detail panel starts with all states for its selected owner.
 Both use `views/ports.rs` and the existing `ListTable`. Each socket retains
-its raw endpoints. Address and port columns sort independently. The view
+its raw endpoints. Both tables parse the search field once per edit.
+IP fragments match anywhere in either address, ignoring case. Digits also
+match the local port exactly. Complete IPs also match by canonical address.
+An explicit numeric IPv6 scope ID requires an exact address and scope.
+The cell renderer highlights literal matches in the displayed IPs and
+exact local port matches. Equivalent IP spellings with no literal match
+highlight the displayed address. Only visible cells compute text ranges.
+The filter and the remote address column share the same rule for ignoring
+listener and UDP remote endpoints. Hostname updates leave the filter intact.
+Address and port columns sort independently. The view
 captures the app key and process instance when opening the context menu.
 Jumping to an owner activates the built-in Network page on Last refresh.
 Expanding the detail table filters Ports by the same app key or process

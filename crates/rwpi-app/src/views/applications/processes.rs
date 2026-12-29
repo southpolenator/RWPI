@@ -8,9 +8,9 @@ use rwpi_data::model::attribution::Attribution;
 use rwpi_data::model::process_map::ProcessId;
 
 use super::{
-    expanded_process_name, name_cell, process_tooltip, role_badge, table_rows, AppIdentity,
-    ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells, RowOptions, Rows,
-    Selection, Sort, TableRow, TableSource,
+    expanded_process_name, highlight, name_cell, process_tooltip, role_badge, table_rows,
+    AppIdentity, ApplicationsView, Column, ColumnSpec, Fit, Page, ProcessIdentity, RowCells,
+    RowOptions, Rows, Selection, Sort, TableRow, TableSource,
 };
 use crate::{
     components::{
@@ -128,12 +128,23 @@ fn hosted_services(services: Option<&[Service]>) -> Div {
     }
 }
 
-impl ProcessIdentity<'_> {
+impl<'a> ProcessIdentity<'a> {
+    fn matching_field(&self, query: &str) -> Option<&'a str> {
+        std::iter::once(self.name)
+            .chain(self.path)
+            .find(|s| s.to_lowercase().contains(query))
+    }
+
     pub(super) fn matches_query(&self, query: &str) -> bool {
-        self.name.to_lowercase().contains(query)
-            || self
-                .path
-                .is_some_and(|path| path.to_lowercase().contains(query))
+        self.matching_field(query).is_some()
+    }
+
+    pub(super) fn search_label(&self, query: &str, owner: Option<&str>) -> AnyElement {
+        highlight::name(self.name, query, || {
+            self.path
+                .filter(|p| p.to_lowercase().contains(query))
+                .or(owner)
+        })
     }
 
     pub(super) fn is_parent_of(&self, child: &ProcessIdentity) -> bool {
@@ -320,6 +331,22 @@ impl ApplicationsView {
         }
     }
 
+    pub(super) fn app_label(&self, row: usize, app: &AppIdentity) -> AnyElement {
+        let query = &self.list.query;
+        highlight::name(app.name, query, || {
+            let &TableRow::App(index) = self.rows.get(row)? else {
+                return None;
+            };
+            app.processes.iter().find_map(|&process| {
+                let (_, p) = self.identities(TableRow::Process {
+                    app: index,
+                    process,
+                })?;
+                p.matching_field(query)
+            })
+        })
+    }
+
     pub(super) fn process_row(&self, row: usize, p: ProcessIdentity, app: AppIdentity) -> RowCells {
         let missing = self
             .tree
@@ -335,17 +362,30 @@ impl ApplicationsView {
             .gap_2()
             .tooltip(self.row_tooltip(tip))
             .child(self.process_icon(&app, &p));
+        let query = self.list.query.as_str();
         let (name, pid) = if self.processes {
+            let by_pid = query.parse::<u32>().ok();
+            let name_query = if by_pid.is_some() { "" } else { query };
             let name = name
-                .child(div().min_w(px(0.)).truncate().child(p.name.to_string()))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(p.search_label(name_query, Some(app.name))),
+                )
                 .children(p.role.map(role_badge))
                 .children(p.exit.as_ref().map(|e| muted(super::exit_label(e))));
+            let pid = p.pid.to_string();
+            let hits = (by_pid == Some(p.pid))
+                .then_some(0..pid.len())
+                .into_iter()
+                .collect();
             (
                 name,
-                crate::components::table::cell(p.pid.to_string(), true),
+                crate::components::table::cell_content(highlight::marked(pid, hits), true),
             )
         } else {
-            (expanded_process_name(name, &p, app.image), div())
+            (expanded_process_name(name, &p, app.image, query), div())
         };
         let name = name.when_some(missing, |d, pid| {
             d.child(

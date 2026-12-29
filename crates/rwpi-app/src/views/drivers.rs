@@ -44,8 +44,9 @@ const MIN_HEIGHT: f32 = 320.;
 const NAME_MIN: f32 = 180.;
 
 /// Which drivers are listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Show {
+    #[default]
     All,
     /// Not Microsoft's: hardware vendors', security software's, …
     ThirdParty,
@@ -206,6 +207,11 @@ impl Col {
 
 impl ListColumn for Col {
     type Row = Row;
+    type Filter = Filter;
+
+    fn matches(r: &Row, Filter { query, show }: &Filter) -> bool {
+        r.driver.matches(query) && (*show == Show::All || !r.driver.is_microsoft())
+    }
 
     fn label(self) -> &'static str {
         Col::label(self)
@@ -249,13 +255,27 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(self, r: &Row, id: usize, _: &Context<TableState<ListTable<Self>>>) -> AnyElement {
-        let cell = table::cell(self.text(r), self.right())
-            .id(("driver-cell", id))
-            .when(
-                matches!(self, Col::Address | Col::Version | Col::Size | Col::Tags),
-                |d| d.text_color(rgb(theme::text_muted())),
-            );
+    fn cell(
+        self,
+        r: &Row,
+        filter: &Filter,
+        id: usize,
+        _: &Context<TableState<ListTable<Self>>>,
+    ) -> AnyElement {
+        let text = self.text(r);
+        let cell = if matches!(
+            self,
+            Self::Name | Self::Path | Self::Description | Self::Company
+        ) {
+            table::cell_content(table::highlight::text(text, &filter.query), self.right())
+        } else {
+            table::cell(text, self.right())
+        }
+        .id(("driver-cell", id))
+        .when(
+            matches!(self, Col::Address | Col::Version | Col::Size | Col::Tags),
+            |d| d.text_color(rgb(theme::text_muted())),
+        );
         match self {
             // Paths are long and the name's tooltip says where the file is.
             Col::Name | Col::Path => cell
@@ -359,10 +379,17 @@ fn columns(elevated: bool, addresses: bool) -> Vec<Col> {
     columns
 }
 
-/// Which rows the name filter `query` and `show` keep.
-fn filter(query: &str, show: Show) -> impl Fn(&Row) -> bool + 'static {
-    let query = query.trim().to_lowercase();
-    move |r| r.driver.matches(&query) && (show == Show::All || !r.driver.is_microsoft())
+#[derive(Default)]
+struct Filter {
+    query: String,
+    show: Show,
+}
+
+fn filter(query: &str, show: Show) -> Filter {
+    Filter {
+        query: query.trim().to_lowercase(),
+        show,
+    }
 }
 
 /// The drivers of `memory` with what they hold, in load order, and the pool

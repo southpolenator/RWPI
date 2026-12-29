@@ -95,7 +95,8 @@ impl<V: 'static> Picker<V> {
                 let checked = list.columns.contains(&col);
                 Checkbox::new(("column", id))
                     .small()
-                    .label(col.label())
+                    .accessibility_label(col.label())
+                    .child(super::highlight::text(col.label(), &query))
                     .checked(checked)
                     .disabled(checked && list.columns.len() == 1)
                     .on_change(move |_, _, cx| {

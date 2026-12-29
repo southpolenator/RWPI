@@ -1,7 +1,7 @@
 # Network › Ports
 
 When a server reports “address already in use”, open **Network › Ports** and
-enter the number in **Local port**. The default view lists TCP listeners on
+enter the number in **IP / Local port**. The default view lists TCP listeners on
 every local address. No administrator rights or RWPI service are required.
 
 ## Find the owner of port 3000
@@ -29,11 +29,19 @@ to icons and the filter labels shorten. Hover over a short label for
 the full setting. When the dropdowns no longer fit, open **Filter** to
 see or change any of the four settings. Resizing preserves your selections.
 
-- **Local port** matches a decimal number from 0 through 65535 exactly.
-  Entering `80` excludes local port 8080 and rows where only the remote port
-  is 80. Clear the field to see every port.
+- **IP / Local port** accepts an IP fragment, full address or local port.
+  Digits search both IP addresses and match the local port exactly.
+  For example, `192` finds `192.168.12.70` as well as local port 192.
+  Port 1920 and remote port 192 alone do not match. The table highlights
+  matching text in both addresses and any exact match in **Local port**.
+  To search either address, type a fragment such as `192.0.`, `.2.5` or
+  `DB8::`. Matches can occur anywhere and ignore case. For example,
+  `192.0.2.5` matches both `192.0.2.5` and `192.0.2.50`.
+  Use `fe80::2%4` to match one interface or `fe80::2` to match any interface.
+  Choose **All** to include remote connections when starting from the
+  default listener view. Clear the field to remove the search.
 - **Show** offers **Listening TCP ports**, **Established**, **Loopback**
-  and **All**. Presets reset the four dropdown filters and keep the port
+  and **All**. Presets reset the four dropdown filters and keep the
   search and any selected owner.
 - **Protocol**, **IP**, **Scope** and **State** accept multiple values.
   A row must match each dropdown, and any selected value within it.
@@ -80,6 +88,8 @@ a snapshot.
 ## Hostnames and IP information
 
 RWPI keeps the numeric address visible and puts names in **Remote hostname**.
+You can search by IP in both tables before, during and after a lookup.
+Searching by IP also works with hostname resolution off.
 
 - For one address, right-click a connection and choose **Resolve hostname**.
 - For a one-time lookup, click **Resolve hostnames** in the toolbar or

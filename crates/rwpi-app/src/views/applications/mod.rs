@@ -84,6 +84,7 @@ use crate::{
     components::{
         choice::{self, Period},
         scrollbar::{scroll_y, ScrollState},
+        table::highlight,
         tooltip,
         widgets::{muted, swatch},
     },
@@ -1094,7 +1095,7 @@ impl ApplicationsView {
                     } else {
                         &mut view.other_list
                     };
-                    list.query = input.read(cx).value().to_string();
+                    list.query = input.read(cx).value().trim().to_lowercase();
                     cx.notify();
                 }
             })
@@ -1832,11 +1833,12 @@ impl ApplicationsView {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let name = name_cell()
-            .gap_2()
-            .child(expander)
-            .child(app.icon())
-            .child(div().min_w(px(0.)).truncate().child(app.name.to_string()));
+        let name = name_cell().gap_2().child(expander).child(app.icon()).child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .child(self.app_label(i, &app)),
+        );
         RowCells::new(
             name,
             Some(app.kind),
@@ -2298,12 +2300,22 @@ fn expanded_process_name(
     name: Stateful<Div>,
     p: &ProcessIdentity,
     app_image: &str,
+    query: &str,
 ) -> Stateful<Div> {
     // A window title says the most; the image name only when it is not the
     // application's own or there is no role to tell the processes apart.
-    let label = p.window_titles.first().cloned().or_else(|| {
-        (p.role.is_none() || !p.name.eq_ignore_ascii_case(app_image)).then(|| p.name.to_string())
-    });
+    let label = if !query.is_empty() && p.matches_query(query) {
+        Some(p.search_label(query, None))
+    } else {
+        p.window_titles
+            .first()
+            .cloned()
+            .or_else(|| {
+                (p.role.is_none() || !p.name.eq_ignore_ascii_case(app_image))
+                    .then(|| p.name.to_string())
+            })
+            .map(IntoElement::into_any_element)
+    };
     let suffix = match &p.exit {
         Some(exit) => Some(exit_label(exit)),
         None => more_windows(p.window_titles),

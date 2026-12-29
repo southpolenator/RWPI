@@ -423,7 +423,8 @@ impl ApplicationsView {
             let view = cx.weak_entity();
             Checkbox::new(key)
                 .small()
-                .label(label)
+                .accessibility_label(label)
+                .child(highlight::text(label, &self.picker.query))
                 .checked(visibility.visible(key, default))
                 .on_change(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
@@ -468,7 +469,7 @@ impl ApplicationsView {
                             .pt_2()
                             .text_sm()
                             .text_color(rgb(theme::text_muted()))
-                            .child(page.label()),
+                            .child(highlight::text(page.label(), &self.picker.query)),
                     );
                     group = true;
                 }

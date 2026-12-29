@@ -387,8 +387,35 @@ fn amount(bytes: u64, span: Option<Duration>) -> String {
     format_rate(bytes as f64 / span.as_secs_f64())
 }
 
+impl Col {
+    fn highlight_query<'a>(self, query: &'a str, text: &'a str) -> &'a str {
+        // The row filter already verified the exact ID, including leading zeros.
+        if query.starts_with("pid:") {
+            return if self == Self::Pid { text } else { "" };
+        }
+        if query.starts_with("tid:") {
+            return if self == Self::Tid { text } else { "" };
+        }
+        match self {
+            Self::File
+            | Self::Path
+            | Self::Original
+            | Self::Process
+            | Self::Application
+            | Self::Pid => query,
+            _ => "",
+        }
+    }
+}
+
 impl ListColumn for Col {
     type Row = Row;
+    type Filter = String;
+
+    fn matches(row: &Row, query: &Self::Filter) -> bool {
+        // Group summaries already contain only the members matching this query.
+        row.summary().is_some() || row.matches(query)
+    }
 
     fn arrange_rows(all: &[Row], sorted: &mut Vec<usize>) {
         group::arrange(all, sorted);
@@ -551,7 +578,13 @@ impl ListColumn for Col {
         .then_with(|| a.pid.cmp(&b.pid))
     }
 
-    fn cell(self, row: &Row, id: usize, _: &Context<TableState<ListTable<Self>>>) -> AnyElement {
+    fn cell(
+        self,
+        row: &Row,
+        query: &Self::Filter,
+        id: usize,
+        _: &Context<TableState<ListTable<Self>>>,
+    ) -> AnyElement {
         let text = self.text(row);
         let breakdown = |bytes: DiskBytes| {
             format!(
@@ -592,6 +625,8 @@ impl ListColumn for Col {
             Self::Ordinary => breakdown(row.stats.ordinary),
             _ => text.clone(),
         };
+        let hits = table::highlight::ranges(&text, self.highlight_query(query, &text));
+        let cell = table::cell_content(table::highlight::marked(text, hits), self.right());
         if self == Self::File && (row.is_child() || row.summary().is_some()) {
             return div()
                 .size_full()
@@ -609,12 +644,11 @@ impl ListColumn for Col {
                 .when(row.is_child(), |d| {
                     d.pl(px(32.)).text_color(rgb(theme::text_muted()))
                 })
-                .child(table::cell(text, false))
+                .child(cell)
                 .tooltip(tooltip::text(tip))
                 .into_any_element();
         }
-        table::cell(text, self.right())
-            .id(("file-cell", id))
+        cell.id(("file-cell", id))
             .tooltip(tooltip::text(tip))
             .into_any_element()
     }
@@ -806,9 +840,7 @@ impl FilesView {
                 let query = input.read(cx).value().trim().to_lowercase();
                 this.selected.clear();
                 this.table.update(cx, |table, cx| {
-                    table
-                        .delegate_mut()
-                        .set_filter(move |row| row.summary().is_some() || row.matches(&query));
+                    table.delegate_mut().set_filter(query);
                     cx.notify();
                 });
                 if this.grouped {
@@ -1302,6 +1334,20 @@ mod tests {
     }
 
     #[test]
+    fn file_search_highlights_only_fields_used_by_the_filter() {
+        assert_eq!(Col::Pid.highlight_query("pid:004", "4"), "4");
+        assert_eq!(Col::Tid.highlight_query("tid: 42", "42"), "42");
+        assert_eq!(Col::Pid.highlight_query("tid:42", "42"), "");
+        assert_eq!(Col::Tid.highlight_query("42", "42"), "");
+        assert_eq!(Col::Read.highlight_query("42", "42 KB"), "");
+        assert_eq!(Col::File.highlight_query("read", "ReadMe.txt"), "read");
+        assert_eq!(
+            Col::Original.highlight_query("device", r"\Device\Disk"),
+            "device"
+        );
+    }
+
+    #[test]
     fn since_clear_keeps_quiet_paths_and_totals_only_the_filtered_rows() {
         let mut history = FileHistory::default();
         let row = |path: &str, read, written| Row {
@@ -1322,13 +1368,13 @@ mod tests {
         );
         table.set_rows(history.list(Period::LastRefresh), columns(false));
         assert_eq!(totals(&table)[3].value, format_rate(115.));
-        table.set_filter(|r| r.matches("two"));
+        table.set_filter("two".into());
         history.record(vec![row("one", 300, 70)], false, &HashMap::new());
         assert!(!history.last_truncated);
         assert!(history.truncated);
         table.set_rows(history.list(Period::SinceClear), columns(false));
         assert_eq!(totals(&table)[3].value, format_bytes(30));
-        table.set_filter(|_| true);
+        table.set_filter(String::new());
         assert_eq!(totals(&table)[3].value, format_bytes(600));
         let first = table.listed().next().unwrap();
         assert_eq!(Col::Read.text(first), format_bytes(500));
@@ -1397,7 +1443,7 @@ mod tests {
         assert_eq!(Col::Paging.text(&history.last[0]), format_rate(0.));
         let mut table = ListTable::<Col>::new((Col::Flushes, true), None, tr::no_matching_files);
         table.set_rows(history.list(Period::SinceClear), columns(false));
-        table.set_filter(|r| r.matches("tid:1234"));
+        table.set_filter("tid:1234".into());
         let first = table.listed().next().unwrap();
         assert_eq!(Col::Tid.text(first), "1234");
         assert_eq!(Col::Offset.text(first), "–");
@@ -1500,10 +1546,10 @@ mod tests {
         assert!(sorted[1].owner.is_none());
         assert_eq!(sorted[2].file(), tr::unknown());
         assert_eq!(totals(&table)[3].value, format_rate(153.));
-        table.set_filter(|row| row.matches(r"\work"));
+        table.set_filter(r"\work".into());
         assert_eq!(table.listed().count(), 2);
         assert_eq!(totals(&table)[3].value, format_rate(145.));
-        table.set_filter(|row| row.matches("17"));
+        table.set_filter("17".into());
         assert_eq!(table.listed().count(), 1);
         assert_eq!(totals(&table)[2].value, format_rate(45.));
     }

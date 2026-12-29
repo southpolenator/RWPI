@@ -5,6 +5,7 @@
 //! column taking the width the others leave. Sorting is the view's: a click on
 //! a header sorts by it (amounts largest first, text A to Z), again reverses.
 
+pub mod highlight;
 mod picker;
 pub use picker::Picker;
 
@@ -245,6 +246,10 @@ pub fn sortable(header: Stateful<Div>) -> Stateful<Div> {
 
 /// A cell filling the table's cell: text left-aligned, amounts right-aligned.
 pub fn cell(text: impl Into<SharedString>, right: bool) -> Div {
+    cell_content(text.into(), right)
+}
+
+pub fn cell_content(content: impl IntoElement, right: bool) -> Div {
     div()
         .size_full()
         .min_w(px(0.))
@@ -252,7 +257,7 @@ pub fn cell(text: impl Into<SharedString>, right: bool) -> Div {
         .flex()
         .items_center()
         .when(right, |d| d.justify_end())
-        .child(div().min_w(px(0.)).truncate().child(text.into()))
+        .child(div().min_w(px(0.)).truncate().child(content))
 }
 
 /// What the table shows without rows.
@@ -310,6 +315,9 @@ pub fn measure<V: 'static>(
 /// A column of a [`ListTable`]: how it is labelled, laid out, sorted and drawn.
 pub trait ListColumn: Copy + PartialEq + 'static {
     type Row: 'static;
+    type Filter: Default + 'static;
+
+    fn matches(row: &Self::Row, filter: &Self::Filter) -> bool;
 
     fn label(self) -> &'static str;
     fn icon(self) -> &'static str;
@@ -331,13 +339,11 @@ pub trait ListColumn: Copy + PartialEq + 'static {
     fn cell(
         self,
         row: &Self::Row,
+        filter: &Self::Filter,
         id: usize,
         cx: &Context<TableState<ListTable<Self>>>,
     ) -> AnyElement;
 }
-
-/// Whether a row is listed.
-type Keep<R> = Box<dyn Fn(&R) -> bool>;
 
 type DecorateRow<R> = Box<dyn Fn(Stateful<Div>, &R, &mut App) -> Stateful<Div>>;
 type RowMenu<R> = Box<dyn Fn(PopupMenu, &R, &App) -> PopupMenu>;
@@ -359,7 +365,7 @@ pub struct ListTable<C: ListColumn> {
     fill: Option<(C, f32)>,
     /// The table's width, as laid out.
     width: f32,
-    keep: Keep<C::Row>,
+    filter: C::Filter,
     decorate: Option<DecorateRow<C::Row>>,
     menu: Option<RowMenu<C::Row>>,
     menu_focus: Option<gpui::FocusHandle>,
@@ -381,7 +387,7 @@ impl<C: ListColumn> ListTable<C> {
             sort,
             fill,
             width: 0.,
-            keep: Box::new(|_| true),
+            filter: C::Filter::default(),
             decorate: None,
             menu: None,
             menu_focus: None,
@@ -492,9 +498,9 @@ impl<C: ListColumn> ListTable<C> {
         self.order = order;
     }
 
-    /// Lists only the rows `keep` keeps.
-    pub fn set_filter(&mut self, keep: impl Fn(&C::Row) -> bool + 'static) {
-        self.keep = Box::new(keep);
+    /// Filtering and drawing use the same query, including after a refresh.
+    pub fn set_filter(&mut self, filter: C::Filter) {
+        self.filter = filter;
         self.update_rows();
     }
 
@@ -550,7 +556,9 @@ impl<C: ListColumn> ListTable<C> {
 
     fn update_rows(&mut self) {
         let all = &self.all;
-        let mut rows: Vec<usize> = (0..all.len()).filter(|&i| (self.keep)(&all[i])).collect();
+        let mut rows: Vec<usize> = (0..all.len())
+            .filter(|&i| C::matches(&all[i], &self.filter))
+            .collect();
         let (col, descending) = self.sort;
         rows.sort_by(|&a, &b| {
             let order = col.compare(&all[a], &all[b]);
@@ -787,7 +795,9 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         match (self.rows.get(row_ix), self.columns.get(col_ix)) {
-            (Some(&i), Some(&col)) => col.cell(&self.all[i], row_ix * 32 + col_ix, cx),
+            (Some(&i), Some(&col)) => {
+                col.cell(&self.all[i], &self.filter, row_ix * 32 + col_ix, cx)
+            }
             _ => div().into_any_element(),
         }
     }

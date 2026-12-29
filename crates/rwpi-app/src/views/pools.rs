@@ -35,8 +35,9 @@ const MIN_HEIGHT: f32 = 320.;
 const DESCRIPTION_MIN: f32 = 200.;
 
 /// Which tags are listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Show {
+    #[default]
     All,
     /// Owned by a driver not Microsoft's, or by one company's drivers.
     ThirdParty,
@@ -212,6 +213,21 @@ fn rows(memory: &KernelMemory) -> Vec<Row> {
 
 impl ListColumn for Col {
     type Row = Row;
+    type Filter = Filter;
+
+    fn matches(r: &Row, Filter { query, show }: &Filter) -> bool {
+        let shown = match show {
+            Show::All => true,
+            Show::ThirdParty => !r.microsoft && (r.single || r.company),
+            Show::Unclear => !r.single,
+        };
+        shown
+            && (query.is_empty()
+                || r.name.to_lowercase().contains(query)
+                || r.owner.to_lowercase().contains(query)
+                || r.description
+                    .is_some_and(|d| d.to_lowercase().contains(query)))
+    }
 
     fn label(self) -> &'static str {
         Col::label(self)
@@ -250,15 +266,26 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(self, r: &Row, id: usize, _: &Context<TableState<ListTable<Self>>>) -> AnyElement {
-        let cell = table::cell(self.text(r), self.right())
-            .id(("pool-cell", id))
-            .when(
-                matches!(self, Col::Allocations | Col::Description)
-                    || (self == Col::Owner && !r.single),
-                |d| d.text_color(rgb(theme::text_muted())),
-            )
-            .when(self == Col::Tag, |d| d.font_family("Consolas"));
+    fn cell(
+        self,
+        r: &Row,
+        filter: &Filter,
+        id: usize,
+        _: &Context<TableState<ListTable<Self>>>,
+    ) -> AnyElement {
+        let text = self.text(r);
+        let cell = if matches!(self, Self::Tag | Self::Owner | Self::Description) {
+            table::cell_content(table::highlight::text(text, &filter.query), self.right())
+        } else {
+            table::cell(text, self.right())
+        }
+        .id(("pool-cell", id))
+        .when(
+            matches!(self, Col::Allocations | Col::Description)
+                || (self == Col::Owner && !r.single),
+            |d| d.text_color(rgb(theme::text_muted())),
+        )
+        .when(self == Col::Tag, |d| d.font_family("Consolas"));
         match self {
             Col::Owner if !r.owner_detail.is_empty() => cell
                 .tooltip(tooltip::text(r.owner_detail.clone()))
@@ -300,21 +327,16 @@ fn columns(elevated: bool) -> Vec<Col> {
     columns
 }
 
-/// Which rows the name filter `query` and `show` keep.
-fn filter(query: &str, show: Show) -> impl Fn(&Row) -> bool + 'static {
-    let query = query.trim().to_lowercase();
-    move |r| {
-        let shown = match show {
-            Show::All => true,
-            Show::ThirdParty => !r.microsoft && (r.single || r.company),
-            Show::Unclear => !r.single,
-        };
-        shown
-            && (query.is_empty()
-                || r.name.to_lowercase().contains(&query)
-                || r.owner.to_lowercase().contains(&query)
-                || r.description
-                    .is_some_and(|d| d.to_lowercase().contains(&query)))
+#[derive(Default)]
+struct Filter {
+    query: String,
+    show: Show,
+}
+
+fn filter(query: &str, show: Show) -> Filter {
+    Filter {
+        query: query.trim().to_lowercase(),
+        show,
     }
 }
 

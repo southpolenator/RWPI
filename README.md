@@ -154,7 +154,9 @@ application name or part of an executable path. For example, type
 `\Tools\` to find helpers running from that folder. Each process matches
 its own path, even if its application runs from another folder. Enter a
 complete PID to find that number. In **Applications**, a matching process
-keeps its whole group visible.
+keeps its whole group visible. Search highlights the matching text. If the
+match comes from a child process, application name or executable path
+outside the name cell, a short excerpt appears beside the name.
 
 Click a process or an expanded child to see its parent PID, local start
 time, executable path and hosted Windows services. **Copy path** copies
@@ -355,7 +357,11 @@ for why these counts cannot tell you RAM bandwidth or page faults.
 To find what is using a local port, open [**Network › Ports**](docs/network-ports.md)
 and type the port number. TCP listeners on all addresses appear by default.
 Choose **All** under **Show** (in **Filter** on smaller windows) to
-include TCP connections and UDP endpoints.
+include TCP connections and UDP endpoints. Enter all or part of an IPv4 or
+IPv6 address in the same field to match either endpoint, even when
+hostnames are shown. For example, `127` finds both `127.0.0.1` and local
+port 127. Both tables highlight matching text. Searching by IP works
+with DNS lookups off.
 Sort each address or port separately and filter by protocol, IP version,
 local address scope or state. In narrow windows these filters move into
 the **Filter** menu. Right-click a row to jump to its application
@@ -443,7 +449,9 @@ the table reaches its limit of 16,384 rows and leaves out new entries.
 **RAM › Drivers** use the same table controls. Click a heading to sort, drag a divider to resize or
 double-click it to fit the contents. Drag a heading to reorder the
 scrolling columns. **Columns** opens a searchable panel on the right.
-These layouts last for the current session. Totals follow the active
+Table searches highlight matches in visible fields. Searching **Columns**
+highlights matching labels too. These layouts last for the current session.
+Totals follow the active
 filters. On the RAM pages, hover over a heading to compare its total
 with the system reading.
 

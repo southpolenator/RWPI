@@ -237,7 +237,7 @@ mod tests {
             ("missing", 0, 0),
         ] {
             let mut list = table();
-            list.set_filter(move |r| r.summary().is_some() || r.matches(query));
+            list.set_filter(query.into());
             list.set_rows(
                 rows(&input, query, &HashSet::new()),
                 vec![Col::File, Col::Total],

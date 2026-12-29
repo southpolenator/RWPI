@@ -4,7 +4,7 @@ mod menus;
 mod names;
 
 use super::applications::{AppIcon, Selection};
-use filters::{Field, Filter, Port, Preset};
+use filters::{Field, Filter, Preset, Search};
 use names::Names;
 use rwpi_data::collectors::power::{self, ClockTime};
 use rwpi_data::model::apps::AppKind;
@@ -12,6 +12,7 @@ use rwpi_data::model::process_map::ProcessId;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Pixels, Window};
@@ -54,6 +55,21 @@ fn address(socket: SocketAddr) -> String {
         }
         _ => socket.ip().to_string(),
     }
+}
+
+fn remote(socket: Socket) -> Option<SocketAddr> {
+    match socket {
+        Socket::Tcp {
+            state: TcpState::Listen,
+            ..
+        }
+        | Socket::Udp { .. } => None,
+        Socket::Tcp { remote, .. } => Some(remote),
+    }
+}
+
+fn search_hint() -> String {
+    format!("IP / {}", tr::local_port())
 }
 
 struct Owner {
@@ -133,14 +149,7 @@ impl Row {
     }
 
     fn remote(&self) -> Option<SocketAddr> {
-        match self.key.socket.socket {
-            Socket::Tcp {
-                state: TcpState::Listen,
-                ..
-            }
-            | Socket::Udp { .. } => None,
-            Socket::Tcp { remote, .. } => Some(remote),
-        }
+        remote(self.key.socket.socket)
     }
 
     fn field(&self, field: Field) -> &'static str {
@@ -245,6 +254,11 @@ impl Col {
 
 impl ListColumn for Col {
     type Row = Row;
+    type Filter = Filter;
+
+    fn matches(row: &Row, filter: &Filter) -> bool {
+        filter.matches(row.key.socket.socket)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -334,7 +348,41 @@ impl ListColumn for Col {
         .then_with(|| a.remote().cmp(&b.remote()))
     }
 
-    fn cell(self, row: &Row, id: usize, cx: &Context<TableState<ListTable<Self>>>) -> AnyElement {
+    fn cell(
+        self,
+        row: &Row,
+        filter: &Filter,
+        id: usize,
+        cx: &Context<TableState<ListTable<Self>>>,
+    ) -> AnyElement {
+        self.render_cell(row, id, cx, &filter.search)
+    }
+}
+
+impl Col {
+    fn highlights(self, row: &Row, search: &Search, text: &str) -> Vec<Range<usize>> {
+        if matches!(search, Search::Any | Search::Invalid) {
+            return Vec::new();
+        }
+        match self {
+            Self::LocalPort if search.matches_port(row.local().port()) => {
+                std::iter::once(0..text.len()).collect()
+            }
+            Self::Local => search.address_highlights(row.local(), text),
+            Self::Remote => row
+                .remote()
+                .map_or_else(Vec::new, |ip| search.address_highlights(ip, text)),
+            _ => Vec::new(),
+        }
+    }
+
+    fn render_cell(
+        self,
+        row: &Row,
+        id: usize,
+        cx: &Context<TableState<ListTable<Self>>>,
+        search: &Search,
+    ) -> AnyElement {
         let text = self.text(row);
         let table = cx.weak_entity();
         let tip = tooltip::text(text.clone());
@@ -349,7 +397,8 @@ impl ListColumn for Col {
                 .child(AppIcon::new(owner.kind, owner.application_path.as_deref()))
                 .child(div().min_w(px(0.)).truncate().child(text))
         } else {
-            table::cell(text, self.right())
+            let ranges = self.highlights(row, search, &text);
+            table::cell_content(table::highlight::marked(text, ranges), self.right())
         };
         cell.id(("port-cell", id))
             .tooltip(move |window, cx| {
@@ -418,8 +467,7 @@ impl PortsView {
             Some((Col::Application, 144.)),
             tr::no_matching_sockets,
         );
-        let initial = filter.clone();
-        list.set_filter(move |row| initial.matches(row.key.socket.socket));
+        list.set_filter(filter.clone());
         let menu_view = view.clone();
         list.row_menu(move |menu, row, cx| menus::row_menu(menu, row, &menu_view, cx));
         list.decorate_rows(move |row, item, cx| {
@@ -449,10 +497,10 @@ impl PortsView {
             }
         }
         let table = table::list(list, window, cx);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::local_port()));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(search_hint()));
         cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
-                this.filter.port = Port::parse(&input.read(cx).value());
+                this.filter.search = Search::parse(&input.read(cx).value());
                 this.apply_filter(cx);
             }
         })
@@ -509,7 +557,7 @@ impl PortsView {
     pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.language_changed(window, cx);
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(tr::local_port(), window, cx)
+            input.set_placeholder(search_hint(), window, cx)
         });
         self.apply_filter(cx);
         self.table.update(cx, |table, cx| table.refresh(cx));
@@ -602,11 +650,8 @@ impl PortsView {
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         // Both selection and language changes can alter the button labels.
         self.toolbar_widths = Default::default();
-        let filter = self.filter.clone();
         self.table.update(cx, |table, cx| {
-            table
-                .delegate_mut()
-                .set_filter(move |row| filter.matches(row.key.socket.socket));
+            table.delegate_mut().set_filter(self.filter.clone());
             cx.notify();
         });
         self.check_selection(cx);
@@ -702,8 +747,8 @@ impl Render for PortsView {
                     d.child(detail("ports-command", tr::command_lines(), command))
                 })
             });
-        let body = if self.filter.port == Port::Invalid {
-            table::empty(format!("{} · 0–65535", tr::local_port()))
+        let body = if self.filter.search == Search::Invalid {
+            table::empty(format!("{} (0–65535)", search_hint()))
         } else if self.seen == 0 {
             table::empty(tr::listing_connections())
         } else if self.error.is_some() && table.all().is_empty() {
@@ -758,9 +803,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ports_sort_numerically_and_independently_of_addresses() {
-        let row = |local: &str, remote: &str| Row {
+    fn connection(local: &str, remote: &str) -> Row {
+        Row {
             key: Key {
                 socket: OwnedSocket {
                     pid: 42,
@@ -774,9 +818,70 @@ mod tests {
             },
             owner: None,
             hostname: None,
-        };
-        let a = row("192.0.2.2:5000", "[2001:db8::1]:443");
-        let b = row("192.0.2.10:90", "[2001:db8::2]:80");
+        }
+    }
+
+    fn highlighted(row: &Row, col: Col, query: &str) -> Vec<String> {
+        let text = col.text(row);
+        col.highlights(row, &Search::parse(query), &text)
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn highlights_only_matching_addresses_and_exact_local_ports() {
+        let row = connection("192.168.192.1:192", "192.0.2.5:192");
+        assert_eq!(highlighted(&row, Col::Local, "192"), ["192", "192"]);
+        assert_eq!(highlighted(&row, Col::Remote, "192"), ["192"]);
+        assert_eq!(highlighted(&row, Col::LocalPort, "0192"), ["192"]);
+        assert!(highlighted(&row, Col::RemotePort, "192").is_empty());
+        assert!(highlighted(&row, Col::LocalPort, "19").is_empty());
+        assert!(highlighted(&row, Col::Local, "0.2").is_empty());
+        assert!(highlighted(&row, Col::Local, "").is_empty());
+    }
+
+    #[test]
+    fn highlights_ipv6_fragments_and_equivalent_addresses() {
+        let row = connection("[2001:db8::1]:80", "[fe80::2%4]:443");
+        assert_eq!(highlighted(&row, Col::Local, "DB8"), ["db8"]);
+        assert_eq!(
+            highlighted(&row, Col::Local, "2001:0db8:0:0:0:0:0:1"),
+            ["2001:db8::1"]
+        );
+        assert_eq!(highlighted(&row, Col::Remote, "fe80::2%4"), ["fe80::2%4"]);
+        assert!(highlighted(&row, Col::Remote, "4").is_empty());
+    }
+
+    #[test]
+    fn remote_ip_search_survives_hostname_updates_and_sorting() {
+        let mut table =
+            ListTable::<Col>::new((Col::Hostname, false), None, tr::no_matching_sockets);
+        table.set_rows(
+            Arc::new(vec![
+                connection("192.0.2.2:5000", "[2001:db8::1]:443"),
+                connection("192.0.2.2:5001", "[2001:db8::2]:443"),
+            ]),
+            COLUMNS.to_vec(),
+        );
+        let mut filter = Filter::new(Preset::All);
+        filter.search = Search::parse("DB8::1");
+        table.set_filter(filter);
+
+        for name in [None, Some("…"), Some(tr::unknown()), Some("host.example")] {
+            table.update_items(Col::Hostname, |row| row.hostname = name.map(str::to_owned));
+            let mut listed = table.listed();
+            let row = listed.next().unwrap();
+            assert_eq!(Col::Remote.text(row), "2001:db8::1");
+            assert_eq!(Col::Hostname.text(row), name.unwrap_or("–"));
+            assert!(listed.next().is_none());
+        }
+    }
+
+    #[test]
+    fn ports_sort_numerically_and_independently_of_addresses() {
+        let a = connection("192.0.2.2:5000", "[2001:db8::1]:443");
+        let b = connection("192.0.2.10:90", "[2001:db8::2]:80");
         assert!(Col::Local.compare(&a, &b).is_lt());
         assert!(Col::LocalPort.compare(&a, &b).is_gt());
         assert!(Col::Remote.compare(&a, &b).is_lt());
@@ -869,7 +974,9 @@ mod tests {
         assert!(!sorted[1].belongs_to(&target));
         assert!(first.belongs_to(&Selection::App(owner.key.clone())));
 
-        table.set_filter(|row| row.local().port() == 80);
+        let mut filter = Filter::new(Preset::All);
+        filter.search = Search::parse("80");
+        table.set_filter(filter);
         let figures = totals(&table);
         let value = |col| {
             figures
