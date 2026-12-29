@@ -115,7 +115,8 @@ pub(crate) fn unbuffered_write_and_read(bytes: usize) {
 pub use imp::pmc;
 #[cfg(windows)]
 pub(crate) use imp::{
-    gpu_allocations, DiskEvents, EnergyEvents, FileEvents, NetworkEvents, ProcessEvents,
+    gpu_allocations, profile::CpuProfile, DiskEvents, EnergyEvents, FileEvents, NetworkEvents,
+    ProcessEvents,
 };
 
 #[cfg(windows)]
@@ -125,6 +126,7 @@ mod imp {
     mod history;
     pub(crate) use files::FileEvents;
     pub mod pmc;
+    pub(super) mod profile;
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::mem::size_of;
     use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};

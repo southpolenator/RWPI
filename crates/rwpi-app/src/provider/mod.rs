@@ -44,6 +44,7 @@ pub use power::PowerData;
 pub use worker::Schedule;
 
 pub struct DataProvider {
+    pub host: rwpi_data::collectors::privileged::Host,
     pub cpu: Entity<CpuData>,
     pub memory: Entity<MemoryData>,
     pub network: Entity<NetworkData>,
@@ -94,7 +95,15 @@ impl DataProvider {
     /// Starts the provider; needs the [`Settings`](crate::settings::Settings) global.
     pub fn init(cx: &mut App) {
         let host = rwpi_data::collectors::privileged::Host::new();
+        let shutdown = host.clone();
+        // Windows system loggers can outlive the process that started them.
+        cx.on_app_quit(move |_| {
+            shutdown.shutdown();
+            std::future::ready(())
+        })
+        .detach();
         let provider = DataProvider {
+            host: host.clone(),
             cpu: cx.new(CpuData::new),
             memory: cx.new(MemoryData::new),
             network: cx.new(NetworkData::new),

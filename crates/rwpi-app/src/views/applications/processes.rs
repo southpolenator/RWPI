@@ -476,6 +476,10 @@ impl ApplicationsView {
                     .map(|e| muted(super::exit_description(e))),
             )
             .child(started(process.create_time))
+            .children(
+                self.inspection
+                    .panel(process.id(), process.exit.is_some(), cx),
+            )
             .child(executable(process.path))
             .child(hosted_services(process.services))
             .child(div().flex().flex_col().children(figures));

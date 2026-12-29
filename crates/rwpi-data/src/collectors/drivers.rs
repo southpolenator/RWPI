@@ -6,7 +6,7 @@
 #[cfg(windows)]
 pub use imp::{loaded, DriverFiles};
 #[cfg(windows)]
-pub(crate) use imp::{modules, FileStamp};
+pub(crate) use imp::{modules, windows_dir, FileStamp};
 
 /// Driver files read before; nothing to keep without Windows.
 #[cfg(not(windows))]
@@ -211,7 +211,7 @@ mod imp {
     }
 
     /// The Windows directory as Windows spells it (`C:\WINDOWS`).
-    fn windows_dir() -> anyhow::Result<String> {
+    pub(crate) fn windows_dir() -> anyhow::Result<String> {
         let mut buf = [0u16; 512];
         // SAFETY: `buf` is a valid writable buffer.
         let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;

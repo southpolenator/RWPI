@@ -4,5 +4,6 @@
 
 pub mod apps;
 pub mod channel;
+pub mod inspection;
 pub mod kernel;
 pub mod worker;

@@ -298,6 +298,10 @@ pub trait Privileged: Send {
     /// kept for every user of the host, so only the first reading searches
     /// them all (~1.3 s; later ~35 ms, 6.4 MB kept).
     fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory>;
+
+    /// One bounded profile per host. Only its connection may collect the result.
+    fn begin_profile(&mut self, id: ProcessId) -> anyhow::Result<()>;
+    fn end_profile(&mut self) -> anyhow::Result<crate::model::inspection::Profile>;
 }
 
 /// A collector's use of one trace: whether it counts, and since when (its start
@@ -663,7 +667,15 @@ mod imp {
         energy: Fan<EnergyEvents, Vec<EnergyEvent>>,
     }
 
+    struct ActiveProfile {
+        client: u64,
+        session: crate::collectors::etw::CpuProfile,
+        // Dropping this wakes the deadline thread immediately.
+        _deadline: std::sync::mpsc::Sender<()>,
+    }
+
     struct Shared {
+        profile: Mutex<Option<ActiveProfile>>,
         elevated: bool,
         next_client: AtomicU64,
         traces: Mutex<Traces>,
@@ -693,6 +705,7 @@ mod imp {
         pub fn new() -> Self {
             Self {
                 shared: Arc::new(Shared {
+                    profile: Mutex::new(None),
                     elevated: elevation::is_elevated(),
                     next_client: AtomicU64::new(1),
                     traces: Mutex::new(Traces::default()),
@@ -711,6 +724,7 @@ mod imp {
         /// Stops every trace session now (the service is stopping): sessions
         /// outlive a process that ends without stopping them.
         pub fn shutdown(&self) {
+            lock(&self.shared.profile).take();
             *lock(&self.shared.traces) = Traces::default();
         }
 
@@ -746,6 +760,7 @@ mod imp {
 
     impl Drop for HostClient {
         fn drop(&mut self) {
+            lock(&self.shared.profile).take_if(|p| p.client == self.id);
             let mut traces = lock(&self.shared.traces);
             traces.processes.leave(self.id);
             traces.network.leave(self.id);
@@ -944,6 +959,49 @@ mod imp {
 
         fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
             lock(&self.shared.kernel).read(self.shared.elevated)
+        }
+
+        fn begin_profile(&mut self, id: ProcessId) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.shared.elevated,
+                "profiling requires administrator rights"
+            );
+            let mut slot = lock(&self.shared.profile);
+            anyhow::ensure!(slot.is_none(), "another inspection is recording");
+            let session = crate::collectors::etw::CpuProfile::start(id)?;
+            // A stalled client must not leave a system logger running indefinitely.
+            let (deadline, done) = std::sync::mpsc::channel();
+            let shared = Arc::downgrade(&self.shared);
+            let client = self.id;
+            std::thread::Builder::new()
+                .name("profile-limit".into())
+                .spawn(move || {
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        done.recv_timeout(Duration::from_secs(65))
+                    {
+                        if let Some(host) = shared.upgrade() {
+                            let mut profile = lock(&host.profile);
+                            // Recheck under the lock in case the client already started another.
+                            if matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                            {
+                                profile.take_if(|p| p.client == client);
+                            }
+                        }
+                    }
+                })?;
+            *slot = Some(ActiveProfile {
+                client,
+                session,
+                _deadline: deadline,
+            });
+            Ok(())
+        }
+
+        fn end_profile(&mut self) -> anyhow::Result<crate::model::inspection::Profile> {
+            let active = lock(&self.shared.profile)
+                .take_if(|p| p.client == self.id)
+                .ok_or_else(|| anyhow::anyhow!("no active inspection"))?;
+            active.session.finish()
         }
 
         fn thread_details(&mut self, threads: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
@@ -1445,6 +1503,12 @@ mod imp {
         }
         fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
             anyhow::bail!("kernel memory is only available on Windows")
+        }
+        fn begin_profile(&mut self, _: ProcessId) -> anyhow::Result<()> {
+            anyhow::bail!("profiling is only available on Windows")
+        }
+        fn end_profile(&mut self) -> anyhow::Result<crate::model::inspection::Profile> {
+            anyhow::bail!("profiling is only available on Windows")
         }
         fn thread_details(&mut self, t: &[ThreadQuery]) -> anyhow::Result<Vec<ThreadDetail>> {
             Ok(vec![ThreadDetail::default(); t.len()])

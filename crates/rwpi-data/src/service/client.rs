@@ -300,6 +300,20 @@ impl Privileged for ServiceClient {
         }
     }
 
+    fn begin_profile(&mut self, id: ProcessId) -> anyhow::Result<()> {
+        match self.call(Call::BeginProfile(id))? {
+            Answer::Done => Ok(()),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    fn end_profile(&mut self) -> anyhow::Result<crate::model::inspection::Profile> {
+        match self.call(Call::EndProfile)? {
+            Answer::Profile(profile) => Ok(*profile),
+            other => Err(mismatch(other)),
+        }
+    }
+
     fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
         match self.call(Call::KernelMemory)? {
             Answer::KernelMemory(memory) => Ok(*memory),

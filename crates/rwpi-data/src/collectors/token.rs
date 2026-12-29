@@ -19,6 +19,14 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 
 /// Working-set scans use multiple threads, so they need the process token.
 pub(super) fn enable_process_debug_privilege() -> bool {
+    enable_process_privilege(SE_DEBUG_NAME)
+}
+
+pub(super) fn enable_profile_privilege() -> bool {
+    enable_process_privilege(windows::Win32::Security::SE_SYSTEM_PROFILE_NAME)
+}
+
+fn enable_process_privilege(name: PCWSTR) -> bool {
     let mut handle = HANDLE::default();
     // SAFETY: GetCurrentProcess returns a pseudo-handle and handle is writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut handle) }
@@ -27,13 +35,17 @@ pub(super) fn enable_process_debug_privilege() -> bool {
         return false;
     }
     // SAFETY: OpenProcessToken transferred ownership on success.
-    enable_debug_privilege(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    enable_privilege(unsafe { OwnedHandle::from_raw_handle(handle.0) }, name)
 }
 
 pub(super) fn enable_debug_privilege(token: OwnedHandle) -> bool {
+    enable_privilege(token, SE_DEBUG_NAME)
+}
+
+fn enable_privilege(token: OwnedHandle, name: PCWSTR) -> bool {
     let mut luid = LUID::default();
-    // SAFETY: SE_DEBUG_NAME is NUL-terminated and luid is writable.
-    if unsafe { LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid) }.is_err() {
+    // SAFETY: callers supply NUL-terminated privilege constants and luid is writable.
+    if unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.is_err() {
         return false;
     }
     let privileges = TOKEN_PRIVILEGES {

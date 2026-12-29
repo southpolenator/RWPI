@@ -111,6 +111,41 @@ limit, main fan speed and memory clock that the driver reports. RWPI shows
 has seen the fan running. Otherwise a zero reading stays hidden. See the
 [sensor measurements](PROJECT.md#gpu-sensor-measurements) for driver details.
 
+### Investigate kernel CPU usage
+
+Open **Apps › Processes › CPU**, select **Last refresh**, then sort by
+**Kernel**. Select the process and choose **Inspect kernel activity**.
+Record 15, 30 or 60 seconds while the workload runs. **Stop** ends the
+recording early. The last report stays with that process until you start
+another recording or close the view. Recording starts when you click the
+button. An earlier spike on the CPU chart cannot be reconstructed.
+
+The report measures kernel and user CPU in milliseconds per second.
+1,000 ms/s is one fully busy logical processor. The main CPU chart also
+adjusts for processor performance, so its percentages can differ.
+Read and write figures cover pipes and devices as well as files. Compare
+the operation count with the average transfer size. For example, frequent
+small writes suggest trying larger batches. Repeat the same job and compare
+kernel milliseconds per output frame and frames per second.
+
+For stack samples and scheduling, run as administrator or update the
+optional service to the same build under **Settings › Service**. Click
+a category to see the sampled paths through Windows routines and drivers.
+The percentages describe the captured kernel stacks. A driver on a stack
+is a clue, and a small sample can be misleading. **Other** includes
+unrecognized paths. If tracing is unavailable, the counters still work.
+
+**Ready time** is time runnable threads spent waiting for a CPU. Other
+waits end when a thread becomes ready. Both are summed across threads,
+so they can exceed the recording duration. Neither consumes CPU while
+the thread waits. A system call can complete without a context switch.
+The wakeup list shows thread IDs active at wakeup. An interrupt can run
+in an unrelated thread's context, so this is only a clue.
+
+The optional Windows trace collects system-wide events temporarily and
+can add overhead. RWPI retains summaries for the selected process in memory.
+It does not create a trace file or download symbols.
+
 ### Inspect individual processes
 
 Open **Apps** and choose **Processes** beside the resource tabs. This lists

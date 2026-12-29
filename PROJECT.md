@@ -34,6 +34,7 @@ crates/
       power.rs            energy meter rails (RailKind, Breakdown), batteries, thermal zones (PowerUsage, PowerHistory), the battery split (split_battery_draw, fill_splits), Windows' energy estimates (EnergyCycle, EnergyEstimate); format_watts
       hash.rs             FastMap: fast hasher for the page maps
       history.rs          History: chart time series with gaps (RAM Usage, CPU, Network, Disk)
+      inspection.rs       one process's CPU recording and kernel stack categories
       roles.rs            role of a process within its app (renderer, GPU, …) from its command line
       system.rs           SystemInfo (edition, build, maker and model, firmware), RestartReason, Windows Update status, date conversions
       memory.rs           MemorySnapshot, breakdown into categories, app grouping, format_bytes
@@ -81,6 +82,7 @@ crates/
     src/provider/         worker threads without GPUI (see "Data provider")
       worker.rs           worker thread, demands, scheduling
       channel.rs          worker → consumer channel (a future, or blocking)
+      inspection.rs       on-demand recording with a dedicated service connection
       apps.rs             per-application collection: AppPart, the collectors, one pass (collect), Reading
       kernel.rs           the kernel's memory (RAM › Pools and Drivers) on a worker and a service connection of its own
     src/service/          the RWPI service (see "The RWPI service")
@@ -2605,6 +2607,60 @@ kernel part noisy); Summary and Memory are dominated by the memory scan (~70–8
 The detail panel's application stays selected once shown: following the busiest
 application made every sample re-target the thread descriptions and sample again
 at once, a 200 ms loop.
+
+#### Inspect kernel activity
+
+The process detail action starts a worker for 15, 30 or 60 seconds.
+`provider::inspection` matches the PID and creation time on each process
+list reading. CPU, faults and I/O are differences from the first reading.
+Switches and per-thread kernel time accumulate between consecutive readings
+by TID and creation time. A thread exiting between readings can lose its
+last interval. Process exit ends the report at the last complete reading.
+The UI keeps one report and can stop early. To exercise the same worker
+from a terminal, run `cargo run -p rwpi-data --example inspect_cpu -- <pid> 15`.
+
+Protocol 26 adds `BeginProfile` and `EndProfile` through `Privileged`.
+One admitted client per host can temporarily start a system logger.
+The session ends on completion, disconnect, host shutdown or a 65 s
+deadline. A separate connection lets ordinary updates continue. Missing
+privileges, competing profilers and incompatible services leave the
+process counters usable. The service checks the process instance at both
+ends and returns only aggregate data, TIDs, driver names and exported
+kernel routine names. Addresses and raw events stay inside the collector.
+
+`collectors/etw/imp/profile.rs` enables stack walking only for PerfInfo
+sampled profiles. StackWalk payloads with the selected PID and a kernel
+leaf contribute one sample each. Consecutive identical names collapse.
+The collector keeps at most 2,048 paths with 12 names each and returns
+the busiest 128 plus the omitted count. Module ranges come from the
+loaded drivers. For ntoskrnl.exe, the local PE export and x64 unwind
+tables identify exported function ranges when the image size matches.
+Private routines remain at module granularity. Image updates and driver
+reloads can affect resolution. The UI groups paths by name heuristics.
+Percentages use all recorded kernel stacks, including omissions. They
+cannot assign exact CPU durations to calls. A category with at least
+five samples and a 10% share can suggest an experiment. The batching
+hint uses at least 100 reads or writes per second averaging 1–32,768 bytes.
+
+Thread lifetime, CSwitch and ReadyThread events track migrations, waking
+thread IDs and completed blocked and ready intervals. The scheduler's wait
+reason often cannot distinguish I/O from synchronization. When the event
+header omits the waking TID, the most recent switch on that CPU supplies
+the running TID. That context can be incidental, especially for interrupts.
+Boundaries and event loss can omit intervals. The module's elevated live
+test exercises the logger,
+including isolation of two clients. It checks denial when unelevated.
+
+An elevated 15 s check of an FFmpeg decoder found the pipe driver
+(`Npfs.SYS`) in 77 of 137 captured kernel stacks, including 71 with
+`NtWriteFile`. The process used 156 ms of kernel CPU. Its 7,714 writes
+carried 252,383,040 bytes, exactly 14 RGB24 frames of 2782 × 2160 pixels,
+or 551 writes per frame. A separate check ran that FFmpeg build on
+synthetic RGB24 frames of the same size with a pipe reader. At 60 frames,
+all three runs with `-avioflags direct` and all three without it reported
+33,061 write operations (the next write could already be in progress).
+The flag did not reduce write count in that test. Stack shares alone
+cannot predict a throughput improvement from changing the transport.
 
 #### CPU use over a period
 

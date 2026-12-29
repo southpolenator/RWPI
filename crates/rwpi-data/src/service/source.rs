@@ -385,6 +385,14 @@ impl Privileged for Source {
         self.call(|p| p.gpu_allocations())
     }
 
+    fn begin_profile(&mut self, id: ProcessId) -> anyhow::Result<()> {
+        self.call(|p| p.begin_profile(id))
+    }
+
+    fn end_profile(&mut self) -> anyhow::Result<crate::model::inspection::Profile> {
+        self.call(|p| p.end_profile())
+    }
+
     fn kernel_memory(&mut self) -> anyhow::Result<KernelMemory> {
         self.call(|p| p.kernel_memory())
     }

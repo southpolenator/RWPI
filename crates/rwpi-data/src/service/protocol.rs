@@ -29,7 +29,7 @@ use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 25;
+pub const VERSION: u32 = 26;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -91,6 +91,8 @@ pub enum Call {
     EnergyEvents,
     GpuAllocations,
     KernelMemory,
+    BeginProfile(ProcessId),
+    EndProfile,
     ThreadDetails(Vec<ThreadQuery>),
     CommandLines(Vec<ProcessId>),
     Scan(ScanRequest),
@@ -145,6 +147,7 @@ pub enum Answer {
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
     KernelMemory(Box<KernelMemory>),
+    Profile(Box<crate::model::inspection::Profile>),
     Threads(Vec<ThreadDetail>),
     CommandLines(Vec<Option<String>>),
     Scan(Box<Attribution>),
@@ -207,6 +210,23 @@ mod tests {
         // Garbage is refused, not trusted.
         assert!(decode::<Call>(&[0xff; 64]).is_err());
         assert!(decode::<Call>(&bytes[..bytes.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn profile_round_trip_preserves_stacks_and_scheduler_totals() {
+        let profile = crate::model::inspection::Profile {
+            stacks: vec![(vec!["npfs.sys".into(), "NtWriteFile".into()], 19)],
+            waits: vec![(28, 500)],
+            ready: 72,
+            ..Default::default()
+        };
+        let bytes = encode(&Answer::Profile(Box::new(profile))).unwrap();
+        let Answer::Profile(decoded) = decode::<Answer>(&bytes).unwrap() else {
+            panic!("profile reply");
+        };
+        assert_eq!(decoded.stacks[0].0, ["npfs.sys", "NtWriteFile"]);
+        assert_eq!(decoded.waits, [(28, 500)]);
+        assert_eq!(decoded.ready, 72);
     }
 
     #[test]

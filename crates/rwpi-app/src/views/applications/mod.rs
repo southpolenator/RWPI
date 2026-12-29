@@ -18,6 +18,7 @@ mod energy;
 mod gpu;
 mod gpu_period;
 mod history;
+mod inspection;
 mod keyboard;
 mod layout;
 mod memory;
@@ -927,6 +928,7 @@ struct ListState {
 pub struct ApplicationsView {
     pub(crate) sockets: Entity<PortsView>,
     charts: Option<Entity<history::Charts>>,
+    inspection: inspection::Inspector,
     memory: Option<MemoryData>,
     memory_period: Option<Arc<rwpi_data::provider::apps::MemoryPeriod>>,
     cpu: Option<Arc<AppsCpu>>,
@@ -1137,6 +1139,7 @@ impl ApplicationsView {
         Self {
             sockets: cx.new(|cx| PortsView::new(true, window, cx)),
             charts: None,
+            inspection: inspection::Inspector::default(),
             memory: None,
             memory_period: None,
             cpu: None,
@@ -2199,7 +2202,8 @@ impl Render for ApplicationsView {
             self.row_detail(row, &columns, cx)
         } else if let Some(Selection::Process(id)) = self.list.selected {
             let data = self.data.read(cx);
-            processes::has_ended(id, data.cpu(), data.memory()).then(|| processes::ended_detail(id))
+            processes::has_ended(id, data.cpu(), data.memory())
+                .then(|| processes::ended_detail(id).children(self.inspection.panel(id, true, cx)))
         } else if self.preferences.current().base.is_none() {
             focus.and_then(|row| self.row_detail(row, &columns, cx))
         } else {

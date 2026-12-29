@@ -10,6 +10,7 @@ pub mod drivers;
 pub mod gpu;
 pub mod hash;
 pub mod history;
+pub mod inspection;
 pub mod kernel;
 pub mod memory;
 pub mod network;

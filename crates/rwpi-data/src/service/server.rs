@@ -261,6 +261,11 @@ fn answer(
         Call::CacheMisses => Answer::CacheMisses(privileged.cache_misses()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
+        Call::BeginProfile(id) => {
+            privileged.begin_profile(id)?;
+            Answer::Done
+        }
+        Call::EndProfile => Answer::Profile(Box::new(privileged.end_profile()?)),
         Call::KernelMemory => {
             let mut memory = privileged.kernel_memory()?;
             memory.drivers.hide_addresses();
