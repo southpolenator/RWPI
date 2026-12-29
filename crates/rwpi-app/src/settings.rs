@@ -31,6 +31,8 @@ const SYSTEM_UPDATE_KEY: &str = "system_update";
 const CPU_UPDATE_KEY: &str = "cpu_update";
 const NETWORK_UPDATE_KEY: &str = "network_update";
 const DISK_UPDATE_KEY: &str = "disk_update";
+const FILE_PERIOD_KEY: &str = "file_activity_period";
+const FILE_GROUP_KEY: &str = "file_activity_group_by_path";
 const GPU_UPDATE_KEY: &str = "gpu_update";
 const NPU_UPDATE_KEY: &str = "npu_update";
 const BLUETOOTH_UPDATE_KEY: &str = "bluetooth_update";
@@ -83,6 +85,33 @@ impl Choice for HistoryWindow {
             Self::Fifteen => "15 min",
             Self::Thirty => "30 min",
             Self::Hour => "60 min",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePeriod {
+    LastRefresh,
+    Minute,
+    SinceClear,
+}
+
+impl Choice for FilePeriod {
+    const ALL: &'static [Self] = &[Self::LastRefresh, Self::Minute, Self::SinceClear];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::LastRefresh => "last_refresh",
+            Self::Minute => "60s",
+            Self::SinceClear => "since_clear",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LastRefresh => tr::last_refresh(),
+            Self::Minute => tr::last_minute(),
+            Self::SinceClear => tr::since_clear(),
         }
     }
 }
@@ -568,6 +597,8 @@ pub struct Settings {
     pub cpu_update: UpdateSpeed,
     pub network_update: UpdateSpeed,
     pub disk_update: UpdateSpeed,
+    pub file_period: FilePeriod,
+    pub file_group_by_path: Switch,
     pub gpu_update: UpdateSpeed,
     pub npu_update: UpdateSpeed,
     pub bluetooth_update: UpdateSpeed,
@@ -614,6 +645,8 @@ impl Default for Settings {
             cpu_update: UpdateSpeed::Normal,
             network_update: UpdateSpeed::Normal,
             disk_update: UpdateSpeed::Normal,
+            file_period: FilePeriod::Minute,
+            file_group_by_path: Switch::Off,
             gpu_update: UpdateSpeed::Normal,
             npu_update: UpdateSpeed::Normal,
             bluetooth_update: UpdateSpeed::Normal,
@@ -706,6 +739,8 @@ impl Settings {
                 (CPU_UPDATE_KEY, _) => parse_into(&mut settings.cpu_update, value),
                 (NETWORK_UPDATE_KEY, _) => parse_into(&mut settings.network_update, value),
                 (DISK_UPDATE_KEY, _) => parse_into(&mut settings.disk_update, value),
+                (FILE_PERIOD_KEY, _) => parse_into(&mut settings.file_period, value),
+                (FILE_GROUP_KEY, _) => parse_into(&mut settings.file_group_by_path, value),
                 (GPU_UPDATE_KEY, _) => parse_into(&mut settings.gpu_update, value),
                 (NPU_UPDATE_KEY, _) => parse_into(&mut settings.npu_update, value),
                 (BLUETOOTH_UPDATE_KEY, _) => parse_into(&mut settings.bluetooth_update, value),
@@ -754,6 +789,8 @@ impl Settings {
              {CPU_UPDATE_KEY} = {}\n\
              {NETWORK_UPDATE_KEY} = {}\n\
              {DISK_UPDATE_KEY} = {}\n\
+             {FILE_PERIOD_KEY} = {}\n\
+             {FILE_GROUP_KEY} = {}\n\
              {GPU_UPDATE_KEY} = {}\n\
              {NPU_UPDATE_KEY} = {}\n\
              {BLUETOOTH_UPDATE_KEY} = {}\n\
@@ -791,6 +828,8 @@ impl Settings {
             self.cpu_update.key(),
             self.network_update.key(),
             self.disk_update.key(),
+            self.file_period.key(),
+            self.file_group_by_path.key(),
             self.gpu_update.key(),
             self.npu_update.key(),
             self.bluetooth_update.key(),
@@ -854,6 +893,8 @@ mod tests {
             cpu_update: UpdateSpeed::Low,
             network_update: UpdateSpeed::High,
             disk_update: UpdateSpeed::Low,
+            file_period: FilePeriod::SinceClear,
+            file_group_by_path: Switch::On,
             gpu_update: UpdateSpeed::Low,
             npu_update: UpdateSpeed::High,
             bluetooth_update: UpdateSpeed::Low,
@@ -880,6 +921,29 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&off.format()), off);
+    }
+
+    #[test]
+    fn file_activity_defaults_to_one_minute_and_restores_each_period() {
+        assert!(!Settings::parse(
+            "file_activity_hide_system = on\nfile_activity_hide_paging = on\n"
+        )
+        .file_group_by_path
+        .is_on());
+        for text in [
+            "",
+            "disk_update = low\n",
+            "file_activity_period = invalid\n",
+        ] {
+            assert_eq!(Settings::parse(text).file_period, FilePeriod::Minute);
+        }
+        for &file_period in FilePeriod::ALL {
+            let settings = Settings {
+                file_period,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.format()).file_period, file_period);
+        }
     }
 
     #[test]
@@ -921,6 +985,7 @@ mod tests {
         }
         check::<RefreshInterval>();
         check::<HistoryWindow>();
+        check::<FilePeriod>();
         check::<OnBattery>();
         check::<Recheck>();
         check::<SharedMatching>();

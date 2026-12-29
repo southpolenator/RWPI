@@ -413,6 +413,7 @@ impl TraceUse {
 /// What a trace has counted for one client since its last call.
 trait Batch: Default {
     fn merge(&mut self, other: &Self);
+    fn interrupted(&mut self) {}
 }
 
 impl Batch for Vec<ProcessEvent> {
@@ -430,12 +431,26 @@ impl Batch for HashMap<u32, Traffic> {
 }
 
 impl Batch for crate::model::disk::FileIo {
+    fn interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
     fn merge(&mut self, other: &Self) {
         self.truncated |= other.truncated;
-        for (&pid, files) in &other.processes {
-            for (path, &stats) in files {
-                self.record(pid, path, stats);
+        self.lost_events += other.lost_events;
+        self.lost_buffers += other.lost_buffers;
+        self.interrupted |= other.interrupted;
+        self.disk_unavailable |= other.disk_unavailable;
+        for (&(pid, id, _), &stats) in &other.pending {
+            self.defer(pid, id, stats);
+        }
+        for (&id, path) in &other.resolved {
+            if self.resolved.len() < Self::MAX_ROWS {
+                self.resolved.insert(id, path.clone());
             }
+        }
+        for (pid, path, stats) in other.named() {
+            self.record(pid, path, stats);
         }
     }
 }
@@ -491,6 +506,8 @@ impl<B> From<[B; 2]> for Counted<B> {
 struct Share<B> {
     batch: B,
     since_cut: bool,
+    /// Deliver the final batch once even if the replacement trace cannot start.
+    final_batch: bool,
 }
 
 /// One trace session shared by the clients counting with it: what it counts is
@@ -568,6 +585,7 @@ impl<S, B: Batch> Fan<S, B> {
             Share {
                 batch: B::default(),
                 since_cut,
+                final_batch: false,
             },
         );
         Ok(())
@@ -590,7 +608,10 @@ impl<S, B: Batch> Fan<S, B> {
         self.hand_out(&counted);
         self.subscribers
             .get_mut(&client)
-            .map(|share| std::mem::take(&mut share.batch))
+            .map(|share| {
+                share.final_batch = false;
+                std::mem::take(&mut share.batch)
+            })
             .unwrap_or_default()
     }
 
@@ -601,6 +622,51 @@ impl<S, B: Batch> Fan<S, B> {
             }
             share.batch.merge(&counted.after);
         }
+    }
+
+    /// An external stop ends ProcessTrace without unsubscribing any client.
+    /// Drain both sides of the old cut before opening a fresh session.
+    #[cfg(windows)]
+    fn read<E: std::fmt::Debug>(
+        &mut self,
+        client: u64,
+        stopped: fn(&S) -> bool,
+        start: fn() -> Result<S, E>,
+        take: fn(&S) -> Counted<B>,
+    ) -> anyhow::Result<B> {
+        if !self.subscribers.contains_key(&client) {
+            return Ok(B::default());
+        }
+        if self.session.as_ref().is_some_and(stopped) {
+            if let Some(old) = self.session.take() {
+                self.hand_out(&take(&old));
+            }
+            for share in self.subscribers.values_mut() {
+                share.since_cut = false;
+                share.final_batch = true;
+                share.batch.interrupted();
+            }
+            tracing::warn!(
+                "restarting interrupted {} session",
+                std::any::type_name::<S>()
+            );
+        }
+        if self.session.is_none() {
+            match start() {
+                Ok(session) => self.session = Some(session),
+                Err(e) => {
+                    let error = anyhow::anyhow!("restarting trace: {e:?}");
+                    if let Some(share) = self.subscribers.get_mut(&client) {
+                        if std::mem::take(&mut share.final_batch) {
+                            tracing::warn!("{error}");
+                            return Ok(std::mem::take(&mut share.batch));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.take(client, take))
     }
 }
 
@@ -916,37 +982,57 @@ mod imp {
         }
 
         fn process_events(&mut self) -> anyhow::Result<Vec<ProcessEvent>> {
-            Ok(lock(&self.shared.traces)
-                .processes
-                .take(self.id, take_process_events))
+            lock(&self.shared.traces).processes.read(
+                self.id,
+                ProcessEvents::stopped,
+                ProcessEvents::start,
+                take_process_events,
+            )
         }
 
         fn network_traffic(&mut self) -> anyhow::Result<HashMap<u32, Traffic>> {
-            Ok(lock(&self.shared.traces)
-                .network
-                .take(self.id, take_network_traffic))
+            lock(&self.shared.traces).network.read(
+                self.id,
+                NetworkEvents::stopped,
+                NetworkEvents::start,
+                take_network_traffic,
+            )
         }
 
         fn disk_io(&mut self) -> anyhow::Result<HashMap<u32, DiskBytes>> {
-            Ok(lock(&self.shared.traces).disk.take(self.id, take_disk_io))
+            lock(&self.shared.traces).disk.read(
+                self.id,
+                DiskEvents::stopped,
+                DiskEvents::start,
+                take_disk_io,
+            )
         }
 
         fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
-            Ok(lock(&self.shared.traces)
-                .files
-                .take(self.id, |e| e.take(false).into()))
+            lock(&self.shared.traces).files.read(
+                self.id,
+                FileEvents::stopped,
+                FileEvents::start,
+                |e| e.take(false).into(),
+            )
         }
 
         fn cache_misses(&mut self) -> anyhow::Result<CacheCounts> {
-            Ok(lock(&self.shared.traces)
-                .cache
-                .take(self.id, |e| e.take(false).into()))
+            lock(&self.shared.traces).cache.read(
+                self.id,
+                CacheEvents::stopped,
+                CacheEvents::start,
+                |e| e.take(false).into(),
+            )
         }
 
         fn energy_events(&mut self) -> anyhow::Result<Vec<EnergyEvent>> {
-            Ok(lock(&self.shared.traces)
-                .energy
-                .take(self.id, take_energy_events))
+            lock(&self.shared.traces).energy.read(
+                self.id,
+                EnergyEvents::stopped,
+                EnergyEvents::start,
+                take_energy_events,
+            )
         }
 
         fn gpu_allocations(&mut self) -> anyhow::Result<Vec<GpuAllocation>> {
@@ -1554,6 +1640,62 @@ mod tests {
 
     fn received(batch: &HashMap<u32, Traffic>) -> u64 {
         batch.get(&7).map_or(0, |t| t.received)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_restart_returns_each_final_batch_once_then_retries() {
+        use crate::model::disk::FileIo;
+        let mut fan: Fan<u32, FileIo> = Fan::default();
+        for client in 1..=2 {
+            assert!(fan.join(client, || Ok(0), |_| Counted::default(), "files"));
+        }
+        fn take(_: &u32) -> Counted<FileIo> {
+            let mut io = FileIo::default();
+            io.lost_events = 9;
+            Counted::all(io)
+        }
+        for client in 1..=2 {
+            let io = fan.read(client, |_| true, || Err(()), take).unwrap();
+            assert!(io.interrupted);
+            assert_eq!(io.lost_events, 9);
+            assert!(fan.read(client, |_| true, || Err(()), take).is_err());
+        }
+        let next = fan
+            .read(1, |_| false, || Ok::<_, ()>(1), |_| Counted::default())
+            .unwrap();
+        assert!(!next.incomplete());
+        assert_eq!(fan.session, Some(1));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn interrupted_session_drains_before_restarting_and_warns_every_client() {
+        use crate::model::disk::FileIo;
+        let mut fan: Fan<u32, FileIo> = Fan::default();
+        for client in 1..=2 {
+            assert!(fan.join(client, || Ok(0), |_| Counted::default(), "files"));
+        }
+        fn take(session: &u32) -> Counted<FileIo> {
+            let mut io = FileIo::default();
+            if *session == 0 {
+                io.lost_events = 17;
+                io.lost_buffers = 2;
+            }
+            Counted::all(io)
+        }
+        for client in 1..=2 {
+            let io = fan
+                .read(client, |s| *s == 0, || Ok::<_, ()>(1), take)
+                .unwrap();
+            assert!(io.interrupted && io.incomplete());
+            assert_eq!((io.lost_events, io.lost_buffers), (17, 2));
+        }
+        assert_eq!(fan.session, Some(1));
+        assert!(!fan
+            .read(1, |_| false, || Err(()), take)
+            .unwrap()
+            .incomplete());
     }
 
     #[test]

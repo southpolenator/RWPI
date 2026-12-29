@@ -345,6 +345,10 @@ pub struct CacheEvents {
 }
 
 impl CacheEvents {
+    pub(crate) fn stopped(&self) -> bool {
+        self.session.stopped()
+    }
+
     pub(crate) fn start() -> Result<Self, CacheIssue> {
         // Recheck on refresh without opening even a temporary logger while busy.
         let sessions = counter_sessions().map_err(startup_error)?;

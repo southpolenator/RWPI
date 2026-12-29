@@ -1418,12 +1418,40 @@ physical disk counters and their Always setting. The service and the elevated ap
 (12 and 14) track names by FileObject. Name events (10 and 11) maintain the
 FileKey fallback. At startup the collector also requests the filename keyword
 from KernelRundownGuid in the same session. [FileRundown events](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-name)
-(opcode 36) can supply names for already-open files. Live tracing continues
-when rundown is unavailable. Only paths with observed activity reach the UI.
-Up to 16,384 pending PID and key pairs per batch can acquire a late name
-before the next drain. Key deletion settles pending requests as unknown.
-Unresolved requests share one unnamed row per PID. The collector keeps
-kernel identifiers local and collects no stacks.
+(opcode 36) can supply names for already-open files. The collector waits up
+to 500 ms for provider configuration, then checks delivery at the first
+drain after two seconds. With no usable names it starts a separate rundown
+session, opens its consumer before enabling the provider, and releases the
+session on the first drain two seconds later. If startup fails it retries
+on the primary session. Live tracing continues independently. Clock caches
+give recently used entries a second chance at eviction (262,144 file keys
+and 65,536 opens). Debug logs count rundown names, cache sizes and evictions,
+request matches and misses, outstanding lookups and successful handle matches.
+
+For unresolved activity of at least 64 KiB, a background worker checks up to
+16 busy opens at most once every three seconds per session. Only one worker
+can be active per host process. It matches the issuing PID and FileObject in
+SystemExtendedHandleInformation, duplicates matching handles with zero access
+and checks the duplicates against a second snapshot to reject handle reuse.
+GetFinalPathNameByHandleW asks for the opened NT path on disk handles. The
+worker holds a weak reference to the collector. Expired or invalidated results
+are ignored. A blocked filesystem cannot block collection or shutdown.
+
+Protocol 27 adds short-lived opaque IDs for up to 16,384 pending PID and ID
+pairs per batch and a separate map of late names. The collector keeps kernel
+identifiers local and collects no stacks. It tracks missing keys (or objects
+if the key is zero) for eight seconds, retiring them on key deletion or object
+close. Each window retains provisional rows for ten seconds of refreshes,
+showing one unnamed row per process instance. A late name moves only matching
+rows into the named period total, preserving their original owner and latest
+request. Rates include each request only in the interval that observed it.
+Clear drops pending rows along with the period. Only names associated with
+observed activity reach the UI.
+
+The elevated test `names_files_opened_before_tracing` starts with its input
+and output open, then repeats with filename events disabled to exercise the
+handle fallback independently. On Windows build 26300 the first run received
+120,372 rundown names with zero evictions. Both runs identified both files.
 
 Read and Write (15 and 16) contribute requested bytes by PID and path.
 Each contributes once to the total. IRP_PAGING_IO and IRP_NOCACHE can overlap,
@@ -1435,9 +1463,38 @@ flags truncation for the UI. The worker resolves drive letters locally. The
 table matches owners against live processes in the same CPU sample, sorts
 by combined rate by default and sums only filtered rows.
 
-The shared `choice::period` control switches this table between interval rates
-and accumulated bytes. Each window keeps a separate `FileHistory` for up to
-16,384 process-instance and path pairs, including rows outside the filter.
+Protocol 28 adds physical disk transfers and trace health to file activity.
+The File activity session also enables Microsoft-Windows-Kernel-Disk for
+the same interval. This leaves the Applications disk trace independent.
+The x64 v0 read and write completions supply the disk number, transfer
+size, disk offset, filename identifier, priority bits and response time in
+performance counter ticks. Both streams use the same filename cache. Disk
+totals stay separate by device, process and path. Each row retains the last
+priority and sums response times and operation counts for weighted means.
+Drive-letter conversion retains the original NT name for display.
+
+The six continuous trace subscriptions check for an ended consumer on
+read. The host drains the old session, preserves each subscriber's batch and
+restarts collection. Lost ETW events and real-time buffers are logged as
+deltas. File activity also flags affected intervals, rolling averages and
+totals since clear. One-shot recordings keep their original boundaries.
+
+Each window keeps separate FileHistory instances for file requests and
+physical transfers. Each keeps up to 16,384 rows including filtered rows.
+New windows use the last period selected in File activity, saved as
+`file_activity_period` in `settings.txt`. Missing or invalid values default to
+the 60-second view. Activity history stays in memory for the current window.
+The optional `file_activity_group_by_path` setting defaults to off. The
+view groups matching process rows by exact nonempty path and disk after
+resolving late names and choosing the period. It keeps the original process
+instances and PID 4 activity intact. The table places sorted process rows
+under their expanded summary. Totals include only top-level rows. Export
+uses the detail rows of expanded groups unless the summary is selected.
+The 60-second view aggregates samples ending within the window, including
+quiet intervals, with a cap of 131,072 row samples per mode. The page also
+offers interval rates and accumulated totals. Selection follows the process
+instance, path and disk. Clipboard and CSV output use listed rows in visible
+column order. CSV uses UTF-8 with a BOM and quotes spreadsheet fields.
 An unresolved PID stays separate from known instances. `AppsData` emits each
 file sample so coalesced UI notifications cannot skip intervals. Clear changes
 the file generation, drops the window's history and rejoins the file trace.

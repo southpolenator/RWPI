@@ -368,33 +368,74 @@ public remote address in your browser. Viewing sockets requires no
 administrator rights or service.
 
 To see which files a process is reading or writing, open **Disk › File activity**
-with administrator rights or the matching RWPI service. Each row shows the
-read, write and total rates for one PID and path over the last refresh.
-These are requested bytes, including cached I/O, so the rates can differ
-from physical throughput on **Disks**. RWPI asks Windows for the names of
-already-open files when tracing starts. **Unknown** groups requests that
-still have no matching path for the same PID. For System, enter `pid:4` in
+with administrator rights or the matching RWPI service. Use the activity
+menu to switch between two measurements collected together on this page.
+
+- **File I/O** shows bytes requested by each process and path, including
+  reads from cache and buffered writes.
+- **Physical disk I/O** shows transfers completed by each physical disk for
+  a process and path. It includes the disk number, average response time per
+  transfer and the latest I/O priority. A cached read may cause no disk
+  transfer. Windows can write buffered data later under System (PID 4).
+
+Use the column picker for read and write operation counts, average request
+size and the original NT path. Select a row or Ctrl-click several rows.
+**Copy** copies the selection as tab-separated text. **Export** saves a
+UTF-8 CSV of the selection or all filtered rows when nothing is selected.
+Both follow the displayed columns and sort order.
+
+Turn on **Group by path** to see one row for each known path. Click a shared
+file to expand its process list. In **Physical disk I/O**, each disk gets
+its own group. Unknown paths stay separate. Search by process name or PID
+to include only matching processes in each summary. RWPI remembers the
+grouping choice across restarts.
+
+Windows can read ahead for a video player and report paging reads under
+System for the same file. The **File I/O** summary adds both requests.
+Use **Physical disk I/O** to see how much data reached the disk.
+Expanding a row leaves the totals unchanged. Exporting an expanded group
+includes its process rows. Ctrl-click a summary to select it for copy or export.
+
+RWPI asks Windows for the names of
+already-open files when tracing starts, so you can open this page while an
+application or service is already working. Collection starts when you open
+the page. RWPI retries an empty filename snapshot once. For busy files that
+remain unnamed, it also checks matching open disk file handles in the
+background without reading their contents.
+
+**Unknown** groups requests without a matching path for the same PID,
+separately for each physical disk in the disk view.
+If a name arrives shortly afterwards, **Since clear** moves those bytes to
+the matching path without counting them again in **Last refresh**. Some
+requests can remain unnamed, for example when the file has already closed
+or Windows restricts access. For System, enter `pid:4` in
 the filter. You can also filter by file name, path, application, process name,
 PID or exact thread ID (`tid:1234`). Right-click to copy a path, open a local
 file's location or properties, or go to its live application or process.
 
-**Paging I/O** can include memory-mapped files. A value here alone cannot
+In **File I/O**, **Paging I/O** can include memory-mapped files. A value here alone cannot
 identify `pagefile.sys`. **Non-cached** counts requests that bypass the file
 cache. A request can count in both columns, but **Total** counts it once.
 **Ordinary** covers requests with neither flag. Hover over a category to see
 its reads and writes. **Flushes** counts flush requests during the selected
 period, including those with no associated read or write.
 
-Hover over the file name to see the latest request's thread ID and byte
-offset. A dash means the information was unavailable, for example the offset
+Hover over a file name for the latest offset and, in File I/O, the thread ID.
+Physical disk offsets refer to positions on the disk. A dash means the information was unavailable, for example the offset
 of a flush. Use the column picker to show **Last TID**, **Last offset** and
 **Ordinary**.
 
+File activity defaults to **Last 60 seconds**. RWPI remembers your period
+selection across restarts. Each restart begins a new activity history.
 Use **Period › Since clear** to keep quiet files in the table. It shows
 total bytes observed since you first opened the page or last clicked **Clear**.
-**Last refresh** shows rates. Both modes collect while this page is open,
+**Last refresh** shows interval rates. **Last 60 seconds** shows average
+rates over recent samples, including quiet intervals. It uses the time
+observed so far when less than a minute is available. A warning indicates
+lost events or an interrupted trace. RWPI attempts to restart interrupted
+monitoring automatically. Both activity modes collect while this page is open,
 including rows hidden by filters. Leaving the page pauses collection and
-keeps the totals in this window. **Clear** resets file activity independently
+keeps the totals in this window. **Clear** resets both activity modes independently
 of Applications. Closing the window discards the list. A warning appears if
 the table reaches its limit of 16,384 rows and leaves out new entries.
 

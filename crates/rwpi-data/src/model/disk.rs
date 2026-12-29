@@ -259,6 +259,13 @@ pub struct FileStats {
     pub non_cached: DiskBytes,
     pub ordinary: DiskBytes,
     pub flushes: u64,
+    /// Only completed disk transfers have a physical device and response time.
+    pub disk: Option<u32>,
+    pub priority: Option<u8>,
+    pub reads: u64,
+    pub writes: u64,
+    pub response_ns: u64,
+    pub timed: u64,
     /// Latest request in event time, even if a name was resolved out of order.
     pub last: Option<FileRequest>,
 }
@@ -272,23 +279,49 @@ pub struct FileRequest {
 }
 
 impl FileStats {
+    pub fn response_seconds(&self) -> Option<f64> {
+        (self.timed > 0).then(|| self.response_ns as f64 / self.timed as f64 / 1e9)
+    }
+
+    pub fn average_size(&self) -> Option<u64> {
+        self.bytes.total().checked_div(self.reads + self.writes)
+    }
+
     pub fn add(&mut self, other: Self) {
         self.bytes.add(other.bytes);
         self.paging.add(other.paging);
         self.non_cached.add(other.non_cached);
         self.ordinary.add(other.ordinary);
         self.flushes += other.flushes;
+        self.disk = other.disk;
+        self.reads += other.reads;
+        self.writes += other.writes;
+        self.response_ns = self.response_ns.saturating_add(other.response_ns);
+        self.timed += other.timed;
         if other.last.map(|r| r.stamp) >= self.last.map(|r| r.stamp) {
             self.last = other.last;
+            self.priority = other.priority;
         }
     }
 }
 
-/// File I/O requests by issuing PID and path. An empty path collects the
-/// requests for which Windows hasn't reported a name.
+/// File I/O by issuing PID and path. Empty paths are final unknowns.
+/// Pending requests are also displayed as unknown until they acquire a name.
 #[derive(Debug, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct FileIo {
     pub processes: HashMap<u32, HashMap<String, FileStats>>,
+    /// Unresolved requests, separate from processes until named or expired.
+    /// The second key is an opaque, short-lived ID assigned by the collector.
+    pub pending: HashMap<(u32, u64, Option<u32>), FileStats>,
+    pub physical: HashMap<(u32, u32), HashMap<String, FileStats>>,
+    /// Drive path to original NT name, populated by the interactive worker.
+    pub originals: HashMap<String, String>,
+    pub lost_events: u64,
+    pub lost_buffers: u64,
+    pub interrupted: bool,
+    pub disk_unavailable: bool,
+    physical_rows: usize,
+    pub resolved: HashMap<u64, String>,
     pub truncated: bool,
     rows: usize,
 }
@@ -297,7 +330,47 @@ impl FileIo {
     // A client may stop draining while other subscribers keep the trace alive.
     pub const MAX_ROWS: usize = 16_384;
 
+    pub fn incomplete(&self) -> bool {
+        self.interrupted || self.lost_events != 0 || self.lost_buffers != 0
+    }
+
+    pub fn named(&self) -> impl Iterator<Item = (u32, &String, FileStats)> {
+        self.processes
+            .iter()
+            .map(|(&pid, paths)| (pid, paths))
+            .chain(self.physical.iter().map(|(&(pid, _), paths)| (pid, paths)))
+            .flat_map(|(pid, paths)| paths.iter().map(move |(path, &stats)| (pid, path, stats)))
+    }
+
+    pub(crate) fn defer(&mut self, pid: u32, id: u64, stats: FileStats) {
+        if let Some(total) = self.pending.get_mut(&(pid, id, stats.disk)) {
+            total.add(stats);
+        } else if self.pending.len() < Self::MAX_ROWS {
+            self.pending.insert((pid, id, stats.disk), stats);
+        } else {
+            self.record(pid, "", stats);
+        }
+    }
+
     pub(crate) fn record(&mut self, pid: u32, path: &str, stats: FileStats) {
+        if let Some(disk) = stats.disk {
+            if let Some(total) = self
+                .physical
+                .get_mut(&(pid, disk))
+                .and_then(|p| p.get_mut(path))
+            {
+                total.add(stats);
+            } else if self.physical_rows < Self::MAX_ROWS {
+                self.physical
+                    .entry((pid, disk))
+                    .or_default()
+                    .insert(path.to_owned(), stats);
+                self.physical_rows += 1;
+            } else {
+                self.truncated = true;
+            }
+            return;
+        }
         if let Some(total) = self
             .processes
             .get_mut(&pid)

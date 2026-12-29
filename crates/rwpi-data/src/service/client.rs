@@ -267,7 +267,7 @@ impl Privileged for ServiceClient {
 
     fn file_io(&mut self) -> anyhow::Result<crate::model::disk::FileIo> {
         match self.call(Call::FileIo)? {
-            Answer::Files(files) => Ok(files),
+            Answer::Files(files) => Ok(*files),
             other => Err(mismatch(other)),
         }
     }

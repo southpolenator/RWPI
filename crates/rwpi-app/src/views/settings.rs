@@ -1869,8 +1869,7 @@ mod tests {
         assert_eq!(matches("").len(), tr::Language::choices().count());
     }
 
-    /// Every setting differs from its default, but the detail panel's width,
-    /// which the dialog does not show.
+    /// Only settings shown in the dialog differ from their defaults.
     fn changed() -> Settings {
         Settings {
             uncertainty_marks: Some(Noticeable {
@@ -1888,6 +1887,8 @@ mod tests {
             cpu_update: UpdateSpeed::Low,
             network_update: UpdateSpeed::High,
             disk_update: UpdateSpeed::Low,
+            file_period: crate::settings::FilePeriod::Minute,
+            file_group_by_path: Switch::Off,
             gpu_update: UpdateSpeed::Low,
             npu_update: UpdateSpeed::High,
             bluetooth_update: UpdateSpeed::Low,

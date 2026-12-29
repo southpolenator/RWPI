@@ -6,6 +6,8 @@
 //! drivers' load addresses, which Windows reports only to administrators.
 
 #[cfg(windows)]
+pub(crate) use imp::query as query_system;
+#[cfg(windows)]
 pub use imp::KernelCollector;
 
 /// Nothing to read without Windows.
@@ -307,7 +309,7 @@ mod imp {
 
     /// Calls `NtQuerySystemInformation(class)` with a buffer grown until the
     /// answer fits.
-    fn query(class: SYSTEM_INFORMATION_CLASS) -> anyhow::Result<Vec<u64>> {
+    pub(crate) fn query(class: SYSTEM_INFORMATION_CLASS) -> anyhow::Result<Vec<u64>> {
         let mut buf: Vec<u64> = vec![0; 32 * 1024];
         loop {
             let bytes = u32::try_from(buf.len() * 8).context("buffer too large")?;

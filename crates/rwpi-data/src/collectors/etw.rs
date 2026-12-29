@@ -267,6 +267,7 @@ mod imp {
         /// after the consumer thread has ended.
         context: *const C,
         thread: Option<JoinHandle<()>>,
+        lost: [AtomicU32; 2],
     }
 
     // SAFETY: `context` is the raw form of an `Arc<C>` the consumer thread already
@@ -407,8 +408,10 @@ mod imp {
                 return;
             }
             let name = p.name();
-            let Some(("Processes" | "Network" | "Disk" | "Files" | "Energy" | "Gpu", owner)) =
-                session_owner(&name)
+            let Some((
+                "Processes" | "Network" | "Disk" | "Files" | "Rundown" | "Energy" | "Gpu",
+                owner,
+            )) = session_owner(&name)
             else {
                 return;
             };
@@ -554,6 +557,7 @@ mod imp {
                     consumer,
                     context,
                     thread: Some(thread),
+                    lost: Default::default(),
                 })
             })();
             if started.is_err() {
@@ -585,17 +589,53 @@ mod imp {
 
         /// Hands everything buffered to the consumer now, instead of within a
         /// second.
-        fn flush(&self) {
-            let status = control(self.session, &self.name, EVENT_TRACE_CONTROL_FLUSH);
+        fn flush(&self) -> [u32; 2] {
+            if self.stopped() {
+                return [0, 0];
+            }
+            let mut properties = Properties::new();
+            // SAFETY: this session owns the live handle and terminated name.
+            // The writable properties block includes room for both names.
+            let status = unsafe {
+                ControlTraceW(
+                    self.session,
+                    PCWSTR(self.name.as_ptr()),
+                    &mut properties.header,
+                    EVENT_TRACE_CONTROL_FLUSH,
+                )
+            };
             if status != ERROR_SUCCESS {
                 tracing::debug!("flushing a trace session failed: {status:?}");
+                return [0, 0];
             }
+            let counts = [
+                properties.header.EventsLost,
+                properties.header.RealTimeBuffersLost,
+            ];
+            let delta = std::array::from_fn(|i| {
+                counts[i].wrapping_sub(self.lost[i].swap(counts[i], Ordering::Relaxed))
+            });
+            if delta != [0, 0] {
+                tracing::warn!(events=delta[0], buffers=delta[1], session=%String::from_utf16_lossy(&self.name[..self.name.len()-1]), "ETW data lost");
+            }
+            delta
+        }
+
+        fn stopped(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
         }
     }
 
     impl<C: Consumer> Drop for Session<C> {
         fn drop(&mut self) {
-            let _ = control(self.session, &self.name, EVENT_TRACE_CONTROL_STOP);
+            // After an external stop the handle is invalid. Use the unique
+            // session name in case the consumer stopped before the logger.
+            let handle = if self.stopped() {
+                CONTROLTRACE_HANDLE::default()
+            } else {
+                self.session
+            };
+            let _ = control(handle, &self.name, EVENT_TRACE_CONTROL_STOP);
             // SAFETY: the handle came from OpenTraceW and is closed only here;
             // closing it ends ProcessTrace if stopping the session did not.
             let _ = unsafe { CloseTrace(self.trace) };
@@ -645,6 +685,10 @@ mod imp {
     }
 
     impl ProcessEvents {
+        pub(crate) fn stopped(&self) -> bool {
+            self.session.stopped()
+        }
+
         /// Starts a session and its consumer thread. Fails without administrator
         /// rights.
         pub(crate) fn start() -> anyhow::Result<Self> {
@@ -760,6 +804,10 @@ mod imp {
     }
 
     impl NetworkEvents {
+        pub(crate) fn stopped(&self) -> bool {
+            self.session.stopped()
+        }
+
         /// Starts a session and its consumer thread. Fails without administrator
         /// rights.
         pub(crate) fn start() -> anyhow::Result<Self> {
@@ -844,6 +892,10 @@ mod imp {
     }
 
     impl DiskEvents {
+        pub(crate) fn stopped(&self) -> bool {
+            self.session.stopped()
+        }
+
         /// Starts a session and its consumer thread. Fails without administrator
         /// rights.
         pub(crate) fn start() -> anyhow::Result<Self> {
@@ -996,6 +1048,10 @@ mod imp {
     }
 
     impl EnergyEvents {
+        pub(crate) fn stopped(&self) -> bool {
+            self.session.stopped()
+        }
+
         /// Starts a session and its consumer thread. Fails without administrator
         /// rights.
         pub(crate) fn start() -> anyhow::Result<Self> {

@@ -1,15 +1,21 @@
 //! Disk › File activity. Keep a local period across refreshes, including quiet files.
 
+mod export;
+mod group;
+mod recent;
+
+use group::{Branch, PathKey};
+
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, App, Context, Div, Entity, EventEmitter, Pixels, Window,
 };
 use gpui_component::{
-    button::Button,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     menu::PopupMenuItem,
     table::TableState,
@@ -22,7 +28,7 @@ use rwpi_data::{
     },
     model::{
         app_cpu::AppsCpu,
-        disk::{format_rate, DiskBytes, FileIo, FileStats},
+        disk::{format_rate, format_response, DiskBytes, FileIo, FileStats},
         memory::format_bytes,
         process_map::ProcessId,
     },
@@ -32,7 +38,7 @@ use super::applications::{copy_path_item, file_item, Selection};
 use crate::{
     assets,
     components::{
-        choice::{self, Period},
+        choice,
         table::{self, ListColumn, ListTable},
         tooltip,
         widgets::Figure,
@@ -43,12 +49,18 @@ use crate::{
         worker::Demand,
         AppsData, DataProvider, Schedule,
     },
-    settings::Settings,
+    settings::{Choice, FilePeriod as Period, Settings, Switch},
     theme,
 };
 
 pub struct OpenOwner(pub Selection);
 impl EventEmitter<OpenOwner> for FilesView {}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum RowKey {
+    Process(u32, Option<u64>, PathKey),
+    Path(PathKey),
+}
 
 struct Owner {
     id: ProcessId,
@@ -59,15 +71,37 @@ struct Owner {
 
 #[derive(Clone)]
 struct Row {
+    branch: Branch,
     pid: u32,
     owner: Option<Arc<Owner>>,
     path: Arc<str>,
+    original: Option<Arc<str>>,
     stats: FileStats,
+    pending: Option<u64>,
     /// None for the accumulated byte counts.
     span: Option<Duration>,
 }
 
 impl Row {
+    fn identity(&self) -> RowKey {
+        if self.summary().is_some() {
+            return RowKey::Path(self.path_key());
+        }
+        RowKey::Process(
+            self.pid,
+            self.owner.as_ref().map(|o| o.id.create_time),
+            self.path_key(),
+        )
+    }
+
+    fn resolve(&mut self, io: &FileIo) {
+        if let Some(path) = self.pending.and_then(|id| io.resolved.get(&id)) {
+            self.original = io.originals.get(path).map(|s| Arc::from(s.as_str()));
+            self.path = path.as_str().into();
+            self.pending = None;
+        }
+    }
+
     fn file(&self) -> &str {
         self.path
             .rsplit(['\\', '/'])
@@ -77,6 +111,9 @@ impl Row {
     }
 
     fn process(&self) -> &str {
+        if let Some(summary) = self.summary() {
+            return &summary.names;
+        }
         self.owner.as_ref().map_or("–", |o| &o.process)
     }
 
@@ -105,17 +142,29 @@ impl Row {
         query.is_empty()
             || self.pid.to_string().contains(query)
             || self.path.to_lowercase().contains(query)
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase().contains(query))
             || self.process().to_lowercase().contains(query)
             || self.application().to_lowercase().contains(query)
     }
 }
 
 fn rows(io: &FileIo, span: Duration, cpu: &AppsCpu) -> Vec<Row> {
+    let pending_pids: HashSet<_> = io
+        .pending
+        .keys()
+        .map(|&(pid, _, _)| pid)
+        .chain(io.physical.keys().map(|&(pid, _)| pid))
+        .collect();
     let mut owners = HashMap::new();
     for app in &cpu.apps {
         for &index in &app.processes {
             let process = &cpu.processes[index];
-            if process.exit.is_none() && process.pid != 0 && io.processes.contains_key(&process.pid)
+            if process.exit.is_none()
+                && process.pid != 0
+                && (io.processes.contains_key(&process.pid) || pending_pids.contains(&process.pid))
             {
                 owners.insert(
                     process.pid,
@@ -133,47 +182,133 @@ fn rows(io: &FileIo, span: Duration, cpu: &AppsCpu) -> Vec<Row> {
         }
     }
     let mut rows = Vec::new();
-    for (&pid, files) in &io.processes {
-        for (path, &stats) in files {
-            rows.push(Row {
-                pid,
-                owner: owners.get(&pid).cloned(),
-                path: Arc::from(path.as_str()),
-                stats,
-                span: Some(span),
-            });
-        }
+    for (pid, path, stats) in io.named() {
+        rows.push(Row {
+            branch: Branch::Single,
+            pid,
+            pending: None,
+            owner: owners.get(&pid).cloned(),
+            path: Arc::from(path.as_str()),
+            original: io.originals.get(path).map(|s| Arc::from(s.as_str())),
+            stats,
+            span: Some(span),
+        });
+    }
+    for (&(pid, id, _), &stats) in &io.pending {
+        rows.push(Row {
+            branch: Branch::Single,
+            pid,
+            pending: Some(id),
+            owner: owners.get(&pid).cloned(),
+            path: "".into(),
+            original: None,
+            stats,
+            span: Some(span),
+        });
     }
     rows
 }
 
 #[derive(Default)]
 struct FileHistory {
+    pending: Vec<(Instant, Row)>,
     last: Arc<Vec<Row>>,
     last_truncated: bool,
     accumulated: Arc<Vec<Row>>,
     // Keep different process instances separate when Windows reuses a PID.
-    indices: HashMap<(u32, Option<u64>, Arc<str>), usize>,
+    indices: HashMap<RowKey, usize>,
+    recent: recent::Recent,
+    incomplete: bool,
+    last_incomplete: bool,
     truncated: bool,
 }
 
 impl FileHistory {
-    fn record(&mut self, latest: Vec<Row>, truncated: bool) {
+    #[cfg(test)]
+    fn record(&mut self, latest: Vec<Row>, truncated: bool, answers: &HashMap<u64, String>) {
+        let mut io = FileIo::default();
+        io.truncated = truncated;
+        io.resolved = answers.clone();
+        self.sample(latest, &io, Duration::from_secs(1));
+    }
+
+    fn sample(&mut self, mut latest: Vec<Row>, io: &FileIo, span: Duration) {
+        let truncated = io.truncated;
+        self.last_incomplete = io.incomplete();
+        self.incomplete |= self.last_incomplete;
+        self.recent.push(Instant::now(), span, &latest, io);
         self.truncated |= truncated;
         self.last_truncated = truncated;
+        let now = Instant::now();
+        // Reclassify only the original rows, keeping their process instance
+        // and request timestamp. They never enter a later interval's rates.
+        for (when, mut row) in std::mem::take(&mut self.pending) {
+            row.resolve(io);
+            if row.pending.is_some() && now.duration_since(when) < Duration::from_secs(10) {
+                self.pending.push((when, row));
+                continue;
+            }
+            self.accumulate(&row);
+        }
+
+        let mut unknown = HashMap::new();
         for row in &latest {
-            let key = (
-                row.pid,
-                row.owner.as_ref().map(|o| o.id.create_time),
-                row.path.clone(),
-            );
-            if let Some(&index) = self.indices.get(&key) {
-                Arc::make_mut(&mut self.accumulated)[index]
-                    .stats
-                    .add(row.stats);
-            } else if self.accumulated.len() < FileIo::MAX_ROWS {
-                self.indices.insert(key, self.accumulated.len());
-                Arc::make_mut(&mut self.accumulated).push(Row {
+            if row.pending.is_some() && self.pending.len() < FileIo::MAX_ROWS {
+                self.pending.push((now, row.clone()));
+            } else {
+                self.accumulate(row);
+            }
+            if row.path.is_empty() {
+                unknown
+                    .entry((row.pid, row.stats.disk))
+                    .and_modify(|total: &mut Row| total.stats.add(row.stats))
+                    .or_insert_with(|| row.clone());
+            }
+        }
+        latest.retain(|row| !row.path.is_empty());
+        latest.extend(unknown.into_values());
+        self.last_truncated |= latest.len() > FileIo::MAX_ROWS;
+        latest.truncate(FileIo::MAX_ROWS);
+        self.last = Arc::new(latest);
+    }
+
+    fn accumulate(&mut self, row: &Row) {
+        let key = row.identity();
+        if let Some(&index) = self.indices.get(&key) {
+            Arc::make_mut(&mut self.accumulated)[index]
+                .stats
+                .add(row.stats);
+        } else if self.accumulated.len() < FileIo::MAX_ROWS {
+            self.indices.insert(key, self.accumulated.len());
+            Arc::make_mut(&mut self.accumulated).push(Row {
+                span: None,
+                pending: None,
+                ..row.clone()
+            });
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn list(&mut self, period: Period) -> Arc<Vec<Row>> {
+        if period == Period::Minute {
+            return self.recent.list();
+        }
+        if period == Period::LastRefresh {
+            return self.last.clone();
+        }
+        if self.pending.is_empty() {
+            return self.accumulated.clone();
+        }
+        let mut result = self.accumulated.as_ref().clone();
+        let mut unknown = HashMap::new();
+        for (_, row) in &self.pending {
+            let key = row.identity();
+            if let Some(&index) = self.indices.get(&key).or_else(|| unknown.get(&key)) {
+                result[index].stats.add(row.stats);
+            } else if result.len() < FileIo::MAX_ROWS {
+                unknown.insert(key, result.len());
+                result.push(Row {
                     span: None,
                     ..row.clone()
                 });
@@ -181,14 +316,7 @@ impl FileHistory {
                 self.truncated = true;
             }
         }
-        self.last = Arc::new(latest);
-    }
-
-    fn list(&self, period: Period) -> Arc<Vec<Row>> {
-        match period {
-            Period::LastRefresh => self.last.clone(),
-            Period::SinceClear => self.accumulated.clone(),
-        }
+        Arc::new(result)
     }
 }
 
@@ -208,25 +336,45 @@ enum Col {
     Offset,
     Path,
     Application,
+    Disk,
+    Priority,
+    Response,
+    Reads,
+    Writes,
+    Size,
+    Original,
 }
 
-fn columns() -> Vec<Col> {
-    vec![
+fn columns(physical: bool) -> Vec<Col> {
+    let mut cols = vec![
         Col::File,
         Col::Process,
         Col::Pid,
         Col::Read,
         Col::Write,
         Col::Total,
-        Col::Paging,
-        Col::NonCached,
-        Col::Ordinary,
-        Col::Flushes,
-        Col::Tid,
+    ];
+    if physical {
+        cols.extend([Col::Response, Col::Priority, Col::Disk]);
+    } else {
+        cols.extend([
+            Col::Paging,
+            Col::NonCached,
+            Col::Ordinary,
+            Col::Flushes,
+            Col::Tid,
+        ]);
+    }
+    cols.extend([
+        Col::Reads,
+        Col::Writes,
+        Col::Size,
         Col::Offset,
         Col::Path,
+        Col::Original,
         Col::Application,
-    ]
+    ]);
+    cols
 }
 
 fn amount(bytes: u64, span: Option<Duration>) -> String {
@@ -242,8 +390,27 @@ fn amount(bytes: u64, span: Option<Duration>) -> String {
 impl ListColumn for Col {
     type Row = Row;
 
+    fn arrange_rows(all: &[Row], sorted: &mut Vec<usize>) {
+        group::arrange(all, sorted);
+    }
+
+    fn leading_width(self) -> f32 {
+        if self == Self::File {
+            22.
+        } else {
+            0.
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
+            Self::Disk => tr::disk(),
+            Self::Priority => tr::io_priority(),
+            Self::Response => tr::average_response_time(),
+            Self::Original => tr::nt_path(),
+            Self::Reads => tr::read_operations(),
+            Self::Writes => tr::write_operations(),
+            Self::Size => tr::mean_request(),
             Self::File => tr::file(),
             Self::Process => tr::process(),
             Self::Pid => "PID",
@@ -274,7 +441,9 @@ impl ListColumn for Col {
     fn width(self) -> f32 {
         match self {
             Self::File => 200.,
-            Self::Path => 340.,
+            Self::Path | Self::Original => 340.,
+            Self::Disk => 72.,
+            Self::Size | Self::Response | Self::Priority => 148.,
             Self::Process | Self::Application => 150.,
             Self::Pid => 72.,
             Self::Tid => 90.,
@@ -287,7 +456,12 @@ impl ListColumn for Col {
     fn right(self) -> bool {
         !matches!(
             self,
-            Self::File | Self::Process | Self::Application | Self::Path
+            Self::File
+                | Self::Process
+                | Self::Application
+                | Self::Path
+                | Self::Original
+                | Self::Priority
         )
     }
 
@@ -301,9 +475,32 @@ impl ListColumn for Col {
 
     fn text(self, row: &Row) -> String {
         match self {
+            Self::Disk => row.stats.disk.map_or_else(|| "–".into(), |n| n.to_string()),
+            Self::Original => row.original.as_deref().unwrap_or(&row.path).into(),
+            Self::Reads => row.stats.reads.to_string(),
+            Self::Writes => row.stats.writes.to_string(),
+            Self::Size => row
+                .stats
+                .average_size()
+                .map_or_else(|| "–".into(), format_bytes),
+            Self::Response => row
+                .stats
+                .response_seconds()
+                .map_or_else(|| "–".into(), format_response),
+            Self::Priority => match row.stats.priority {
+                Some(0) => tr::io_very_low(),
+                Some(1) => tr::io_low(),
+                Some(2) => tr::io_normal(),
+                Some(3) => tr::io_high(),
+                Some(4) => tr::io_critical(),
+                _ => "–",
+            }
+            .into(),
             Self::File => row.file().into(),
             Self::Process => row.process().into(),
-            Self::Pid => row.pid.to_string(),
+            Self::Pid => row
+                .summary()
+                .map_or_else(|| row.pid.to_string(), |s| s.pids.clone()),
             Self::Application => row.application().into(),
             Self::Path => row.path.to_string(),
             Self::Read => amount(row.stats.bytes.read, row.span),
@@ -323,6 +520,17 @@ impl ListColumn for Col {
     fn compare(self, a: &Row, b: &Row) -> Ordering {
         let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
         match self {
+            Self::Disk => a.stats.disk.cmp(&b.stats.disk),
+            Self::Original => text(&self.text(a), &self.text(b)),
+            Self::Priority => a.stats.priority.cmp(&b.stats.priority),
+            Self::Reads => a.stats.reads.cmp(&b.stats.reads),
+            Self::Writes => a.stats.writes.cmp(&b.stats.writes),
+            Self::Response => a
+                .stats
+                .response_seconds()
+                .partial_cmp(&b.stats.response_seconds())
+                .unwrap_or(Ordering::Equal),
+            Self::Size => a.stats.average_size().cmp(&b.stats.average_size()),
             Self::File => text(a.file(), b.file()),
             Self::Process => text(a.process(), b.process()),
             Self::Pid => a.pid.cmp(&b.pid),
@@ -339,6 +547,7 @@ impl ListColumn for Col {
             Self::Offset => a.offset().cmp(&b.offset()),
         }
         .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| a.stats.disk.cmp(&b.stats.disk))
         .then_with(|| a.pid.cmp(&b.pid))
     }
 
@@ -354,6 +563,18 @@ impl ListColumn for Col {
             )
         };
         let tip = match self {
+            Self::File if row.stats.disk.is_some() => format!(
+                "{}\n{} · {}\n{} · {}",
+                if row.path.is_empty() {
+                    tr::unknown()
+                } else {
+                    &row.path
+                },
+                tr::disk(),
+                Self::Disk.text(row),
+                tr::file_last_offset(),
+                Self::Offset.text(row)
+            ),
             Self::File => format!(
                 "{}\n{} · {}\n{} · {}",
                 if row.path.is_empty() {
@@ -371,6 +592,27 @@ impl ListColumn for Col {
             Self::Ordinary => breakdown(row.stats.ordinary),
             _ => text.clone(),
         };
+        if self == Self::File && (row.is_child() || row.summary().is_some()) {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .id(("file-cell", id))
+                .when_some(row.summary(), |d, summary| {
+                    let icon = if summary.expanded {
+                        assets::CHEVRON_DOWN_ICON
+                    } else {
+                        assets::CHEVRON_RIGHT_ICON
+                    };
+                    d.pl_2().child(Icon::empty().path(icon).small())
+                })
+                .when(row.is_child(), |d| {
+                    d.pl(px(32.)).text_color(rgb(theme::text_muted()))
+                })
+                .child(table::cell(text, false))
+                .tooltip(tooltip::text(tip))
+                .into_any_element();
+        }
         table::cell(text, self.right())
             .id(("file-cell", id))
             .tooltip(tooltip::text(tip))
@@ -381,34 +623,61 @@ impl ListColumn for Col {
 fn totals(list: &ListTable<Col>) -> Vec<Figure<Col>> {
     let mut sum = FileStats::default();
     let mut count = 0;
-    for row in list.listed() {
+    for row in list.listed().filter(|row| !row.is_child()) {
         sum.add(row.stats);
         count += 1;
     }
     let span = list.all().first().and_then(|r| r.span);
-    vec![
+    let paths = list.all().iter().filter(|r| !r.is_child()).count();
+    let mut figures = vec![
         Figure::new(Col::File, tr::file(), count.to_string())
-            .of((count != list.all().len()).then(|| tr::of_all(list.all().len()))),
+            .of((count != paths).then(|| tr::of_all(paths))),
         Figure::new(Col::Read, tr::read(), amount(sum.bytes.read, span)),
         Figure::new(Col::Write, tr::write(), amount(sum.bytes.written, span)),
         Figure::new(Col::Total, tr::total(), amount(sum.bytes.total(), span)),
+    ];
+    if list
+        .columns()
+        .iter()
+        .any(|c| matches!(c, Col::Response | Col::Priority | Col::Disk))
+        || sum.disk.is_some()
+    {
+        figures.push(Figure::new(
+            Col::Response,
+            tr::average_response_time(),
+            sum.response_seconds()
+                .map_or_else(|| "–".into(), format_response),
+        ));
+    } else {
+        figures.extend([
+            Figure::new(
+                Col::Paging,
+                tr::file_paging(),
+                amount(sum.paging.total(), span),
+            ),
+            Figure::new(
+                Col::NonCached,
+                tr::file_non_cached(),
+                amount(sum.non_cached.total(), span),
+            ),
+            Figure::new(
+                Col::Ordinary,
+                tr::file_ordinary(),
+                amount(sum.ordinary.total(), span),
+            ),
+            Figure::new(Col::Flushes, tr::file_flushes(), sum.flushes.to_string()),
+        ]);
+    }
+    figures.extend([
+        Figure::new(Col::Reads, tr::read_operations(), sum.reads.to_string()),
+        Figure::new(Col::Writes, tr::write_operations(), sum.writes.to_string()),
         Figure::new(
-            Col::Paging,
-            tr::file_paging(),
-            amount(sum.paging.total(), span),
+            Col::Size,
+            tr::mean_request(),
+            sum.average_size().map_or_else(|| "–".into(), format_bytes),
         ),
-        Figure::new(
-            Col::NonCached,
-            tr::file_non_cached(),
-            amount(sum.non_cached.total(), span),
-        ),
-        Figure::new(
-            Col::Ordinary,
-            tr::file_ordinary(),
-            amount(sum.ordinary.total(), span),
-        ),
-        Figure::new(Col::Flushes, tr::file_flushes(), sum.flushes.to_string()),
-    ]
+    ]);
+    figures
 }
 
 enum Status {
@@ -423,7 +692,14 @@ pub struct FilesView {
     demand: Option<Demand>,
     generation: u64,
     period: Period,
+    grouped: bool,
+    expanded: HashSet<PathKey>,
     history: FileHistory,
+    physical_history: FileHistory,
+    physical: bool,
+    disk_unavailable: bool,
+    selected: HashSet<RowKey>,
+    export_error: Option<String>,
     status: Status,
     updated_at: Option<ClockTime>,
     picker: table::Picker<Self>,
@@ -440,11 +716,56 @@ impl FilesView {
             Some((Col::Path, 240.)),
             tr::no_matching_files,
         );
-        list.set_rows(Arc::default(), columns());
-        for col in [Col::Ordinary, Col::Tid, Col::Offset, Col::Application] {
+        list.set_rows(Arc::default(), columns(false));
+        for col in [
+            Col::Ordinary,
+            Col::Tid,
+            Col::Offset,
+            Col::Application,
+            Col::Original,
+            Col::Reads,
+            Col::Writes,
+            Col::Size,
+        ] {
             list.show_column(col, false);
         }
         let view = cx.weak_entity();
+        let selection = view.clone();
+        list.decorate_rows(move |element, row, cx| {
+            let key = row.identity();
+            let selected = selection
+                .upgrade()
+                .is_some_and(|v| v.read(cx).selected.contains(&key));
+            let view = selection.clone();
+            element
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(theme::selected())))
+                .on_click(move |event, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let toggle = event.modifiers().control;
+                        if let RowKey::Path(path) = &key {
+                            if !toggle {
+                                if !this.expanded.remove(path) {
+                                    this.expanded.insert(path.clone());
+                                }
+                                this.show_rows(cx);
+                                return;
+                            }
+                        }
+                        let was_selected = this.selected.contains(&key);
+                        if !toggle {
+                            this.selected.clear();
+                        }
+                        if was_selected {
+                            this.selected.remove(&key);
+                        } else {
+                            this.selected.insert(key.clone());
+                        }
+                        this.table.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    });
+                })
+        });
         let apps = data.clone();
         list.row_menu(move |mut menu, row, cx| {
             if let Some(owner) = row.owner.as_ref().filter(|o| {
@@ -466,7 +787,15 @@ impl FilesView {
                 menu = menu.separator();
             }
             let path = (!row.path.is_empty()).then_some(row.path.as_ref());
-            menu.item(copy_path_item(path))
+            for (label, csv) in [(tr::copy(), false), (tr::export_rows(), true)] {
+                let view = view.clone();
+                let clicked = row.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.output(Some(&clicked), csv, cx));
+                }));
+            }
+            menu.separator()
+                .item(copy_path_item(path))
                 .item(file_item(FileAction::OpenLocation, path))
                 .item(file_item(FileAction::Properties, path))
         });
@@ -475,12 +804,16 @@ impl FilesView {
         cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let query = input.read(cx).value().trim().to_lowercase();
+                this.selected.clear();
                 this.table.update(cx, |table, cx| {
                     table
                         .delegate_mut()
-                        .set_filter(move |row| row.matches(&query));
+                        .set_filter(move |row| row.summary().is_some() || row.matches(&query));
                     cx.notify();
                 });
+                if this.grouped {
+                    this.show_rows(cx);
+                }
                 cx.notify();
             }
         })
@@ -499,8 +832,15 @@ impl FilesView {
             data,
             demand: None,
             generation: 0,
-            period: Period::LastRefresh,
+            period: cx.global::<Settings>().file_period,
+            grouped: cx.global::<Settings>().file_group_by_path.is_on(),
+            expanded: HashSet::new(),
             history: FileHistory::default(),
+            physical_history: FileHistory::default(),
+            physical: false,
+            disk_unavailable: false,
+            selected: HashSet::new(),
+            export_error: None,
             status: Status::Loading,
             updated_at: None,
             picker: table::Picker::new(window, cx, |view| &mut view.picker),
@@ -547,12 +887,18 @@ impl FilesView {
         self.updated_at = Some(power::local_time());
         self.status = match &sample.activity {
             FileActivity::Sample(io, span) => {
-                self.history
-                    .record(rows(io, *span, &sample.cpu), io.truncated);
+                self.disk_unavailable = io.disk_unavailable;
+                let (physical, logical) = rows(io, *span, &sample.cpu)
+                    .into_iter()
+                    .partition(|r| r.stats.disk.is_some());
+                self.history.sample(logical, io, *span);
+                self.physical_history.sample(physical, io, *span);
                 Status::Ready
             }
             FileActivity::NeedsAdmin => {
                 self.history = FileHistory::default();
+                self.physical_history = FileHistory::default();
+                self.selected.clear();
                 Status::NeedsAdmin
             }
             FileActivity::Unavailable => Status::Unavailable,
@@ -561,22 +907,67 @@ impl FilesView {
     }
 
     fn show_rows(&mut self, cx: &mut Context<Self>) {
-        let all = self.history.list(self.period);
+        let history = if self.physical {
+            &mut self.physical_history
+        } else {
+            &mut self.history
+        };
+        let mut all = history.list(self.period);
+        if self.grouped {
+            let query = self.input.read(cx).value().trim().to_lowercase();
+            all = group::rows(&all, &query, &self.expanded);
+        }
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().set_rows(all, columns());
+            if table.delegate_mut().set_rows(all, columns(self.physical)) {
+                table.refresh(cx);
+            }
+            if !self.selected.is_empty() {
+                let visible: HashSet<_> = table.delegate().listed().map(Row::identity).collect();
+                self.selected.retain(|id| visible.contains(id));
+            }
             cx.notify();
         });
         cx.notify();
     }
 
+    fn set_physical(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.physical = value;
+        self.selected.clear();
+        self.show_rows(cx);
+    }
+
+    fn save_option(cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+        cx.update_global::<Settings, _>(|settings, _| {
+            change(settings);
+            if let Err(e) = settings.save() {
+                tracing::warn!("cannot save settings: {e:#}");
+            }
+        });
+    }
+
     fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
+        if cx.global::<Settings>().file_period != period {
+            Self::save_option(cx, |s| s.file_period = period);
+        }
         self.period = period;
+        self.show_rows(cx);
+    }
+
+    fn set_grouped(&mut self, grouped: bool, cx: &mut Context<Self>) {
+        self.grouped = grouped;
+        self.selected.clear();
+        Self::save_option(cx, |s| {
+            s.file_group_by_path = if grouped { Switch::On } else { Switch::Off };
+        });
         self.show_rows(cx);
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation = self.data.read(cx).clear_files();
+        self.expanded.clear();
         self.history = FileHistory::default();
+        self.physical_history = FileHistory::default();
+        self.selected.clear();
         self.updated_at = None;
         self.show_rows(cx);
         if let Some(demand) = &self.demand {
@@ -624,7 +1015,12 @@ impl crate::views::MinSize for FilesView {
 impl Render for FilesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = div().size_full().flex().flex_col();
-        let truncated = match self.status {
+        let history = if self.physical {
+            &self.physical_history
+        } else {
+            &self.history
+        };
+        let (truncated, incomplete) = match self.status {
             Status::Loading => return frame.child(table::empty(tr::updating())),
             Status::NeedsAdmin => {
                 return frame.child(table::empty(tr::file_activity_access()).px_4())
@@ -633,8 +1029,9 @@ impl Render for FilesView {
                 return frame.child(table::empty(tr::update_failed(tr::file_activity())))
             }
             Status::Ready => match self.period {
-                Period::LastRefresh => self.history.last_truncated,
-                Period::SinceClear => self.history.truncated,
+                Period::LastRefresh => (history.last_truncated, history.last_incomplete),
+                Period::Minute => (history.recent.truncated, history.recent.incomplete),
+                Period::SinceClear => (history.truncated, history.incomplete),
             },
         };
         self.table.update(cx, |table, cx| {
@@ -662,12 +1059,55 @@ impl Render for FilesView {
                     ),
                 ),
             )
-            .child(choice::period(
+            .child(choice::menu(
+                "file-mode",
+                tr::file_activity(),
+                true,
+                [(false, tr::file_i_o()), (true, tr::physical_io())],
+                self.physical,
+                cx,
+                Self::set_physical,
+            ))
+            .child(choice::menu(
+                "file-period",
+                tr::period(),
+                self.width < px(950.),
+                Period::ALL.iter().map(|&value| (value, value.label())),
                 self.period,
                 cx,
                 Self::set_period,
-                Self::clear,
             ))
+            .child(choice::labeled_switch(
+                "file-group-by-path",
+                tr::group_by_path(),
+                self.grouped,
+                cx,
+                Self::set_grouped,
+            ))
+            .child(
+                Button::new("clear-files")
+                    .small()
+                    .ghost()
+                    .label(tr::clear())
+                    .tooltip(tr::clear_tip())
+                    .on_click(cx.listener(|view, _, _, cx| view.clear(cx))),
+            )
+            .when(!self.selected.is_empty(), |d| {
+                d.child(
+                    Button::new("copy-files")
+                        .small()
+                        .outline()
+                        .label(format!("{} ({})", tr::copy(), self.selected.len()))
+                        .on_click(cx.listener(|view, _, _, cx| view.output(None, false, cx))),
+                )
+            })
+            .child(
+                Button::new("export-files")
+                    .small()
+                    .outline()
+                    .label(tr::export_rows())
+                    .on_click(cx.listener(|view, _, _, cx| view.output(None, true, cx))),
+            )
             .child(div().flex_1())
             .child(self.picker.button(self.width < px(700.), cx));
         let body = div()
@@ -681,6 +1121,22 @@ impl Render for FilesView {
             .child(table::table(&self.table).header_row_height(table::TOTALS_HEIGHT));
         frame
             .child(controls)
+            .children(
+                [
+                    incomplete.then(tr::incomplete_trace),
+                    (self.physical && self.disk_unavailable).then(tr::disk_unavailable),
+                    self.export_error.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|msg| {
+                    div()
+                        .px_4()
+                        .text_sm()
+                        .text_color(rgb(theme::warning()))
+                        .child(msg.to_owned())
+                }),
+            )
             .when(truncated, |d| {
                 d.child(
                     div()
@@ -712,9 +1168,146 @@ mod tests {
     }
 
     #[test]
+    fn rolling_rates_include_quiet_time_expire_and_resolve_nt_paths() {
+        let mut recent = recent::Recent::default();
+        let mut io = FileIo::default();
+        io.pending.insert((42, 7, None), ordinary(600, 0));
+        io.lost_events = 3;
+        let start = Instant::now();
+        let first = rows(&io, Duration::from_secs(1), &AppsCpu::default());
+        recent.push(start, Duration::from_secs(1), &first, &io);
+        let mut names = FileIo::default();
+        names.resolved.insert(7, r"C:\file".into());
+        names
+            .originals
+            .insert(r"C:\file".into(), r"\Device\HarddiskVolume1\file".into());
+        recent.push(
+            start + Duration::from_secs(4),
+            Duration::from_secs(4),
+            &[],
+            &names,
+        );
+        let snapshot = recent.list();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(Col::Read.text(&snapshot[0]), format_rate(120.));
+        assert_eq!(
+            Col::Original.text(&snapshot[0]),
+            r"\Device\HarddiskVolume1\file"
+        );
+        assert!(recent.incomplete);
+        recent.push(
+            start + Duration::from_secs(60),
+            Duration::from_secs(1),
+            &[],
+            &names,
+        );
+        assert!(recent.list().is_empty());
+        assert!(!recent.incomplete);
+    }
+
+    #[test]
+    fn rolling_rates_use_whole_samples_at_the_window_edge() {
+        let mut recent = recent::Recent::default();
+        let mut io = FileIo::default();
+        let start = Instant::now();
+        for (end, seconds) in [(0, 4), (59, 59)] {
+            let span = Duration::from_secs(seconds);
+            io.processes.insert(
+                42,
+                HashMap::from([("file".into(), ordinary(100 * seconds, 0))]),
+            );
+            let sample = rows(&io, span, &AppsCpu::default());
+            recent.push(start + Duration::from_secs(end), span, &sample, &io);
+        }
+        assert_eq!(Col::Read.text(&recent.list()[0]), format_rate(100.));
+    }
+
+    #[test]
+    fn physical_rows_and_unknowns_are_grouped_per_device() {
+        let mut io = FileIo::default();
+        let mut history = FileHistory::default();
+        for disk in 0..2 {
+            let stats = FileStats {
+                disk: Some(disk),
+                bytes: DiskBytes {
+                    read: 1024,
+                    written: 0,
+                },
+                reads: 2,
+                timed: 2,
+                response_ns: 4_000_000,
+                priority: Some(2),
+                ..Default::default()
+            };
+            io.physical
+                .insert((7, disk), HashMap::from([("same.bin".into(), stats)]));
+            io.pending.insert((7, 9, Some(disk)), stats);
+        }
+        let span = Duration::from_secs(1);
+        history.sample(rows(&io, span, &AppsCpu::default()), &io, span);
+        for period in [Period::LastRefresh, Period::Minute, Period::SinceClear] {
+            let all = history.list(period);
+            assert_eq!(all.len(), 4);
+            assert_eq!(Col::Size.text(&all[0]), format_bytes(512));
+            assert_eq!(Col::Response.text(&all[0]), format_response(0.002));
+            assert_eq!(Col::Priority.text(&all[0]), tr::io_normal());
+        }
+        assert!(columns(true).contains(&Col::Response));
+        assert!(!columns(false).contains(&Col::Response));
+    }
+
+    #[test]
+    fn late_names_move_only_the_matching_bytes_and_never_replay_rates() {
+        let mut history = FileHistory::default();
+        let mut io = FileIo::default();
+        io.pending.insert((42, 100, None), ordinary(10, 0));
+        io.pending.insert((42, 101, None), ordinary(0, 35));
+        let cpu = AppsCpu::default();
+        let first = || rows(&io, Duration::from_secs(1), &cpu);
+        history.record(first(), false, &HashMap::new());
+        assert_eq!(history.last.len(), 1);
+        assert_eq!(history.last[0].stats.bytes.total(), 45);
+        assert_eq!(history.list(Period::SinceClear)[0].stats.bytes.total(), 45);
+        let answers = HashMap::from([(100, "source.mp4".to_owned())]);
+        history.record(Vec::new(), false, &answers);
+        assert!(history.last.is_empty());
+        let period = history.list(Period::SinceClear);
+        assert_eq!(period.len(), 2);
+        assert_eq!(
+            period.iter().find(|r| r.path.is_empty()).unwrap().stats,
+            ordinary(0, 35)
+        );
+        assert_eq!(
+            period
+                .iter()
+                .find(|r| r.file() == "source.mp4")
+                .unwrap()
+                .stats,
+            ordinary(10, 0)
+        );
+        history.pending[0].0 -= Duration::from_secs(11);
+        history.record(Vec::new(), false, &HashMap::new());
+        assert!(history.pending.is_empty());
+        assert_eq!(
+            history
+                .list(Period::SinceClear)
+                .iter()
+                .map(|r| r.stats.bytes.total())
+                .sum::<u64>(),
+            45
+        );
+        history = FileHistory::default();
+        history.record(Vec::new(), false, &answers);
+        assert!(history.list(Period::SinceClear).is_empty());
+    }
+
+    #[test]
     fn since_clear_keeps_quiet_paths_and_totals_only_the_filtered_rows() {
         let mut history = FileHistory::default();
         let row = |path: &str, read, written| Row {
+            branch: Branch::Single,
+            pending: None,
+            original: None,
             pid: 7,
             owner: None,
             path: path.into(),
@@ -722,21 +1315,25 @@ mod tests {
             span: Some(Duration::from_secs(2)),
         };
         let mut table = ListTable::<Col>::new((Col::Total, true), None, tr::no_matching_files);
-        history.record(vec![row("one", 200, 0), row("two", 0, 30)], true);
-        table.set_rows(history.list(Period::LastRefresh), columns());
+        history.record(
+            vec![row("one", 200, 0), row("two", 0, 30)],
+            true,
+            &HashMap::new(),
+        );
+        table.set_rows(history.list(Period::LastRefresh), columns(false));
         assert_eq!(totals(&table)[3].value, format_rate(115.));
         table.set_filter(|r| r.matches("two"));
-        history.record(vec![row("one", 300, 70)], false);
+        history.record(vec![row("one", 300, 70)], false, &HashMap::new());
         assert!(!history.last_truncated);
         assert!(history.truncated);
-        table.set_rows(history.list(Period::SinceClear), columns());
+        table.set_rows(history.list(Period::SinceClear), columns(false));
         assert_eq!(totals(&table)[3].value, format_bytes(30));
         table.set_filter(|_| true);
         assert_eq!(totals(&table)[3].value, format_bytes(600));
         let first = table.listed().next().unwrap();
         assert_eq!(Col::Read.text(first), format_bytes(500));
         assert_eq!(Col::Write.text(first), format_bytes(70));
-        history.record(Vec::new(), false);
+        history.record(Vec::new(), false, &HashMap::new());
         assert!(history.list(Period::LastRefresh).is_empty());
         assert_eq!(history.list(Period::SinceClear).len(), 2);
         history = FileHistory::default();
@@ -748,6 +1345,9 @@ mod tests {
     fn file_details_follow_periods_filters_and_request_time() {
         use rwpi_data::model::disk::FileRequest;
         let row = |pid, stats| Row {
+            branch: Branch::Single,
+            pending: None,
+            original: None,
             pid,
             owner: None,
             path: "mapped.bin".into(),
@@ -779,7 +1379,11 @@ mod tests {
             ..Default::default()
         };
         let mut history = FileHistory::default();
-        history.record(vec![row(4, paging), row(7, ordinary(512, 0))], false);
+        history.record(
+            vec![row(4, paging), row(7, ordinary(512, 0))],
+            false,
+            &HashMap::new(),
+        );
         let latest = history.list(Period::LastRefresh);
         assert_eq!(Col::Paging.text(&latest[0]), format_rate(256.));
         assert_eq!(Col::Offset.text(&latest[0]), "8192 B");
@@ -789,10 +1393,10 @@ mod tests {
         assert!(latest[0].matches("pid:4"));
         assert!(!row(44, paging).matches("pid:4"));
         assert!(Col::NonCached.compare(&latest[0], &latest[1]).is_gt());
-        history.record(vec![row(4, flush)], false);
+        history.record(vec![row(4, flush)], false, &HashMap::new());
         assert_eq!(Col::Paging.text(&history.last[0]), format_rate(0.));
         let mut table = ListTable::<Col>::new((Col::Flushes, true), None, tr::no_matching_files);
-        table.set_rows(history.list(Period::SinceClear), columns());
+        table.set_rows(history.list(Period::SinceClear), columns(false));
         table.set_filter(|r| r.matches("tid:1234"));
         let first = table.listed().next().unwrap();
         assert_eq!(Col::Tid.text(first), "1234");
@@ -819,6 +1423,9 @@ mod tests {
         let mut history = FileHistory::default();
         for created in [Some(1), Some(1), None, Some(2)] {
             let row = Row {
+                branch: Branch::Single,
+                pending: None,
+                original: None,
                 pid: 42,
                 owner: created.map(|create_time| {
                     Arc::new(Owner {
@@ -835,7 +1442,7 @@ mod tests {
                 stats: ordinary(1, 0),
                 span: Some(Duration::from_secs(1)),
             };
-            history.record(vec![row], false);
+            history.record(vec![row], false, &HashMap::new());
         }
         let totals = history.list(Period::SinceClear);
         assert_eq!(totals.len(), 3);
@@ -880,7 +1487,10 @@ mod tests {
             ..Default::default()
         };
         let mut table = ListTable::<Col>::new((Col::Total, true), None, tr::no_matching_files);
-        table.set_rows(Arc::new(rows(&io, Duration::from_secs(2), &cpu)), columns());
+        table.set_rows(
+            Arc::new(rows(&io, Duration::from_secs(2), &cpu)),
+            columns(false),
+        );
         let sorted: Vec<_> = table.listed().collect();
         assert_eq!(sorted.len(), 3);
         assert_eq!(sorted[0].file(), "Report.txt");

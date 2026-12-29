@@ -29,7 +29,7 @@ use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 28;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -142,7 +142,7 @@ pub enum Answer {
     Events(Vec<ProcessEvent>),
     Traffic(HashMap<u32, Traffic>),
     Disk(HashMap<u32, DiskBytes>),
-    Files(crate::model::disk::FileIo),
+    Files(Box<crate::model::disk::FileIo>),
     CacheMisses(crate::collectors::privileged::CacheCounts),
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
@@ -276,6 +276,7 @@ mod tests {
                 written: 19,
             },
             flushes: 3,
+            writes: 1,
             last: Some(FileRequest {
                 stamp: 5,
                 tid: Some(23),
@@ -287,10 +288,26 @@ mod tests {
         counts.record(12, path, write);
         counts.record(12, "", read);
         counts.record(34, path, write);
-        let bytes = encode(&Answer::Files(counts)).unwrap();
+        counts.defer(34, 7, read);
+        counts.resolved.insert(8, path.to_owned());
+        counts.lost_buffers = 2;
+        let physical = FileStats {
+            disk: Some(3),
+            reads: 1,
+            timed: 1,
+            response_ns: 50_000,
+            priority: Some(3),
+            ..read
+        };
+        counts.record(12, path, physical);
+        let bytes = encode(&Answer::Files(Box::new(counts))).unwrap();
         let Answer::Files(decoded) = decode::<Answer>(&bytes).unwrap() else {
             panic!("file reply")
         };
+        assert_eq!(decoded.pending[&(34, 7, None)], read);
+        assert_eq!(decoded.resolved[&8], path);
+        assert_eq!(decoded.physical[&(12, 3)][path], physical);
+        assert!(decoded.incomplete());
         let mut both = read;
         both.add(write);
         assert_eq!(decoded.processes[&12][path], both);

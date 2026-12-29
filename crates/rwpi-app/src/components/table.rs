@@ -325,6 +325,8 @@ pub trait ListColumn: Copy + PartialEq + 'static {
     }
     /// The order of two rows by this column, ascending.
     fn compare(self, a: &Self::Row, b: &Self::Row) -> std::cmp::Ordering;
+    /// Keep expanded detail rows next to their parent after sorting either way.
+    fn arrange_rows(_all: &[Self::Row], _sorted: &mut Vec<usize>) {}
     /// The cell of `row`; `id` is unique in the table (for tooltips).
     fn cell(
         self,
@@ -558,6 +560,7 @@ impl<C: ListColumn> ListTable<C> {
                 order
             }
         });
+        C::arrange_rows(all, &mut rows);
         self.rows = rows;
     }
 

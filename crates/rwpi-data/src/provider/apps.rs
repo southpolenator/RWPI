@@ -88,7 +88,7 @@ pub const PARTS: usize = 13;
 pub enum FileActivity {
     NeedsAdmin,
     Unavailable,
-    Sample(FileIo, Duration),
+    Sample(Box<FileIo>, Duration),
 }
 
 /// The period's process identities (including exits) and observed Wh.
@@ -450,14 +450,36 @@ fn collect(
             let to_dos = crate::collectors::identity::nt_to_dos_paths();
             let mut resolved = FileIo::default();
             resolved.truncated = io.truncated;
-            for (pid, files) in io.processes {
-                for (path, stats) in files {
-                    resolved.record(pid, &to_dos(&path).unwrap_or(path), stats);
+            resolved.interrupted = io.interrupted;
+            resolved.disk_unavailable = io.disk_unavailable;
+            resolved.lost_events = io.lost_events;
+            resolved.lost_buffers = io.lost_buffers;
+            let mut originals = std::collections::HashMap::new();
+            let mut convert = |path: &str| {
+                if let Some(dos) = to_dos(path) {
+                    originals.insert(dos.clone(), path.to_owned());
+                    dos
+                } else {
+                    path.to_owned()
+                }
+            };
+            for (pid, path, stats) in io.named() {
+                resolved.record(pid, &convert(path), stats);
+            }
+            for (id, path) in io.resolved {
+                resolved.resolved.insert(id, convert(&path));
+            }
+            for ((pid, id, _), stats) in io.pending {
+                if let Some(path) = resolved.resolved.get(&id).cloned() {
+                    resolved.record(pid, &path, stats);
+                } else {
+                    resolved.defer(pid, id, stats);
                 }
             }
+            resolved.originals = originals;
             resolved
         };
-        FileActivity::Sample(io, span)
+        FileActivity::Sample(Box::new(io), span)
     });
     // Resolved by the processes of that CPU sample.
     let disk = match (&cpu, wants_disk) {
