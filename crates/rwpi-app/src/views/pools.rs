@@ -7,8 +7,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Div, Entity, Pixels, SharedString,
-    Stateful, Window,
+    div, prelude::*, px, rgb, App, Context, Div, Entity, Pixels, SharedString, Stateful, Window,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -266,43 +265,29 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(
-        self,
-        r: &Row,
-        filter: &Filter,
-        id: usize,
-        _: &Context<TableState<ListTable<Self>>>,
-    ) -> AnyElement {
+    fn cell(self, r: &Row, filter: &Filter) -> (Div, Option<String>) {
         let text = self.text(r);
         let cell = if matches!(self, Self::Tag | Self::Owner | Self::Description) {
             table::cell_content(table::highlight::text(text, &filter.query), self.right())
         } else {
             table::cell(text, self.right())
         }
-        .id(("pool-cell", id))
         .when(
             matches!(self, Col::Allocations | Col::Description)
                 || (self == Col::Owner && !r.single),
             |d| d.text_color(rgb(theme::text_muted())),
         )
         .when(self == Col::Tag, |d| d.font_family("Consolas"));
-        match self {
-            Col::Owner if !r.owner_detail.is_empty() => cell
-                .tooltip(tooltip::text(r.owner_detail.clone()))
-                .into_any_element(),
+        let tip = match self {
+            Col::Owner if !r.owner_detail.is_empty() => Some(r.owner_detail.clone()),
             Col::Paged => {
                 let unknown = r.tag.paged.saturating_sub(r.paged_big.unwrap_or(0));
-                if unknown > 0 && r.paged_big.is_some() {
-                    cell.tooltip(tooltip::text(tr::tag_small_allocations(format_bytes(
-                        unknown,
-                    ))))
-                    .into_any_element()
-                } else {
-                    cell.into_any_element()
-                }
+                (unknown > 0 && r.paged_big.is_some())
+                    .then(|| tr::tag_small_allocations(format_bytes(unknown)))
             }
-            _ => cell.into_any_element(),
-        }
+            _ => None,
+        };
+        (cell, tip)
     }
 }
 

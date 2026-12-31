@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui::{div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Pixels, Window};
+use gpui::{div, prelude::*, px, rgb, App, Context, Div, Entity, Pixels, Window};
 use gpui_component::{
     checkbox::Checkbox,
     input::{InputEvent, InputState},
@@ -348,14 +348,8 @@ impl ListColumn for Col {
         .then_with(|| a.remote().cmp(&b.remote()))
     }
 
-    fn cell(
-        self,
-        row: &Row,
-        filter: &Filter,
-        id: usize,
-        cx: &Context<TableState<ListTable<Self>>>,
-    ) -> AnyElement {
-        self.render_cell(row, id, cx, &filter.search)
+    fn cell(self, row: &Row, filter: &Filter) -> (Div, Option<String>) {
+        self.render_cell(row, &filter.search)
     }
 }
 
@@ -376,16 +370,9 @@ impl Col {
         }
     }
 
-    fn render_cell(
-        self,
-        row: &Row,
-        id: usize,
-        cx: &Context<TableState<ListTable<Self>>>,
-        search: &Search,
-    ) -> AnyElement {
+    fn render_cell(self, row: &Row, search: &Search) -> (Div, Option<String>) {
         let text = self.text(row);
-        let table = cx.weak_entity();
-        let tip = tooltip::text(text.clone());
+        let tip = text.clone();
         let cell = if let Some(owner) = row.owner.as_ref().filter(|_| self == Self::Application) {
             div()
                 .size_full()
@@ -400,17 +387,7 @@ impl Col {
             let ranges = self.highlights(row, search, &text);
             table::cell_content(table::highlight::marked(text, ranges), self.right())
         };
-        cell.id(("port-cell", id))
-            .tooltip(move |window, cx| {
-                if table
-                    .upgrade()
-                    .is_some_and(|table| table.read(cx).delegate().menu_open(window))
-                {
-                    return cx.new(|_| gpui::EmptyView).into();
-                }
-                tip(window, cx)
-            })
-            .into_any_element()
+        (cell, Some(tip))
     }
 }
 

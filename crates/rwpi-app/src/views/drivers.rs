@@ -14,8 +14,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Div, Entity, Pixels, SharedString,
-    Stateful, Window,
+    div, prelude::*, px, rgb, App, Context, Div, Entity, Pixels, SharedString, Stateful, Window,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -255,13 +254,7 @@ impl ListColumn for Col {
         Col::compare(self, a, b)
     }
 
-    fn cell(
-        self,
-        r: &Row,
-        filter: &Filter,
-        id: usize,
-        _: &Context<TableState<ListTable<Self>>>,
-    ) -> AnyElement {
+    fn cell(self, r: &Row, filter: &Filter) -> (Div, Option<String>) {
         let text = self.text(r);
         let cell = if matches!(
             self,
@@ -271,23 +264,19 @@ impl ListColumn for Col {
         } else {
             table::cell(text, self.right())
         }
-        .id(("driver-cell", id))
         .when(
             matches!(self, Col::Address | Col::Version | Col::Size | Col::Tags),
             |d| d.text_color(rgb(theme::text_muted())),
         );
-        match self {
+        let tip = match self {
             // Paths are long and the name's tooltip says where the file is.
-            Col::Name | Col::Path => cell
-                .tooltip(tooltip::text(r.driver.path.clone()))
-                .into_any_element(),
-            Col::Paged if r.paged_unknown > 0 => cell
-                .tooltip(tooltip::text(tr::driver_small_allocations(format_bytes(
-                    r.paged_unknown,
-                ))))
-                .into_any_element(),
-            _ => cell.into_any_element(),
-        }
+            Col::Name | Col::Path => Some(r.driver.path.clone()),
+            Col::Paged if r.paged_unknown > 0 => {
+                Some(tr::driver_small_allocations(format_bytes(r.paged_unknown)))
+            }
+            _ => None,
+        };
+        (cell, tip)
     }
 }
 

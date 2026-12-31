@@ -26,6 +26,7 @@ pub mod launch;
 pub mod memory;
 pub mod network;
 pub mod npu;
+pub(crate) mod open_files;
 #[cfg(windows)]
 mod pdh;
 pub mod pipe;

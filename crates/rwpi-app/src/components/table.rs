@@ -335,18 +335,13 @@ pub trait ListColumn: Copy + PartialEq + 'static {
     fn compare(self, a: &Self::Row, b: &Self::Row) -> std::cmp::Ordering;
     /// Keep expanded detail rows next to their parent after sorting either way.
     fn arrange_rows(_all: &[Self::Row], _sorted: &mut Vec<usize>) {}
-    /// The cell of `row`; `id` is unique in the table (for tooltips).
-    fn cell(
-        self,
-        row: &Self::Row,
-        filter: &Self::Filter,
-        id: usize,
-        cx: &Context<TableState<ListTable<Self>>>,
-    ) -> AnyElement;
+    /// The cell and optional hover text. The table manages tooltip visibility.
+    fn cell(self, row: &Self::Row, filter: &Self::Filter) -> (Div, Option<String>);
 }
 
 type DecorateRow<R> = Box<dyn Fn(Stateful<Div>, &R, &mut App) -> Stateful<Div>>;
 type RowMenu<R> = Box<dyn Fn(PopupMenu, &R, &App) -> PopupMenu>;
+type SortRequest = Box<dyn Fn(&mut App)>;
 
 /// A table of rows the view hands over whole, filtered and sorted here.
 pub struct ListTable<C: ListColumn> {
@@ -361,6 +356,8 @@ pub struct ListTable<C: ListColumn> {
     totals: Vec<Figure<C>>,
     /// The column sorted by, and whether descending.
     sort: (C, bool),
+    /// Large snapshots can prepare the visible indices on a worker.
+    sort_request: Option<SortRequest>,
     /// The column taking the width the others leave, and its least width.
     fill: Option<(C, f32)>,
     /// The table's width, as laid out.
@@ -385,6 +382,7 @@ impl<C: ListColumn> ListTable<C> {
             widths: Vec::new(),
             totals: Vec::new(),
             sort,
+            sort_request: None,
             fill,
             width: 0.,
             filter: C::Filter::default(),
@@ -403,7 +401,7 @@ impl<C: ListColumn> ListTable<C> {
         self.decorate = Some(Box::new(decorate));
     }
 
-    pub fn menu_open(&self, window: &Window) -> bool {
+    fn menu_open(&self, window: &Window) -> bool {
         self.menu_focus
             .as_ref()
             .is_some_and(|f| f.is_focused(window))
@@ -528,7 +526,7 @@ impl<C: ListColumn> ListTable<C> {
     }
 
     /// The listed rows, in the shown order.
-    pub fn listed(&self) -> impl Iterator<Item = &C::Row> {
+    pub fn listed(&self) -> impl ExactSizeIterator<Item = &C::Row> {
         self.rows.iter().map(|&i| &self.all[i])
     }
 
@@ -536,9 +534,20 @@ impl<C: ListColumn> ListTable<C> {
         &self.columns
     }
 
-    #[cfg(test)]
     pub fn sort(&self) -> (C, bool) {
         self.sort
+    }
+
+    /// Delegate header clicks to the view. It also handles sort changes
+    /// caused by hiding the sorted column.
+    pub fn on_sort_request(&mut self, request: impl Fn(&mut App) + 'static) {
+        self.sort_request = Some(Box::new(request));
+    }
+
+    pub fn set_prepared(&mut self, all: Arc<Vec<C::Row>>, rows: Vec<usize>, filter: C::Filter) {
+        self.all = all;
+        self.rows = rows;
+        self.filter = filter;
     }
 
     /// A click on column `col_ix`'s header: sorts by it (amounts largest
@@ -555,6 +564,9 @@ impl<C: ListColumn> ListTable<C> {
     }
 
     fn update_rows(&mut self) {
+        if self.sort_request.is_some() {
+            return;
+        }
         let all = &self.all;
         let mut rows: Vec<usize> = (0..all.len())
             .filter(|&i| C::matches(&all[i], &self.filter))
@@ -682,8 +694,15 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
             .find(|v| v.column == col)
             .map(|v| measure(self.header_value(v), 0.875) + px(4.))
             .unwrap_or_default();
+        // Shaping every filename in a large snapshot would block the UI.
+        let stride = if self.sort_request.is_some() {
+            self.rows.len().div_ceil(512).max(1)
+        } else {
+            1
+        };
         let width = self
             .listed()
+            .step_by(stride)
             .map(|r| measure(col.text(r), 0.875) + px(col.leading_width()))
             .fold(header.max(total), Pixels::max);
         Some(width + window.rem_size() + px(2.))
@@ -733,6 +752,9 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
             .when(!self.menu_open(window), |d| d.tooltip(help.builder()))
             .on_click(cx.listener(move |table, _, _, cx| {
                 table.delegate_mut().sort_clicked(col_ix);
+                if let Some(request) = &table.delegate().sort_request {
+                    request(cx);
+                }
                 cx.notify();
             }))
             .context_menu(move |menu, _, cx| {
@@ -768,6 +790,7 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
         match (&self.menu, self.rows.get(row_ix)) {
             (Some(build), Some(&i)) => {
                 self.menu_focus = Some(menu.focus_handle(cx));
+                cx.notify();
                 build(menu, &self.all[i], cx)
             }
             _ => menu,
@@ -791,15 +814,18 @@ impl<C: ListColumn> TableDelegate for ListTable<C> {
         &mut self,
         row_ix: usize,
         col_ix: usize,
-        _: &mut Window,
-        cx: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        match (self.rows.get(row_ix), self.columns.get(col_ix)) {
-            (Some(&i), Some(&col)) => {
-                col.cell(&self.all[i], &self.filter, row_ix * 32 + col_ix, cx)
-            }
-            _ => div().into_any_element(),
-        }
+        let (cell, tip) = match (self.rows.get(row_ix), self.columns.get(col_ix)) {
+            (Some(&i), Some(&col)) => col.cell(&self.all[i], &self.filter),
+            _ => (div(), None),
+        };
+        // Omitting the builder clears both pending and visible GPUI tooltips.
+        cell.id(("list-cell", row_ix * 32 + col_ix))
+            .when_some(tip.filter(|_| !self.menu_open(window)), |d, text| {
+                d.tooltip(tooltip::text(text))
+            })
     }
 
     fn render_empty(

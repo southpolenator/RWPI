@@ -43,15 +43,13 @@ use toolbar::{ControlWidths, Fit};
 use crate::i18n as tr;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, svg, AnyElement, App, Asset, Axis, Context, Div,
-    DragMoveEvent, Entity, EventEmitter, Focusable, HighlightStyle, Image, ImageFormat,
-    InteractiveText, Pixels, ScrollHandle, SharedString, Stateful, StyledText, Task,
-    UnderlineStyle, WeakEntity, Window,
+    div, img, prelude::*, px, rgb, rgba, svg, AnyElement, App, Axis, Context, Div, DragMoveEvent,
+    Entity, EventEmitter, Focusable, HighlightStyle, InteractiveText, Pixels, ScrollHandle,
+    SharedString, Stateful, StyledText, Task, UnderlineStyle, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -61,7 +59,7 @@ use gpui_component::{
     table::{TableEvent, TableState},
     Icon, InteractiveElementExt as _, Sizable as _,
 };
-use rwpi_data::collectors::icon::{IconSource, ProcessIcon, ProcessIcons};
+use rwpi_data::collectors::icon::{ProcessIcon, ProcessIcons};
 use rwpi_data::collectors::power::{self, ClockTime, PowerSource};
 use rwpi_data::collectors::process_control::Accounts;
 use rwpi_data::model::app_cpu::{AppCpu, AppsCpu, ExitInfo, ProcessCpu};
@@ -83,6 +81,7 @@ use crate::{
     },
     components::{
         choice::{self, Period},
+        icons,
         scrollbar::{scroll_y, ScrollState},
         table::highlight,
         tooltip,
@@ -2572,43 +2571,14 @@ impl AppIcon {
     }
 }
 
-fn icon_pixels(side: f32, scale: f32) -> u16 {
-    (side * scale).round().clamp(1., 256.) as u16
-}
-
-impl Asset for AppIcon {
-    type Source = (IconSource, u16);
-    type Output = Option<Arc<Image>>;
-
-    fn load(
-        (source, pixels): Self::Source,
-        _: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        // The background future must not capture the UI's &mut App.
-        async fn extract(source: IconSource, pixels: u16) -> Option<Arc<Image>> {
-            source
-                .bitmap(pixels)
-                .map(|bmp| Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)))
-        }
-        extract(source, pixels)
-    }
-}
-
 impl RenderOnce for AppIcon {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let pixels = icon_pixels(self.side, window.scale_factor());
-        for source in self.process.sources(self.path) {
-            match window.use_asset::<Self>(&(source, pixels), cx) {
-                Some(Some(image)) => {
-                    return img(image)
-                        .size(px(self.side))
-                        .flex_none()
-                        .into_any_element()
-                }
-                Some(None) => continue,
-                // Wait for a definite miss before requesting a fallback.
-                None => break,
-            }
+        let sources = self.process.sources(self.path);
+        if let Some(image) = icons::load(sources, self.side, window, cx) {
+            return img(image)
+                .size(px(self.side))
+                .flex_none()
+                .into_any_element();
         }
         kind_tile(self.kind, self.side).into_any_element()
     }
@@ -2869,6 +2839,7 @@ fn small_row(first: String, rest: [String; 3]) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::icons::icon_pixels;
 
     #[test]
     fn icons_follow_the_window_scale_and_logical_size() {

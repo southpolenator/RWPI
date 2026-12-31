@@ -84,6 +84,22 @@ pub struct ServiceClient {
 }
 
 impl ServiceClient {
+    /// Own a temporary connection so cancelling never leaves a pending scan
+    /// for another request, even when a Windows file query is still blocked.
+    pub(crate) fn open_files(
+        mut self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<crate::model::open_files::Snapshot> {
+        while !cancelled() {
+            match self.call(Call::OpenFiles)? {
+                Answer::OpenFiles(Some(snapshot)) => return Ok(snapshot),
+                Answer::OpenFiles(None) => continue,
+                other => return Err(mismatch(other)),
+            }
+        }
+        bail!("scan cancelled")
+    }
+
     pub fn process_history(
         &mut self,
         ids: &[ProcessId],

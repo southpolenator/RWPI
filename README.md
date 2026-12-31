@@ -445,14 +445,49 @@ keeps the totals in this window. **Clear** resets both activity modes independen
 of Applications. Closing the window discards the list. A warning appears if
 the table reaches its limit of 16,384 rows and leaves out new entries.
 
-**Disk › File activity**, **Network › Ports**, **RAM › Pools** and
+**Disk › Open files** lists files that processes have open or mapped into
+memory, including loaded DLLs. The first visit starts a scan. **Manual only**
+means the Disk refresh interval does not apply. Look at the update time and
+press **Refresh** to check again. You can search the previous results during
+a refresh. **Cancel** or leaving the page stops the scan and keeps the last
+completed results in this window.
+
+Type part of a file name, path, process name or PID, or enter `pid:1234` for
+one PID. **Choose file…** fills in a quoted path for an exact match. You can
+also paste a quoted path while the scan runs. Both search the same snapshot.
+Filtering and sorting run in the background. The previous results stay
+visible until the rows and totals are ready together.
+Right-click a row to copy its path or use **Open file location** to select
+the file in Explorer for a local drive path. When RWPI can match the owner
+to a running process, **Go to Application** and **Go to process** select it
+on the corresponding Disk page.
+
+Each row pairs a process with a path. **Handles** counts open disk handles.
+**Mappings** counts memory views, including images. Either can be present
+without the other. A match alone does not establish why a rename or deletion
+failed. The scan runs in the RWPI service when available, giving it access
+to more processes. If the service is stopped, incompatible or disconnected,
+RWPI scans with the app's permissions. Update an older service under
+**Settings › Service**. Even the service can miss protected processes or
+files closed during the scan. RWPI warns about incomplete checks and
+truncates the snapshot at 1,048,576 rows or 128 MiB of path names, whichever
+comes first. Older services may stop at 131,072 rows. An empty result can miss an inaccessible
+process or a file opened under a different path.
+
+In **Open files** and **File activity**, a generic file icon appears while
+Windows file type icons load in the background. Executables on drive paths
+show their own icons when available. Files without a recognized extension
+keep a generic icon.
+
+**Disk › File activity**, **Disk › Open files**, **Network › Ports**, **RAM › Pools** and
 **RAM › Drivers** use the same table controls. Click a heading to sort, drag a divider to resize or
-double-click it to fit the contents. Drag a heading to reorder the
+double-click it to fit the contents. Open files samples large results to
+estimate the width. Drag a heading to reorder the
 scrolling columns. **Columns** opens a searchable panel on the right.
 Table searches highlight matches in visible fields. Searching **Columns**
 highlights matching labels too. These layouts last for the current session.
-Totals follow the active
-filters. On the RAM pages, hover over a heading to compare its total
+Row and heading tooltips stay hidden while a table context menu is open.
+Totals follow the active filters. On the RAM pages, hover over a heading to compare its total
 with the system reading.
 
 With the RWPI service or administrator rights, **Summary** and **Network**
@@ -727,7 +762,8 @@ machine-wide setting alone.
 
 Install the optional service to monitor without a UAC prompt at each launch.
 Any local program running under an administrator account can then request
-system-wide monitoring data, including file activity and mapped file paths,
+system-wide monitoring data, including file activity, open and mapped file
+paths and the processes using them,
 even when running unelevated. If this access is too broad for your computer,
 leave the service uninstalled or remove it in **Settings › Service**. Run RWPI
 as administrator when you need those readings. The [service access review](docs/service-access.md)

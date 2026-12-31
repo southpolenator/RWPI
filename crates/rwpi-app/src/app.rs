@@ -46,6 +46,7 @@ use crate::{
         memory::{MemoryView, OpenDrivers, OpenPools},
         network::NetworkView,
         npu::NpuView,
+        open_files::OpenFilesView,
         overview::{Open, OverviewView, Target},
         pools::PoolsView,
         ports::{Navigate, PortsView},
@@ -319,7 +320,7 @@ impl Area {
                 &[]
             }
             Area::Network => &[Screen::Network, Screen::Ports],
-            Area::Disk => &[Screen::Disk, Screen::Files],
+            Area::Disk => &[Screen::Disk, Screen::Files, Screen::OpenFiles],
             Area::Memory => &[Screen::Memory, Screen::MemoryPools, Screen::MemoryDrivers],
             Area::Applications => &[
                 Screen::ApplicationsSummary,
@@ -374,6 +375,7 @@ enum Screen {
     Ports,
     Disk,
     Files,
+    OpenFiles,
     Gpu,
     Npu,
     Bluetooth,
@@ -395,7 +397,7 @@ impl Screen {
             Screen::Cpu => Area::Cpu,
             Screen::Memory | Screen::MemoryPools | Screen::MemoryDrivers => Area::Memory,
             Screen::Network | Screen::Ports => Area::Network,
-            Screen::Disk | Screen::Files => Area::Disk,
+            Screen::Disk | Screen::Files | Screen::OpenFiles => Area::Disk,
             Screen::Gpu => Area::Gpu,
             Screen::Npu => Area::Npu,
             Screen::Bluetooth => Area::Bluetooth,
@@ -431,6 +433,7 @@ impl Screen {
             | Screen::Ports
             | Screen::Disk
             | Screen::Files
+            | Screen::OpenFiles
             | Screen::Gpu
             | Screen::Npu
             | Screen::Bluetooth
@@ -451,7 +454,7 @@ impl Screen {
         }
     }
 
-    const ALL: [Screen; 21] = [
+    const ALL: [Screen; 22] = [
         Screen::Overview,
         Screen::Cpu,
         Screen::Memory,
@@ -461,6 +464,7 @@ impl Screen {
         Screen::Ports,
         Screen::Disk,
         Screen::Files,
+        Screen::OpenFiles,
         Screen::Gpu,
         Screen::Npu,
         Screen::Bluetooth,
@@ -487,6 +491,7 @@ impl Screen {
             Screen::Ports => "network-ports",
             Screen::Disk => "disk",
             Screen::Files => "disk-files",
+            Screen::OpenFiles => "disk-open-files",
             Screen::Gpu => "gpu",
             Screen::Npu => "npu",
             Screen::Bluetooth => "bluetooth",
@@ -513,6 +518,7 @@ impl Screen {
             Screen::Ports => Some(tr::ports()),
             Screen::Disk => Some(tr::disks()),
             Screen::Files => Some(tr::file_activity()),
+            Screen::OpenFiles => Some(tr::open_files()),
             _ => None,
         }
     }
@@ -557,6 +563,7 @@ struct RootView {
     ports: Entity<PortsView>,
     disk: Entity<DiskView>,
     files: Entity<FilesView>,
+    open_files: Entity<OpenFilesView>,
     gpu: Entity<GpuView>,
     npu: Entity<NpuView>,
     bluetooth: Entity<BluetoothView>,
@@ -637,6 +644,8 @@ impl RootView {
                         .update(cx, |view, cx| view.language_changed(window, cx));
                     this.files
                         .update(cx, |view, cx| view.language_changed(window, cx));
+                    this.open_files
+                        .update(cx, |view, cx| view.language_changed(window, cx));
                     this.drivers
                         .update(cx, |view, cx| view.language_changed(window, cx));
                     cx.refresh_windows();
@@ -675,17 +684,19 @@ impl RootView {
         let line_size = cpu.read(cx).last_level_line_size();
         let applications = cx.new(|cx| ApplicationsView::new(window, line_size, cx));
         let files = cx.new(|cx| FilesView::new(window, cx));
-        cx.subscribe(&files, |this, _, event: &OpenOwner, cx| {
-            this.applications.update(cx, |view, cx| {
-                view.reveal_owner(event.0.clone(), Page::Disk, cx)
-            });
-            this.show(Screen::ApplicationsDisk, cx);
-        })
-        .detach();
+        let open_files = cx.new(|cx| OpenFilesView::new(window, cx));
+        cx.subscribe(&files, Self::open_disk_owner).detach();
+        cx.subscribe(&open_files, Self::open_disk_owner).detach();
         let ports = cx.new(|cx| PortsView::new(false, window, cx));
         let pools = cx.new(|cx| PoolsView::new(window, cx));
         let drivers = cx.new(|cx| DriversView::new(window, cx));
         // The table's refresh controls sit beside the area's tabs.
+        cx.observe(&open_files, |this, _, cx| {
+            if this.screen == Screen::OpenFiles {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&files, |this, _, cx| {
             if this.screen == Screen::Files {
                 cx.notify();
@@ -785,6 +796,7 @@ impl RootView {
             ports,
             disk: cx.new(DiskView::new),
             files,
+            open_files,
             gpu: cx.new(GpuView::new),
             npu: cx.new(NpuView::new),
             bluetooth: cx.new(BluetoothView::new),
@@ -800,6 +812,18 @@ impl RootView {
         };
         this.show(screen, cx);
         this
+    }
+
+    fn open_disk_owner<V: 'static>(
+        &mut self,
+        _: Entity<V>,
+        event: &OpenOwner,
+        cx: &mut Context<Self>,
+    ) {
+        self.applications.update(cx, |view, cx| {
+            view.reveal_owner(event.0.clone(), Page::Disk, cx)
+        });
+        self.show(Screen::ApplicationsDisk, cx);
     }
 
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
@@ -834,6 +858,9 @@ impl RootView {
             .update(cx, |view, cx| view.set_active(screen == Screen::Disk, cx));
         self.files
             .update(cx, |view, cx| view.set_active(screen == Screen::Files, cx));
+        self.open_files.update(cx, |view, cx| {
+            view.set_active(screen == Screen::OpenFiles, cx)
+        });
         self.gpu
             .update(cx, |view, cx| view.set_active(screen == Screen::Gpu, cx));
         self.power
@@ -862,6 +889,7 @@ impl RootView {
             Screen::Ports => self.ports.clone().into_any_element(),
             Screen::Disk => self.disk.clone().into_any_element(),
             Screen::Files => self.files.clone().into_any_element(),
+            Screen::OpenFiles => self.open_files.clone().into_any_element(),
             Screen::Gpu => self.gpu.clone().into_any_element(),
             Screen::Npu => self.npu.clone().into_any_element(),
             Screen::Bluetooth => self.bluetooth.clone().into_any_element(),
@@ -912,6 +940,7 @@ impl RootView {
             Screen::MemoryDrivers => Some(self.drivers.update(cx, |v, cx| v.refresh_button(cx))),
             Screen::Ports => Some(self.ports.update(cx, |v, cx| v.refresh_button(cx))),
             Screen::Files => Some(self.files.update(cx, |v, cx| v.refresh_button(cx))),
+            Screen::OpenFiles => Some(self.open_files.update(cx, |v, cx| v.refresh_button(cx))),
             _ => None,
         };
         if let Some(refresh) = refresh {
@@ -1225,6 +1254,7 @@ impl RootView {
                 Screen::Ports => self.ports.read(cx).min_size(cx),
                 Screen::Disk => self.disk.read(cx).min_size(cx),
                 Screen::Files => self.files.read(cx).min_size(cx),
+                Screen::OpenFiles => self.open_files.read(cx).min_size(cx),
                 Screen::Gpu => self.gpu.read(cx).min_size(cx),
                 Screen::Npu => self.npu.read(cx).min_size(cx),
                 Screen::Bluetooth => self.bluetooth.read(cx).min_size(cx),
@@ -1409,7 +1439,13 @@ mod tests {
 
     #[test]
     fn disk_opens_disks_and_restores_file_activity() {
-        assert_eq!(Area::Disk.screens(), &[Screen::Disk, Screen::Files]);
+        assert_eq!(
+            Area::Disk.screens(),
+            &[Screen::Disk, Screen::Files, Screen::OpenFiles]
+        );
+        assert_eq!(Screen::from_id("disk-open-files"), Some(Screen::OpenFiles));
+        assert_eq!(Screen::OpenFiles.area(), Area::Disk);
+        assert_eq!(Screen::OpenFiles.page_label(), Some("Open files"));
         assert_eq!(Area::Disk.default_screen(), Screen::Disk);
         assert_eq!(Screen::from_id("disk-files"), Some(Screen::Files));
         assert_eq!(Screen::Files.area(), Area::Disk);

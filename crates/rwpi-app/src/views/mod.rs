@@ -10,6 +10,7 @@ pub mod kernel_feed;
 pub mod memory;
 pub mod network;
 pub mod npu;
+pub mod open_files;
 pub mod overview;
 pub mod pools;
 pub mod ports;

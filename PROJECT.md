@@ -39,6 +39,7 @@ crates/
       system.rs           SystemInfo (edition, build, maker and model, firmware), RestartReason, Windows Update status, date conversions
       memory.rs           MemorySnapshot, breakdown into categories, app grouping, format_bytes
       network.rs          adapters, throughput (NetworkSample, NetworkHistory), sockets, per-process traffic (AppsNetwork); format_bits
+      open_files.rs       counts of handles and mapped views by process instance and path
       process_map.rs      ProcessMap: the one map of processes to applications, updated in place; AppMap, ProcessId
       process_history.rs  counters per instance, rates and totals for detail charts
     src/collectors/       Windows data sources
@@ -49,6 +50,7 @@ crates/
       launch.rs           window reuse, responsiveness probe and choice between app versions
       memory.rs           MemoryCollector – system memory snapshot (see "Memory data sources")
       process.rs          system process list (NtQuerySystemInformation)
+      open_files.rs       open disk handles and file-backed memory views
       process_history.rs  application runs and process deltas including exits
       process_control.rs  process account cache and termination by the interactive user
       token.rs            Windows token queries and debug privilege for working-set scans and End task
@@ -60,7 +62,7 @@ crates/
       bluetooth.rs        radios() (Bluetooth API), BluetoothCollector – PDH Bluetooth Device / Radio counters, Classic device list (see "Bluetooth data sources")
       energy.rs           meters_present(), batteries(), PowerCollector – PDH Energy Meter and Thermal Zone counters, battery IOCTLs; EnergyEstimator – Windows' energy estimates through Privileged (see "Power data sources")
       identity.rs         process identity: image path, description, services, window titles, command line
-      icon.rs             application icons from local executables for process rows
+      icon.rs             application icons and Windows file type icons
       working_set.rs      WorkingSetCollector – page-level working-set scan of all processes
       cpu.rs              CpuCollector (PDH), cpu_info (see "CPU data sources")
       pdh.rs              shared PDH query helpers
@@ -83,6 +85,7 @@ crates/
       worker.rs           worker thread, demands, scheduling
       channel.rs          worker → consumer channel (a future, or blocking)
       inspection.rs       on-demand recording with a dedicated service connection
+      open_files.rs       cancellable, on-demand file scans on a dedicated worker
       apps.rs             per-application collection: AppPart, the collectors, one pass (collect), Reading
       kernel.rs           the kernel's memory (RAM › Pools and Drivers) on a worker and a service connection of its own
     src/service/          the RWPI service (see "The RWPI service")
@@ -120,7 +123,7 @@ crates/
     src/app.rs            GPUI bootstrap, main window, RootView (toolbar, screen picker)
     src/assets.rs         embedded assets (icons) for GPUI
     src/theme.rs          colours (dark and light palettes) / spacing constants
-    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network (Network › Adapters), ports (Network › Ports), disk (Disk › Disks), files (Disk › File activity), gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
+    src/views/            top-level screens (overview, cpu, memory (RAM › System), drivers (RAM › Drivers), network (Network › Adapters), ports (Network › Ports), disk (Disk › Disks), files (Disk › File activity), open_files (Disk › Open files), gpu, npu, bluetooth, power, applications/ with summary, cpu, memory, network, disk, gpu, npu and energy (Power) pages, and their "since clear" versions: period (shared controls; CPU), notes (the footer's notes), summary_period, network_period, disk_period, gpu_period, npu_period; processes.rs lists individual processes on those pages); settings dialog (tabs: Appearance, Refresh, Applications, Service, System; framed groups), service_update (asks at startup to update a service of another build)
     assets/icons/         SVG icons embedded by src/assets.rs
     resources/            program icon: rwpi.ico (+ rwpi.png preview), rwpi.rc, make-icon.ps1
     src/components/       reusable widgets (toolbar, tooltip, scrollbar, chart: stacked area chart, widgets: panel/heading helpers, choice: option groups and menus (gpui-component), grow_only: a box whose width only grows, table: every table's look and `ListTable`, a sorted, filtered list)
@@ -265,7 +268,7 @@ catalog. Check long headings, tooltips and controls in the app too.
 - Navigation is two-level.
   The toolbar has one tab per area (Overview, CPU, RAM, Network, Disk, GPU,
   NPU, Bluetooth, Power, Applications); RAM has three pages, System, Pools and Drivers.
-  Network has Adapters and Ports. Disk has Disks and File activity. The app returns to the last active page. It opens Overview if the saved
+  Network has Adapters and Ports. Disk has Disks, File activity and Open files. The app returns to the last active page. It opens Overview if the saved
   screen ID is missing, unknown or unavailable on this machine. Applications
   has eight views: Summary (RAM freed if closed, CPU, disk I/O, GPU, NPU and, elevated,
   network traffic and power (Windows' energy estimate) per application), CPU, Memory, Network, Disk, GPU, NPU
@@ -424,7 +427,8 @@ catalog. Check long headings, tooltips and controls in the app too.
   and `components::tooltip::Header` for table headings. Every heading tooltip
   pairs its title with an icon. Both table delegates omit the tooltip
   builder while a table context menu has focus so GPUI clears pending
-  and visible heading tooltips. Map new columns in `TableCol::icon` or
+  and visible heading tooltips. `ListTable` also applies this rule to the
+  hover text returned by `ListColumn::cell`. Map new columns in `TableCol::icon` or
   `ListColumn::icon` and register new SVGs in `assets.rs` with `icons!`.
 - Each screen in `views/` is a GPUI entity implementing `Render`, owned by `RootView`
   as `Entity<…>`.
@@ -465,7 +469,7 @@ catalog. Check long headings, tooltips and controls in the app too.
   (the sorted one in the text colour with ▾ or ▴), one column taking the width
   the others leave by default. A click on a header sorts by it (amounts largest first,
   text A to Z), again reverses. Applications has its own delegate
-  (`views/applications/table.rs` with expandable rows and bars). File activity, Ports,
+  (`views/applications/table.rs` with expandable rows and bars). File activity, Open files, Ports,
   Pools and Drivers use `ListTable` with a `ListColumn` per page. All share
   `table::frame`, `table::Heading` and the 40 px totals header.
   The area's tabs and refresh controls share the first line. The full list
@@ -1424,6 +1428,59 @@ tile per disk charting its active time 0–100 %, tagged SSD or HDD), and **Disk
 details** (type and bus, capacity, current figures, and each volume's space as a
 bar). The history is kept as for the other views (`DiskHistory`). Settings ›
 Refresh › Update speed (per view).
+
+**Disk › Open files** (`disk-open-files`, `views/open_files.rs`) scans once on
+first use, then only by request. A completed list survives navigation and stays
+searchable during refresh. The picker sets a quoted, case-insensitive path
+filter. Filtering runs against the snapshot. Each scan requests one `AppPart::Cpu` reading
+for the application groups. The row menu matches the PID and creation time
+against the latest reading and skips exited processes. Both Disk tables use
+`OpenOwner` to reveal the application or process on its Disk page. Explorer
+actions use the file row's path. The provider starts one worker lazily, with a
+separate reply channel per request. Each refresh tries a temporary, verified
+service connection without starting a stopped service. An unavailable,
+incompatible or disconnected service falls back to the UI's permissions.
+A failed scan reported by the service remains an error.
+
+Protocol 29 adds the argument-free `OpenFiles` call for admitted clients.
+The first call queues one scan on the service's shared worker. Each call
+waits up to 100 ms, returning a pending reply until the final snapshot is
+ready in shared memory. Dropping the UI task closes its connection on the
+next reply. Disconnecting drops that client's pending request and the worker
+checks for cancellation between Windows calls. A stalled filesystem can delay
+the next scan, but cannot hold up the other samplers or window shutdown.
+
+The collector needs no trace session. It verifies PID and creation time independently for handle
+and mapping queries. `ProcessHandleInformation` supplies each process's file
+handles, identified by the type index of a known file. Zero-access local
+duplicates are checked with `GetFileType` and named with
+`GetFinalPathNameByHandleW`. `VirtualQueryEx` walks mapped and image allocations
+and `GetMappedFileNameW` resolves each allocation once. Anonymous pagefile
+views have no file name. Counts are grouped per process and observed NT path,
+then translated to drive paths. The collector limits the snapshot while
+building each process's map, counting each process/path pair once against
+both 1,048,576 rows and 128 MiB of UTF-8 NT path names. Incomplete processes
+and truncation are reported. Names can change during a scan and aliases can differ.
+Neither count establishes a sharing violation.
+
+`views/open_files/index.rs` prepares each snapshot in the background,
+sharing repeated paths and process details. The index keeps one ascending
+order for the current sort column. Filters scan rows sequentially, compute
+totals and select matching indices in that order. Reversing the sort reuses
+the same indices. Typing waits 150 ms after the last change. Clearing the
+field and choosing an exact path start immediately. Only the latest task
+publishes its rows, highlights and totals to `ListTable`. The old snapshot
+stays available until replacement and is released off the UI thread.
+Column fitting samples up to 512 rows in this view to bound text layout.
+Run the large synthetic test with
+`cargo test --release -p rwpi-app million_open_files -- --ignored --nocapture`.
+
+Both Disk file tables use `components::icons` to request icons as rows enter
+view. A generic file glyph reserves 22 logical pixels until the bitmap is
+ready. GPUI caches background loads by source and physical size. File types
+use a lowercase extension and a synthetic name with `SHGetFileInfoW` and
+`SHGFI_USEFILEATTRIBUTES`. Only drive-path executables try the application
+icon extractor first. An unresolved name or failed lookup keeps the glyph.
 
 **Disk › File activity** (`disk-files`) requests `AppPart::Files` at the Disk
 refresh interval. The original charts keep the screen ID `disk`. Only this
@@ -3095,7 +3152,7 @@ collectors for the archived types.
   those that decode, ends the connections of the others and goes on
   serving. At most 4 client processes (`MAX_CLIENT_PROCESSES`), each with
   at most 4 connections (`MAX_CONNECTIONS_PER_PROCESS` covers Applications,
-  process history, kernel memory and a temporary query), counted by the
+  process history, kernel memory and a temporary query such as Open files), counted by the
   process Windows reports for the pipe; a memory
   scan at most once a second per connection.
 - *Impostors*: while the service is stopped any program could create the pipe
@@ -3410,7 +3467,7 @@ machine-wide service, which survives removal of the per-user package.
 
 RWPI includes workspace setup, console logging, toolbar navigation and live
 views for Overview (devices and System), CPU, RAM (System, Pools, Drivers),
-Network (Adapters, Ports), Disk (Disks, File activity), GPU, NPU, Bluetooth and Power.
+Network (Adapters, Ports), Disk (Disks, File activity, Open files), GPU, NPU, Bluetooth and Power.
 Applications and Processes share the Summary, CPU, Memory, Network, Disk,
 GPU, NPU and Power pages. The optional RWPI service (`rwpi-service`, installed
 from Settings) handles calls that require administrator rights for an

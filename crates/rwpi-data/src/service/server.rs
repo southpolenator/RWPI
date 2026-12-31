@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 
 use super::history::HistoryKeeper;
+use super::open_files;
 use super::protocol::{
     decode, encode, other_version, read_hello, Answer, Call, Reply, BUILD, VERSION,
 };
@@ -25,7 +26,7 @@ use crate::collectors::shm;
 pub const MAX_CLIENT_PROCESSES: usize = 4;
 /// Connections one client process may hold at once; a further one is
 /// refused. Applications, process history, kernel memory and a transient
-/// settings or history request may all be active together.
+/// settings, history or open files request may all be active together.
 pub const MAX_CONNECTIONS_PER_PROCESS: usize = 4;
 /// A client's first shared section; it grows when an answer does not fit.
 const INITIAL_SECTION: usize = 1 << 20;
@@ -97,6 +98,7 @@ pub fn serve(
 #[derive(Default)]
 struct Admission {
     connections: Mutex<HashMap<u32, usize>>,
+    files: open_files::Queue,
 }
 
 impl Admission {
@@ -202,9 +204,17 @@ fn serve_client(
     })?)?;
     let mut privileged = host.client();
     let mut last_scan: Option<Instant> = None;
+    let mut pending_files = None;
     while let Some(message) = connection.reader.read()? {
         let call = decode::<Call>(message)?;
-        let reply = match answer(&mut privileged, history, &client, call, &mut last_scan) {
+        let reply = match answer(
+            &mut privileged,
+            history,
+            &client,
+            call,
+            &mut last_scan,
+            || admission.files.poll(&mut pending_files),
+        ) {
             Ok(answer) => {
                 let bytes = encode(&answer)?;
                 let replaced = if bytes.len() > section.capacity() {
@@ -244,6 +254,7 @@ fn answer(
     client: &ClientIdentity,
     call: Call,
     last_scan: &mut Option<Instant>,
+    files: impl FnOnce() -> anyhow::Result<Option<crate::model::open_files::Snapshot>>,
 ) -> anyhow::Result<Answer> {
     Ok(match call {
         Call::OpenProcesses(ids) => Answer::Opened(privileged.open_processes(&ids)?),
@@ -258,6 +269,7 @@ fn answer(
         Call::NetworkTraffic => Answer::Traffic(privileged.network_traffic()?),
         Call::DiskIo => Answer::Disk(privileged.disk_io()?),
         Call::FileIo => Answer::Files(Box::new(privileged.file_io()?)),
+        Call::OpenFiles => Answer::OpenFiles(files()?),
         Call::CacheMisses => Answer::CacheMisses(privileged.cache_misses()?),
         Call::EnergyEvents => Answer::Energy(privileged.energy_events()?),
         Call::GpuAllocations => Answer::Allocations(privileged.gpu_allocations()?),
@@ -349,6 +361,7 @@ mod tests {
                 &client(true, elevated),
                 request,
                 &mut None,
+                || unreachable!(),
             )
         };
         let settings = Background {

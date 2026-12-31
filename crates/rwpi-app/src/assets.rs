@@ -71,6 +71,7 @@ icons! {
 
 /// gpui-component's (Lucide) icons, served by `gpui_kit_assets`.
 pub const SEARCH_ICON: &str = "icons/search.svg";
+pub const FILE_ICON: &str = "icons/file.svg";
 pub const CHEVRON_LEFT_ICON: &str = "icons/chevron-left.svg";
 pub const CHEVRON_UP_ICON: &str = "icons/chevron-up.svg";
 

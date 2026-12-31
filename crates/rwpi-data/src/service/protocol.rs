@@ -29,7 +29,7 @@ use crate::model::process_history::{Usage, Window};
 use crate::model::process_map::ProcessId;
 
 /// Bump on any change to these messages or to a type they carry.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 29;
 
 /// Identity of the code the service runs: a hash of this crate's and the
 /// service's sources and the dependencies' versions (`build.rs`). The same in a
@@ -87,6 +87,8 @@ pub enum Call {
     NetworkTraffic,
     DiskIo,
     FileIo,
+    /// Start or continue the one snapshot on this connection.
+    OpenFiles,
     CacheMisses,
     EnergyEvents,
     GpuAllocations,
@@ -143,6 +145,8 @@ pub enum Answer {
     Traffic(HashMap<u32, Traffic>),
     Disk(HashMap<u32, DiskBytes>),
     Files(Box<crate::model::disk::FileIo>),
+    /// None while the worker is scanning. Closing the connection cancels it.
+    OpenFiles(Option<crate::model::open_files::Snapshot>),
     CacheMisses(crate::collectors::privileged::CacheCounts),
     Energy(Vec<EnergyEvent>),
     Allocations(Vec<GpuAllocation>),
@@ -153,7 +157,9 @@ pub enum Answer {
     Scan(Box<Attribution>),
     History(Box<ChartHistory>),
     ProcessHistory(Vec<super::history::Recorded<Usage>>),
-    Settings { background: Background },
+    Settings {
+        background: Background,
+    },
 }
 
 /// Encodes a message.
@@ -244,6 +250,40 @@ mod tests {
             panic!("energy reply");
         };
         assert_eq!(decoded, cycles);
+    }
+
+    #[test]
+    fn open_files_preserves_owner_paths_counts_and_partial_results() {
+        use crate::model::open_files::{OpenFile, Snapshot, Uses};
+        let owner = ProcessId {
+            pid: 17,
+            create_time: 123456789,
+        };
+        let path = r"C:\test\文.txt";
+        let snapshot = Snapshot {
+            rows: vec![OpenFile {
+                owner,
+                process: "test.exe".into(),
+                path: path.into(),
+                uses: Uses {
+                    handles: 2,
+                    mappings: 3,
+                },
+            }],
+            unreadable: 4,
+            truncated: true,
+        };
+        let bytes = encode(&Answer::OpenFiles(Some(snapshot))).unwrap();
+        let Answer::OpenFiles(Some(result)) = decode::<Answer>(&bytes).unwrap() else {
+            panic!("expected a completed snapshot")
+        };
+        assert!(result.truncated);
+        assert_eq!(result.unreadable, 4);
+        let file = &result.rows[0];
+        assert_eq!(file.owner, owner);
+        assert_eq!(&*file.process, "test.exe");
+        assert_eq!(file.path, path);
+        assert_eq!((file.uses.handles, file.uses.mappings), (2, 3));
     }
 
     #[test]
@@ -386,6 +426,7 @@ mod tests {
             Call::SetTrace(Trace::Network, true),
             Call::SetTrace(Trace::Files, true),
             Call::FileIo,
+            Call::OpenFiles,
             Call::SetTrace(Trace::Cache, true),
             Call::CacheMisses,
             Call::NetworkTraffic,

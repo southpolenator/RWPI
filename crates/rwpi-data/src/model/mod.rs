@@ -15,6 +15,7 @@ pub mod kernel;
 pub mod memory;
 pub mod network;
 pub mod npu;
+pub mod open_files;
 pub mod power;
 pub mod process_history;
 pub mod process_map;

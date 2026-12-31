@@ -9,6 +9,7 @@
 
 pub mod client;
 pub mod history;
+mod open_files;
 pub mod protocol;
 pub mod server;
 pub mod source;
@@ -51,6 +52,63 @@ mod tests {
         ProcessId {
             pid: me.memory.pid,
             create_time: me.create_time,
+        }
+    }
+
+    #[test]
+    fn open_files_through_the_service() {
+        use super::source::{connect_installed, TEST_THROUGH_SERVICE_VARIABLE};
+        use std::time::Instant;
+
+        let installed = std::env::var_os(TEST_THROUGH_SERVICE_VARIABLE).is_some();
+        let client = if installed {
+            let client = connect_installed(false).unwrap().expect("running service");
+            assert!(client.elevated());
+            assert!(!client.other_build());
+            client
+        } else {
+            let name = start("open-files", Access::User(current_user().unwrap()));
+            ServiceClient::connect(&name, Some(std::process::id()))
+                .unwrap()
+                .unwrap()
+        };
+        let me = this_process();
+        let _file = std::fs::File::open("Cargo.toml").unwrap();
+        let start = Instant::now();
+        let snapshot = client.open_files(&|| false).unwrap();
+        let elapsed = start.elapsed();
+        let answer = super::protocol::Answer::OpenFiles(Some(snapshot));
+        let transfer = Instant::now();
+        let bytes = super::protocol::encode(&answer).unwrap();
+        let super::protocol::Answer::OpenFiles(Some(snapshot)) =
+            super::protocol::decode::<super::protocol::Answer>(&bytes).unwrap()
+        else {
+            panic!("expected an open files reply");
+        };
+        eprintln!(
+            "service: {} rows, {} incomplete, truncated={}, {elapsed:?}, {} bytes, encode + decode {:?}",
+            snapshot.rows.len(), snapshot.unreadable, snapshot.truncated, bytes.len(), transfer.elapsed()
+        );
+        let own = |suffix: &str| {
+            snapshot
+                .rows
+                .iter()
+                .find(|r| r.owner == me && r.path.to_lowercase().ends_with(suffix))
+                .unwrap()
+        };
+        assert!(own(r"\rwpi-data\cargo.toml").uses.handles > 0);
+        assert!(own(r"\ntdll.dll").uses.mappings > 0);
+
+        if installed {
+            let start = Instant::now();
+            let local = crate::collectors::open_files::scan(|| false).unwrap();
+            eprintln!(
+                "local: {} rows, {} incomplete, truncated={}, {:?}",
+                local.rows.len(),
+                local.unreadable,
+                local.truncated,
+                start.elapsed()
+            );
         }
     }
 

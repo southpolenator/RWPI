@@ -12,12 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Div, Entity, EventEmitter, Pixels, Window,
+    div, prelude::*, px, rgb, App, Context, Div, Entity, EventEmitter, Pixels, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::PopupMenuItem,
+    menu::{PopupMenu, PopupMenuItem},
     table::TableState,
     Icon, Sizable as _,
 };
@@ -38,9 +38,8 @@ use super::applications::{copy_path_item, file_item, Selection};
 use crate::{
     assets,
     components::{
-        choice,
+        choice, icons,
         table::{self, ListColumn, ListTable},
-        tooltip,
         widgets::Figure,
     },
     i18n as tr,
@@ -55,6 +54,25 @@ use crate::{
 
 pub struct OpenOwner(pub Selection);
 impl EventEmitter<OpenOwner> for FilesView {}
+
+pub(super) fn owner_menu<V: EventEmitter<OpenOwner> + 'static>(
+    mut menu: PopupMenu,
+    view: &WeakEntity<V>,
+    key: &str,
+    id: ProcessId,
+) -> PopupMenu {
+    // Capture the instance at menu open, even if a refresh replaces the row.
+    for (label, target) in [
+        (tr::go_to_application(), Selection::App(key.to_owned())),
+        (tr::go_to_process(), Selection::Process(id)),
+    ] {
+        let view = view.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            let _ = view.update(cx, |_, cx| cx.emit(OpenOwner(target.clone())));
+        }));
+    }
+    menu.separator()
+}
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 enum RowKey {
@@ -423,7 +441,7 @@ impl ListColumn for Col {
 
     fn leading_width(self) -> f32 {
         if self == Self::File {
-            22.
+            32. + icons::FILE_LEADING_WIDTH
         } else {
             0.
         }
@@ -467,7 +485,7 @@ impl ListColumn for Col {
 
     fn width(self) -> f32 {
         match self {
-            Self::File => 200.,
+            Self::File => 200. + icons::FILE_LEADING_WIDTH,
             Self::Path | Self::Original => 340.,
             Self::Disk => 72.,
             Self::Size | Self::Response | Self::Priority => 148.,
@@ -578,13 +596,7 @@ impl ListColumn for Col {
         .then_with(|| a.pid.cmp(&b.pid))
     }
 
-    fn cell(
-        self,
-        row: &Row,
-        query: &Self::Filter,
-        id: usize,
-        _: &Context<TableState<ListTable<Self>>>,
-    ) -> AnyElement {
+    fn cell(self, row: &Row, query: &Self::Filter) -> (Div, Option<String>) {
         let text = self.text(row);
         let breakdown = |bytes: DiskBytes| {
             format!(
@@ -626,13 +638,16 @@ impl ListColumn for Col {
             _ => text.clone(),
         };
         let hits = table::highlight::ranges(&text, self.highlight_query(query, &text));
-        let cell = table::cell_content(table::highlight::marked(text, hits), self.right());
-        if self == Self::File && (row.is_child() || row.summary().is_some()) {
-            return div()
+        let label = table::highlight::marked(text, hits);
+        if self != Self::File {
+            return (table::cell_content(label, self.right()), Some(tip));
+        }
+        let cell = icons::file_cell(&row.path, label);
+        let cell = if row.is_child() || row.summary().is_some() {
+            div()
                 .size_full()
                 .flex()
                 .items_center()
-                .id(("file-cell", id))
                 .when_some(row.summary(), |d, summary| {
                     let icon = if summary.expanded {
                         assets::CHEVRON_DOWN_ICON
@@ -645,12 +660,10 @@ impl ListColumn for Col {
                     d.pl(px(32.)).text_color(rgb(theme::text_muted()))
                 })
                 .child(cell)
-                .tooltip(tooltip::text(tip))
-                .into_any_element();
-        }
-        cell.id(("file-cell", id))
-            .tooltip(tooltip::text(tip))
-            .into_any_element()
+        } else {
+            cell
+        };
+        (cell, Some(tip))
     }
 }
 
@@ -809,16 +822,7 @@ impl FilesView {
                     })
                 })
             }) {
-                for (label, target) in [
-                    (tr::go_to_application(), Selection::App(owner.key.clone())),
-                    (tr::go_to_process(), Selection::Process(owner.id)),
-                ] {
-                    let view = view.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |_, cx| cx.emit(OpenOwner(target.clone())));
-                    }));
-                }
-                menu = menu.separator();
+                menu = owner_menu(menu, &view, &owner.key, owner.id);
             }
             let path = (!row.path.is_empty()).then_some(row.path.as_ref());
             for (label, csv) in [(tr::copy(), false), (tr::export_rows(), true)] {

@@ -169,6 +169,9 @@ pub fn terminate(ids: &[ProcessId]) -> Result<(), TerminationError> {
 }
 
 #[cfg(windows)]
+pub(crate) use win::open as open_instance;
+
+#[cfg(windows)]
 mod win {
     use super::*;
     use crate::collectors::{elevation, pipe, token};
@@ -280,7 +283,7 @@ mod win {
             .map_err(|_| io::Error::other("end task thread panicked"))?
     }
 
-    fn open(
+    pub(crate) fn open(
         id: ProcessId,
         access: PROCESS_ACCESS_RIGHTS,
         admin_retry: bool,

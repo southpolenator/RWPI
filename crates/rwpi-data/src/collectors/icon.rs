@@ -1,4 +1,4 @@
-//! Application and process icons. Read files on demand, off the UI thread.
+//! Application, process and file type icons. Resolve on demand, off the UI thread.
 
 use crate::model::{
     apps::{ProcessInfo, GENERIC_SERVICE_HOST},
@@ -37,6 +37,7 @@ pub struct ProcessIcon {
 pub enum IconSource {
     File(String),
     ServiceDll(String),
+    FileType(String),
 }
 
 pub(crate) fn process_icons(map: &ProcessMap) -> ProcessIcons {
@@ -109,16 +110,89 @@ pub fn local_path(path: &str) -> bool {
 }
 
 impl IconSource {
+    /// Only executables get a per-path lookup. All other rows share an icon
+    /// by extension, even when different processes refer to different files.
+    pub fn for_file(path: &str) -> impl Iterator<Item = Self> {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let extension = name
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && valid_extension(ext))
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+        let executable = (extension.as_deref() == Some("exe") && local_path(path))
+            .then(|| Self::File(path.to_owned()));
+        executable.into_iter().chain(extension.map(Self::FileType))
+    }
+
     /// Resolve services only on a cache miss on the background executor.
     pub fn bitmap(&self, pixels: u16) -> Option<Vec<u8>> {
         match self {
             Self::File(path) => application_bmp(path, pixels),
             #[cfg(windows)]
             Self::ServiceDll(name) => application_bmp(&service_dll(name)?, pixels),
+            #[cfg(windows)]
+            Self::FileType(ext) => file_type_bmp(ext, pixels),
             #[cfg(not(windows))]
-            Self::ServiceDll(_) => None,
+            Self::ServiceDll(_) | Self::FileType(_) => None,
         }
     }
+}
+
+fn valid_extension(ext: &str) -> bool {
+    (1..=24).contains(&ext.len())
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(windows)]
+fn file_type_bmp(ext: &str, pixels: u16) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Shell::{
+            SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+            SHGFI_USEFILEATTRIBUTES,
+        },
+    };
+
+    if !valid_extension(ext) {
+        return None;
+    }
+    // The shell sees only a synthetic name, never the observed path.
+    let name: Vec<u16> = format!("file.{ext}").encode_utf16().chain([0]).collect();
+    let size = if pixels <= 16 {
+        SHGFI_SMALLICON
+    } else {
+        SHGFI_LARGEICON
+    };
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: balance each successful initialization on this thread. A worker
+    // already initialized in another apartment can keep using that apartment.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if init.is_err() && init != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    // SAFETY: name is NUL-terminated and info is a writable SHFILEINFOW.
+    let result = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | size | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if init.is_ok() {
+        // SAFETY: balances CoInitializeEx, including S_FALSE.
+        unsafe { CoUninitialize() };
+    }
+    let icon = info.hIcon;
+    if result == 0 || icon.is_invalid() {
+        return None;
+    }
+    // SAFETY: SHGFI_ICON returns a private icon for the caller to destroy.
+    icon_bmp(unsafe { Owned::new(icon) }, i32::from(pixels.clamp(1, 256)))
 }
 
 #[cfg(windows)]
@@ -290,14 +364,6 @@ fn fallback_icon(file: &[u16; 260], target: u16) -> Option<(Owned<HICON>, i32)> 
 /// Extract a bitmap near the requested physical size for the current display.
 #[cfg(windows)]
 pub fn application_bmp(path: &str, target: u16) -> Option<Vec<u8>> {
-    use windows::Win32::{
-        Graphics::Gdi::{
-            CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
-            BITMAPINFOHEADER, DIB_RGB_COLORS,
-        },
-        UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL},
-    };
-
     if !local_path(path) {
         return None;
     }
@@ -308,6 +374,19 @@ pub fn application_bmp(path: &str, target: u16) -> Option<Vec<u8>> {
 
     let target = target.clamp(1, 256);
     let (icon, side) = embedded_icon(&file, target).or_else(|| fallback_icon(&file, target))?;
+    icon_bmp(icon, side)
+}
+
+#[cfg(windows)]
+fn icon_bmp(icon: Owned<HICON>, side: i32) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, DIB_RGB_COLORS,
+        },
+        UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL},
+    };
+
     let len = (side * side * 4) as usize;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -400,6 +479,45 @@ pub fn application_bmp(path: &str, target: u16) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_icons_share_types_and_only_extract_local_executables() {
+        let sources = |path: &str| IconSource::for_file(path).collect::<Vec<_>>();
+        assert_eq!(sources(r"C:\a\first.TXT"), sources(r"\\host\share\b.txt"));
+        assert_eq!(sources("a.tar.GZ"), [IconSource::FileType("gz".into())]);
+        let exe = r"C:\Apps\Tool.ExE";
+        assert_eq!(
+            sources(exe),
+            [
+                IconSource::File(exe.into()),
+                IconSource::FileType("exe".into())
+            ]
+        );
+        assert_eq!(
+            sources(r"\\host\share\a.exe"),
+            [IconSource::FileType("exe".into())]
+        );
+        assert_eq!(sources(r"C:\a.dll"), [IconSource::FileType("dll".into())]);
+        for name in [
+            "",
+            "name.",
+            ".gitignore",
+            r"C:\a.b\file",
+            "a.txt:stream",
+            "a.b\0c",
+        ] {
+            assert!(sources(name).is_empty(), "{name:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_file_type_icon_has_visible_pixels_at_the_requested_size() {
+        let bmp = IconSource::FileType("txt".into()).bitmap(32).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(bmp.len(), 122 + 32 * 32 * 4);
+        assert!(bmp[122..].as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
 
     #[test]
     fn process_icons_preserve_distinct_instances_and_fall_back_to_the_app() {
